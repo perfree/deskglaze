@@ -450,6 +450,7 @@ impl App {
         if a.cfg.tray_host { tray::start(ctl); }
         if a.cfg.admin { admin::start(ctl); }
         a.arrange();
+        if a.cfg.previews && !cfg!(feature = "shot") { tasks::load_shots(); }
         a.fg = unsafe { GetForegroundWindow().0 as isize };
         a.refresh();
         a.bar_status();
@@ -798,20 +799,32 @@ impl App {
         });
     }
 
-    /// 窗口还看得见时留下预览帧（交给后台线程抓，帧存在 tasks 里，这里只记什么时候要过）。每次最多要两扇，同一扇隔几秒才再要
+    /// 窗口还看得见时留下预览帧（交给后台线程抓，帧存在 tasks 里）。
+    /// 还没有缓存帧的可见窗口会优先全部排入队列，已有缓存的仍按每次最多两扇、3 秒冷却刷新以控 CPU。
     pub fn remember_shots(&mut self, key: Option<&str>) {
         if !self.cfg.previews { if !self.shots.is_empty() { self.shots.clear(); tasks::keep_shots(|_| false); } return; }
-        if self.shots.keys().any(|h| !self.wins.iter().any(|w| w.hwnd == *h)) {
-            self.shots.retain(|h, _| self.wins.iter().any(|w| w.hwnd == *h));
-            tasks::keep_shots(|h| self.shots.contains_key(&h));
-        }
+        self.shots.retain(|h, _| self.wins.iter().any(|w| w.hwnd == *h));
+        tasks::keep_shots(|h| self.wins.iter().any(|w| w.hwnd == h));
         let now = Instant::now();
-        let cand: Vec<isize> = self.wins.iter().filter(|w| key.is_none_or(|k| w.key == k) && !unsafe { IsIconic(tasks::hw(w.hwnd)) }.as_bool()).map(|w| w.hwnd).collect();
+        let cand: Vec<isize> = self.wins.iter().filter(|w| {
+            let hw = tasks::hw(w.hwnd);
+            key.is_none_or(|k| w.key == k) && !unsafe { IsIconic(hw) }.as_bool() && !fx::is_faded(hw)
+        }).map(|w| w.hwnd).collect();
         if cand.is_empty() { return; }
         if key.is_some() {
             for h in cand { self.shots.insert(h, now); tasks::shoot(h); }
             return;
         }
+        // 优先补齐所有尚无预览帧的可见窗口，避免 3 号以后的窗口最小化时没有缓存
+        let mut missing = false;
+        for &h in &cand {
+            if !tasks::has_shot(h) && self.shots.get(&h).is_none_or(|t| now.duration_since(*t).as_millis() >= 3000) {
+                self.shots.insert(h, now);
+                tasks::shoot(h);
+                missing = true;
+            }
+        }
+        if missing { return; }
         let n = cand.len();
         self.shot_i %= n;
         let mut taken = 0;
@@ -1113,6 +1126,20 @@ impl App {
                     let s = if self.shows("ime") { sys::ime(tasks::hw(self.fg)) } else { String::new() };
                     if s != self.st.ime { self.st.ime = s; self.draw_bars(); }
                 }
+                // 补抓尚无预览帧的可见窗口（例如刚恢复或启动时还在渲染的窗口），每秒最多 1 扇且 4 秒冷却
+                if self.cfg.previews && !self.all_full() {
+                    let now = Instant::now();
+                    if let Some(h) = self.wins.iter().map(|w| w.hwnd).find(|&h| {
+                        let hw = tasks::hw(h);
+                        !tasks::has_shot(h)
+                            && self.shots.get(&h).is_none_or(|t| now.duration_since(*t).as_millis() >= 4000)
+                            && !unsafe { IsIconic(hw) }.as_bool()
+                            && !fx::is_faded(hw)
+                    }) {
+                        self.shots.insert(h, now);
+                        tasks::shoot(h);
+                    }
+                }
             }
             Ev::Timer(T_FIT) => self.each(|a| a.fit()),
             Ev::Timer(T_TUCK) => self.each(|a| a.tuck()),
@@ -1228,8 +1255,16 @@ impl App {
 
     /// 鼠标离开一会儿了：收回 Dock 的放大和窗口预览
     fn leave_check(&mut self) {
-        if self.dock.mouse.is_some() && self.dock.drag.is_none() && !self.dock.cursor_over() { self.dock.mouse = None; self.dock.dirty = true; }
-        let over = self.pop.as_ref().is_some_and(|p| p.under_cursor()) || self.dock.mouse.is_some() || matches!(self.bar.hover, Some(crate::bar::Hit::Task(_) | crate::bar::Hit::Win(_)));
+        let over_dock = self.dock.cursor_over() || self.dock.cursor_at().is_some();
+        if !over_dock && !self.bar.cursor_over() {
+            self.dock.hover_mute = None;
+        } else if self.dock.hover_mute.is_some() && self.dock.mouse.is_none() && self.bar.hover.is_none() {
+            // 动画遮罩等导致 WM_MOUSELEAVE 已触发而光标尚在区域内时，继续跟进直到真正离开或重新收到移动消息
+            self.timer(T_LEAVE, 220);
+        }
+        if self.dock.mouse.is_some() && self.dock.drag.is_none() && !over_dock { self.dock.mouse = None; self.dock.dirty = true; }
+        let over_item = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
+        let over = self.pop.as_ref().is_some_and(|p| p.under_cursor()) || over_item || matches!(self.bar.hover, Some(crate::bar::Hit::Task(_) | crate::bar::Hit::Win(_)));
         if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) && !over { self.close_pop(); }
     }
 
@@ -1398,7 +1433,12 @@ impl App {
     }
     fn genie_ok(&self) -> bool { self.cfg.genie && self.fx_ok() }
     pub fn win_min(&mut self, h: isize) {
-        if !self.genie_ok() || fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_err() { tasks::minimize(h); }
+        if self.genie_ok() && fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_ok() { return; }
+        // 未走神奇动画时，最小化前同步留一帧最新预览，避免异步抓帧与最小化竞态
+        if self.cfg.previews && (!tasks::has_shot(h) || self.shots.get(&h).is_none_or(|t| t.elapsed().as_millis() >= 3000)) {
+            if tasks::capture_now(h) { self.shots.insert(h, Instant::now()); }
+        }
+        tasks::minimize(h);
     }
     pub fn win_close(&mut self, h: isize) {
         // 已最小化的窗口看不见，直接关

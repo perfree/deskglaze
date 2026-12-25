@@ -158,6 +158,9 @@ impl Jelly {
 fn style(h: HWND) -> i32 { unsafe { GetWindowLongW(h, GWL_EXSTYLE) } }
 fn layered(h: HWND) -> bool { style(h) as u32 & WS_EX_LAYERED.0 != 0 }
 
+/// 动画期间真窗口是否正被我们临时设为 1/255 透明（避免此时后台抓帧拍到透明空图）
+pub fn is_faded(h: HWND) -> bool { unsafe { !GetPropW(h, MARK).0.is_null() } }
+
 /// 临时变透明 / 恢复。只处理本来没有分层样式的窗口，恢复时原样去掉
 fn fade(h: HWND, on: bool) -> bool {
     unsafe {
@@ -556,6 +559,31 @@ impl Gpu {
             let _ = self.chain.Present(0, DXGI_PRESENT(0));
         }
     }
+    /// 将刚通过 WGC 捕获到的窗口 GPU 纹理直接缩存为最小化预览帧（避免最小化瞬间抓不到或与动画抢时机）
+    fn save_shot(&self, h: HWND, cap: &Cap) {
+        let Some((src, _, tw, th)) = &cap.tex else { return };
+        let (w, ht) = (cap.size.0.clamp(0, *tw as i32) as u32, cap.size.1.clamp(0, *th as i32) as u32);
+        if w < 16 || ht < 16 { return; }
+        unsafe {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            src.GetDesc(&mut d);
+            (d.BindFlags, d.MiscFlags, d.Usage, d.CPUAccessFlags) = (0, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
+            let mut st = None;
+            if self.dev.CreateTexture2D(&d, None, Some(&mut st)).is_err() { return; }
+            let Some(st) = st else { return };
+            self.ctx.CopyResource(&st, src);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            if self.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_ok() {
+                let pitch = m.RowPitch as usize;
+                let total = pitch.saturating_mul(d.Height as usize);
+                if !m.pData.is_null() && pitch >= (w * 4) as usize && total >= (ht as usize - 1) * pitch + (w * 4) as usize {
+                    let raw = std::slice::from_raw_parts(m.pData as *const u8, total);
+                    tasks::store_bgra_pitch(h.0 as isize, raw, pitch, w, ht);
+                }
+                self.ctx.Unmap(&st, 0);
+            }
+        }
+    }
 }
 
 /// 一个窗口的实时画面
@@ -719,7 +747,8 @@ impl Fx {
             let k = (t0.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0);
             let end = k >= 1.0 || self.busy();
             let g = self.gpu.as_ref().unwrap();
-            let _ = cap.poll(g);
+            // 最小化收起动画期间窗口已离屏，冻结最后一帧供动画结束存作预览，避免被空帧覆盖
+            if back || there(h) { let _ = cap.poll(g); }
             if back && !veiled(h) { mark_shy(h); return Ok(()); }
             if back { if let Some(n) = frame(h).filter(|_| there(h)) { b = n; } }
             // 收起：由慢到快；展开：由快到慢
@@ -767,8 +796,13 @@ impl Fx {
             pump();
             g.draw(&cap, (3, 100), 2.0, rad, 0.0, 1.0, |u, v| genie(b, s, 0.0, u, v))?;
         }
+        let minimized = unsafe { IsIconic(h) }.as_bool();
         self.gpu.as_ref().unwrap().show(None);
-        self.genie(&mut cap, h, b, s, rad, false)
+        let r = self.genie(&mut cap, h, b, s, rad, false);
+        if minimized || unsafe { IsIconic(h) }.as_bool() {
+            if let Some(g) = &self.gpu { g.save_shot(h, &cap); }
+        }
+        r
     }
 
     fn appear(&mut self, c: &Cmd, h: HWND, s: Spot, done: &mut bool) -> Result<()> {
@@ -797,8 +831,9 @@ impl Fx {
         g.show(None);
         self.genie(&mut cap, h, b, s, rad, true)?;
         drop(_f);
-        // 等真窗口重新显示出来再撤掉覆盖层
+        // 等真窗口重新显示出来再撤掉覆盖层，并补留一帧最新预览
         unsafe { let _ = DwmFlush(); let _ = DwmFlush(); }
+        tasks::shoot(h.0 as isize);
         Ok(())
     }
 

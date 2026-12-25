@@ -731,8 +731,9 @@ pub fn all_apps() -> Vec<crate::launcher::Item> {
     v
 }
 
-const SHOT_W: u32 = 416;
+const SHOT_W: u32 = 448;
 const SHOT_H: u32 = 260;
+const SHOT_MAGIC: &[u8; 4] = b"DGS1";
 
 fn fit_shot(w: u32, h: u32) -> (u32, u32) {
     let k = (SHOT_W as f32 / w as f32).min(SHOT_H as f32 / h as f32).min(1.0);
@@ -742,18 +743,118 @@ fn near_black(px: &[u8]) -> bool {
     let n = px.len() / 4;
     n == 0 || px.chunks_exact(4).filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8).count() * 100 / n > 95
 }
-fn scale_shot(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+/// 将 DWMWA_EXTENDED_FRAME_BOUNDS 映射到原始抓拍位图内的裁剪矩形，裁掉 Win11 隐形缩放边框
+fn crop_rect(wr: RECT, ef: RECT) -> (u32, u32, u32, u32) {
+    let (rw, rh) = ((wr.right - wr.left).max(0) as u32, (wr.bottom - wr.top).max(0) as u32);
+    if rw == 0 || rh == 0 { return (0, 0, 0, 0); }
+    let l = (ef.left - wr.left).clamp(0, rw as i32) as u32;
+    let t = (ef.top - wr.top).clamp(0, rh as i32) as u32;
+    let r = (ef.right - wr.left).clamp(0, rw as i32) as u32;
+    let b = (ef.bottom - wr.top).clamp(0, rh as i32) as u32;
+    if r > l && b > t && r - l >= 16 && b - t >= 16 { (l, t, r - l, b - t) } else { (0, 0, rw, rh) }
+}
+/// 处理 alpha 并裁掉 Qt/分层窗口外圈透明阴影；传统 GDI 窗口（alpha 为 0 但有彩色像素）整体补全为不透明
+fn prepare_shot_region(px: &mut [u8], sw: u32, _sh: u32, crop: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    let (cx, cy, cw, ch) = crop;
+    if cw < 16 || ch < 16 { return crop; }
+    let (mut gdi_nz, mut opaque) = (0usize, 0usize);
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (cx + cw, cx, cy + ch, cy);
+    for y in cy..cy + ch {
+        let row = (y * sw) as usize;
+        for x in cx..cx + cw {
+            let i = (row + x as usize) * 4;
+            let a = px[i + 3];
+            if a == 0 && (px[i] != 0 || px[i + 1] != 0 || px[i + 2] != 0) {
+                px[i + 3] = 255;
+                gdi_nz += 1;
+            } else if a >= 240 {
+                opaque += 1;
+            }
+            if px[i + 3] >= 96 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let total = (cw as usize) * (ch as usize);
+    if opaque == 0 || gdi_nz * 20 > total {
+        for y in cy..cy + ch {
+            let row = (y * sw) as usize;
+            for x in cx..cx + cw { px[(row + x as usize) * 4 + 3] = 255; }
+        }
+        return crop;
+    }
+    let (fx, fy, fw, fh) = if min_x <= max_x && min_y <= max_y {
+        let (mx, my) = (cw * 15 / 100, ch * 15 / 100);
+        let nx0 = cx + (min_x - cx).min(mx);
+        let ny0 = cy + (min_y - cy).min(my);
+        let nx1 = cx + cw - (cx + cw - 1 - max_x).min(mx);
+        let ny1 = cy + ch - (cy + ch - 1 - max_y).min(my);
+        if nx1 > nx0 && ny1 > ny0 && nx1 - nx0 >= 16 && ny1 - ny0 >= 16 { (nx0, ny0, nx1 - nx0, ny1 - ny0) } else { crop }
+    } else {
+        crop
+    };
+    // Direct2D 需要预乘 BGRA；确保半透明圆角边缘满足 rgb <= a，避免发白或黑边伪影
+    for y in fy..fy + fh {
+        let row = (y * sw) as usize;
+        for x in fx..fx + fw {
+            let i = (row + x as usize) * 4;
+            let a = px[i + 3];
+            if a < 255 && (px[i] > a || px[i + 1] > a || px[i + 2] > a) {
+                let a16 = a as u16;
+                for c in 0..3 { px[i + c] = ((px[i + c] as u16 * a16 + 127) / 255) as u8; }
+            }
+        }
+    }
+    (fx, fy, fw, fh)
+}
+/// 区域均值缩小（box filter），支持自定义行步长（既供 PrintWindow 也供 D3D11 纹理映射直接缩放）
+fn scale_shot_pitch(src: &[u8], row_pitch: usize, (cx, cy, cw, ch): (u32, u32, u32, u32), dw: u32, dh: u32, force_opaque: bool) -> Vec<u8> {
     let mut o = vec![0u8; (dw * dh * 4) as usize];
-    for y in 0..dh {
-        let sy = y * sh / dh;
-        for x in 0..dw {
-            let sx = x * sw / dw;
-            let s = ((sy * sw + sx) * 4) as usize;
-            let d = ((y * dw + x) * 4) as usize;
-            o[d..d + 4].copy_from_slice(&src[s..s + 4]);
+    for dy in 0..dh {
+        let y0 = cy + (dy as u64 * ch as u64 / dh as u64) as u32;
+        let y1 = (cy + ((dy + 1) as u64 * ch as u64 / dh as u64) as u32).max(y0 + 1).min(cy + ch);
+        for dx in 0..dw {
+            let x0 = cx + (dx as u64 * cw as u64 / dw as u64) as u32;
+            let x1 = (cx + ((dx + 1) as u64 * cw as u64 / dw as u64) as u32).max(x0 + 1).min(cx + cw);
+            let (mut b, mut g, mut r, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for sy in y0..y1 {
+                let row = sy as usize * row_pitch;
+                for sx in x0..x1 {
+                    let s = row + sx as usize * 4;
+                    let pa = if force_opaque { 255 } else { src[s + 3] };
+                    let (mut pb, mut pg, mut pr) = (src[s], src[s + 1], src[s + 2]);
+                    if !force_opaque && pa < 255 && (pb > pa || pg > pa || pr > pa) {
+                        let a16 = pa as u16;
+                        pb = ((pb as u16 * a16 + 127) / 255) as u8;
+                        pg = ((pg as u16 * a16 + 127) / 255) as u8;
+                        pr = ((pr as u16 * a16 + 127) / 255) as u8;
+                    }
+                    b += pb as u32;
+                    g += pg as u32;
+                    r += pr as u32;
+                    a += pa as u32;
+                    n += 1;
+                }
+            }
+            let half = n / 2;
+            let d = ((dy * dw + dx) * 4) as usize;
+            o[d] = ((b + half) / n) as u8;
+            o[d + 1] = ((g + half) / n) as u8;
+            o[d + 2] = ((r + half) / n) as u8;
+            o[d + 3] = ((a + half) / n) as u8;
         }
     }
     o
+}
+fn scale_shot_crop(src: &[u8], sw: u32, _sh: u32, crop: (u32, u32, u32, u32), dw: u32, dh: u32) -> Vec<u8> {
+    scale_shot_pitch(src, sw as usize * 4, crop, dw, dh, false)
+}
+#[cfg(test)]
+fn scale_shot(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    scale_shot_crop(src, sw, sh, (0, 0, sw, sh), dw, dh)
 }
 
 /// 留下来的预览帧：窗口 → (宽, 高, 像素)
@@ -764,27 +865,185 @@ pub fn shoot(h: isize) {
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<isize>();
         std::thread::spawn(move || for h in rx {
-            // 排到的时候已经最小化了就不抓，免得把之前留好的那帧盖掉
-            if unsafe { IsIconic(hw(h)) }.as_bool() { continue; }
+            // 排到的时候已经最小化或正在做还原渐隐就不抓，免得把之前留好的那帧盖掉
+            let w = hw(h);
+            if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) { continue; }
             if let Some(s) = snapshot(h) { SHOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(h, s); }
         });
         tx
     });
     let _ = tx.send(h);
 }
+/// 同步抓一帧并写入缓存（无动画最小化前调用，避免后台线程与最小化竞态）
+pub fn capture_now(h: isize) -> bool {
+    let w = hw(h);
+    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) { return false; }
+    let Some(s) = snapshot(h) else { return false };
+    SHOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(h, s);
+    true
+}
+/// 直接接收 WGC 捕获到的 GPU 纹理字节（按 row_pitch 裁掉透明外边并均值缩小后入库）
+pub fn store_bgra_pitch(h: isize, src: &[u8], row_pitch: usize, sw: u32, sh: u32) -> bool {
+    if h == 0 || sw < 16 || sh < 16 || row_pitch < (sw * 4) as usize || src.len() < (sh as usize - 1) * row_pitch + (sw * 4) as usize { return false; }
+    let (mut opaque, mut min_x, mut max_x, mut min_y, mut max_y) = (0usize, sw, 0u32, sh, 0u32);
+    for y in 0..sh {
+        let row = y as usize * row_pitch;
+        for x in 0..sw {
+            let a = src[row + x as usize * 4 + 3];
+            if a >= 240 { opaque += 1; }
+            if a >= 96 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let force_opaque = opaque == 0;
+    let crop = if !force_opaque && min_x <= max_x && min_y <= max_y {
+        let (mx, my) = (sw * 15 / 100, sh * 15 / 100);
+        let nx0 = min_x.min(mx);
+        let ny0 = min_y.min(my);
+        let nx1 = sw - (sw - 1 - max_x).min(mx);
+        let ny1 = sh - (sh - 1 - max_y).min(my);
+        if nx1 > nx0 && ny1 > ny0 && nx1 - nx0 >= 16 && ny1 - ny0 >= 16 { (nx0, ny0, nx1 - nx0, ny1 - ny0) } else { (0, 0, sw, sh) }
+    } else {
+        (0, 0, sw, sh)
+    };
+    let (dw, dh) = fit_shot(crop.2, crop.3);
+    let px = scale_shot_pitch(src, row_pitch, crop, dw, dh, force_opaque);
+    if near_black(&px) { return false; }
+    SHOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(h, (dw, dh, px));
+    true
+}
+pub fn has_shot(h: isize) -> bool { SHOTS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&h)) }
+pub fn shot_size(h: isize) -> Option<(u32, u32)> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| (s.0, s.1)) }
 pub fn shot<R>(h: isize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| f(s.0, s.1, &s.2)) }
 pub fn keep_shots(live: impl Fn(isize) -> bool) { if let Some(m) = SHOTS.lock().unwrap().as_mut() { m.retain(|h, _| live(*h)); } }
+
+fn shot_cache_path() -> std::path::PathBuf { std::env::temp_dir().join("deskglaze-shots.bin") }
+
+fn encode_shots(entries: &[(isize, u32, u64, u32, u32, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(SHOT_MAGIC);
+    out.extend_from_slice(&(entries.len().min(32) as u32).to_le_bytes());
+    for &(h, pid, st, w, ht, px) in entries.iter().take(32) {
+        if w < 16 || ht < 16 || w > SHOT_W || ht > SHOT_H || px.len() != (w * ht * 4) as usize { continue; }
+        out.extend_from_slice(&(h as i64).to_le_bytes());
+        out.extend_from_slice(&pid.to_le_bytes());
+        out.extend_from_slice(&st.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&ht.to_le_bytes());
+        out.extend_from_slice(px);
+    }
+    out
+}
+
+fn decode_shots(buf: &[u8]) -> Vec<(isize, u32, u64, u32, u32, Vec<u8>)> {
+    if buf.len() < 8 || &buf[..4] != SHOT_MAGIC { return vec![]; }
+    let count = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    let mut off = 8;
+    let mut out = Vec::with_capacity(count.min(32));
+    for _ in 0..count.min(32) {
+        if off + 28 > buf.len() { break; }
+        let h = i64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as isize;
+        let pid = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap());
+        let st = u64::from_le_bytes(buf[off + 12..off + 20].try_into().unwrap());
+        let w = u32::from_le_bytes(buf[off + 20..off + 24].try_into().unwrap());
+        let ht = u32::from_le_bytes(buf[off + 24..off + 28].try_into().unwrap());
+        off += 28;
+        if w < 16 || ht < 16 || w > SHOT_W || ht > SHOT_H { break; }
+        let n = (w as usize) * (ht as usize) * 4;
+        if off + n > buf.len() { break; }
+        out.push((h, pid, st, w, ht, buf[off..off + n].to_vec()));
+        off += n;
+    }
+    out
+}
+
+/// 退出前把已抓到的预览帧暂存到系统临时目录，重启或升级 DeskGlaze 后最小化窗口仍直接有缩略图（运行期不写盘）
+pub fn save_shots() {
+    let snap: Vec<(isize, u32, u32, Vec<u8>)> = {
+        let g = SHOTS.lock().unwrap();
+        let Some(m) = g.as_ref() else { return };
+        m.iter().map(|(&h, (w, ht, px))| (h, *w, *ht, px.clone())).collect()
+    };
+    let mut live = Vec::new();
+    for (h, w, ht, px) in snap {
+        let wh = hw(h);
+        if !unsafe { IsWindow(Some(wh)) }.as_bool() { continue; }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(wh, Some(&mut pid)); }
+        let st = if pid != 0 { start_of(pid) } else { 0 };
+        if pid != 0 && st != 0 { live.push((h, pid, st, w, ht, px)); }
+    }
+    let path = shot_cache_path();
+    if live.is_empty() { let _ = std::fs::remove_file(&path); return; }
+    let refs: Vec<_> = live.iter().map(|(h, p, s, w, ht, px)| (*h, *p, *s, *w, *ht, px.as_slice())).collect();
+    let data = encode_shots(&refs);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, data).is_ok() { let _ = std::fs::rename(&tmp, &path); }
+}
+
+/// 启动时按 (hwnd, pid, 进程启动时间) 精准恢复上次暂存的预览帧
+pub fn load_shots() {
+    let Ok(buf) = std::fs::read(shot_cache_path()) else { return };
+    let entries = decode_shots(&buf);
+    if entries.is_empty() { return; }
+    let mut restored = HashMap::new();
+    for (h, pid, st, w, ht, px) in entries {
+        let wh = hw(h);
+        if !unsafe { IsWindow(Some(wh)) }.as_bool() { continue; }
+        let mut cur_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(wh, Some(&mut cur_pid)); }
+        if cur_pid == pid && start_of(cur_pid) == st {
+            restored.insert(h, (w, ht, px));
+        }
+    }
+    if !restored.is_empty() {
+        let mut g = SHOTS.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        for (h, v) in restored { m.entry(h).or_insert(v); }
+    }
+}
+
+/// 窗口实际可见内容区的宽高比（供预览卡自适应宽度使用）
+pub fn window_aspect(h: isize, iconic: bool) -> Option<f32> {
+    unsafe {
+        let w = hw(h);
+        if !iconic {
+            let mut ef = RECT::default();
+            if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ef as *mut _ as _, size_of::<RECT>() as u32).is_ok() {
+                let (ew, eh) = (ef.right - ef.left, ef.bottom - ef.top);
+                if ew >= 16 && eh >= 16 { return Some(ew as f32 / eh as f32); }
+            }
+            let mut wr = RECT::default();
+            if GetWindowRect(w, &mut wr).is_ok() {
+                let (rw, rh) = (wr.right - wr.left, wr.bottom - wr.top);
+                if rw >= 16 && rh >= 16 { return Some(rw as f32 / rh as f32); }
+            }
+        } else {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(w, &mut p).is_ok() {
+                let (nw, nh) = (p.rcNormalPosition.right - p.rcNormalPosition.left, p.rcNormalPosition.bottom - p.rcNormalPosition.top);
+                if nw >= 16 && nh >= 16 { return Some(nw as f32 / nh as f32); }
+            }
+        }
+        None
+    }
+}
 
 /// 窗口还在屏幕上时抓一帧，最小化后预览用。不还原、不改窗口位置。
 pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let w = hw(h);
-        if h == 0 || !IsWindow(Some(w)).as_bool() || IsHungAppWindow(w).as_bool() || cloaked(w) != 0 { return None; }
+        if h == 0 || !IsWindow(Some(w)).as_bool() || IsHungAppWindow(w).as_bool() || cloaked(w) != 0 || crate::fx::is_faded(w) { return None; }
+        let iconic = IsIconic(w).as_bool();
         let mut wr = RECT::default();
         if GetWindowRect(w, &mut wr).is_err() { return None; }
         let (mut width, mut height) = (wr.right - wr.left, wr.bottom - wr.top);
         // 最小化窗口的 GetWindowRect 只是标题栏大小，改用还原后的普通位置
-        if IsIconic(w).as_bool() || width < 16 || height < 16 || width > 8192 || height > 8192 {
+        if iconic || width < 16 || height < 16 || width > 8192 || height > 8192 {
             let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
             if GetWindowPlacement(w, &mut p).is_ok() {
                 let (nw, nh) = (p.rcNormalPosition.right - p.rcNormalPosition.left, p.rcNormalPosition.bottom - p.rcNormalPosition.top);
@@ -792,6 +1051,8 @@ pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
         if width < 16 || height < 16 || width > 8192 || height > 8192 { return None; }
+        let mut ef = wr;
+        let has_ef = !iconic && DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ef as *mut _ as _, size_of::<RECT>() as u32).is_ok();
         let mem = CreateCompatibleDC(None);
         if mem.is_invalid() { return None; }
         let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
@@ -807,10 +1068,12 @@ pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
         let _ = DeleteObject(hb.into());
         let _ = DeleteDC(mem);
         let mut px = raw?;
-        for p in px.chunks_exact_mut(4) { if p[3] == 0 { p[3] = 255; } }
+        let (sw, sh) = (width as u32, height as u32);
+        let init_crop = if has_ef { crop_rect(wr, ef) } else { (0, 0, sw, sh) };
+        let crop = prepare_shot_region(&mut px, sw, sh, init_crop);
+        let (dw, dh) = fit_shot(crop.2, crop.3);
+        let px = if crop == (0, 0, sw, sh) && (dw, dh) == (sw, sh) { px } else { scale_shot_crop(&px, sw, sh, crop, dw, dh) };
         if near_black(&px) { return None; }
-        let (dw, dh) = fit_shot(width as u32, height as u32);
-        let px = if (dw, dh) == (width as u32, height as u32) { px } else { scale_shot(&px, width as u32, height as u32, dw, dh) };
         Some((dw, dh, px))
     }
 }
@@ -946,12 +1209,67 @@ mod tests {
 
     #[test]
     fn preview_frames_stay_small_and_reject_black() {
-        assert_eq!(fit_shot(1920, 1080), (416, 234));
+        assert_eq!(fit_shot(1920, 1080), (448, 252));
         assert_eq!(fit_shot(200, 100), (200, 100));
         assert!(near_black(&[0, 0, 0, 255].repeat(20)));
         assert!(!near_black(&[40, 80, 120, 255].repeat(20)));
+        // 区域均值缩放：(1,4,7,10)=22→6, (2,5,8,11)=26→7, (3,6,9,12)=30→8
         let src = [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
-        assert_eq!(scale_shot(&src, 2, 2, 1, 1), vec![1, 2, 3, 255]);
+        assert_eq!(scale_shot(&src, 2, 2, 1, 1), vec![6, 7, 8, 255]);
+    }
+
+    #[test]
+    fn preview_crop_shadow_trim_and_session_cache_roundtrip() {
+        // Win11 隐形边框裁切
+        assert_eq!(crop_rect(r(100, 100, 1100, 700), r(108, 100, 1092, 692)), (8, 0, 984, 592));
+        assert_eq!(crop_rect(r(0, 0, 100, 80), r(95, 0, 100, 80)), (0, 0, 100, 80));
+
+        // 分层窗口（模拟 Qt/微信）：裁掉 4px 透明阴影，保留 32x24 实体界面
+        let (sw, sh) = (40u32, 32u32);
+        let mut px = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..sh {
+            for x in 0..sw {
+                let i = ((y * sw + x) * 4) as usize;
+                if x >= 4 && x < 36 && y >= 4 && y < 28 {
+                    px[i..i + 4].copy_from_slice(&[240, 240, 240, 255]);
+                } else {
+                    px[i..i + 4].copy_from_slice(&[10, 10, 10, 30]);
+                }
+            }
+        }
+        assert_eq!(prepare_shot_region(&mut px, sw, sh, (0, 0, sw, sh)), (4, 4, 32, 24));
+
+        // 传统 GDI 窗口：客户区 alpha=0 但有白色内容，整体补全为不透明且不裁切
+        let mut gdi = vec![0u8; (32 * 24 * 4) as usize];
+        for p in gdi.chunks_exact_mut(4) { p.copy_from_slice(&[250, 250, 250, 0]); }
+        assert_eq!(prepare_shot_region(&mut gdi, 32, 24, (0, 0, 32, 24)), (0, 0, 32, 24));
+        assert!(gdi.chunks_exact(4).all(|p| p[3] == 255));
+
+        // WGC 带行对齐填充（row_pitch > sw*4）的纹理直接缩存入库
+        let pitch = 48usize * 4;
+        let mut pitched = vec![0u8; pitch * 32];
+        for y in 0..32u32 {
+            for x in 0..40u32 {
+                let i = y as usize * pitch + x as usize * 4;
+                if x >= 4 && x < 36 && y >= 4 && y < 28 {
+                    pitched[i..i + 4].copy_from_slice(&[120, 180, 240, 255]);
+                }
+            }
+        }
+        let fake_h = 0x7FFF_0001isize;
+        assert!(store_bgra_pitch(fake_h, &pitched, pitch, 40, 32));
+        assert_eq!(shot_size(fake_h), Some((32, 24)));
+        keep_shots(|h| h != fake_h);
+
+        // 重启会话缓存编解码往返与损坏数据防护
+        let sample = vec![80u8; (20 * 16 * 4) as usize];
+        let enc = encode_shots(&[(12345, 999, 777777, 20, 16, &sample)]);
+        let dec = decode_shots(&enc);
+        assert_eq!(dec.len(), 1);
+        assert_eq!((dec[0].0, dec[0].1, dec[0].2, dec[0].3, dec[0].4), (12345, 999, 777777, 20, 16));
+        assert_eq!(dec[0].5, sample);
+        assert!(decode_shots(b"BAD!").is_empty());
+        assert!(decode_shots(&enc[..20]).is_empty());
     }
 
     #[test]

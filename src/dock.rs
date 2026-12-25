@@ -37,6 +37,77 @@ fn is_dir(p: &str) -> bool {
 pub const LAUNCH_GUARD_MS: u128 = 800;
 pub const WAKE_GUARD_MS: u128 = 500;
 pub const LAUNCH_FOCUS_MS: u128 = 6000;
+/// 点击图标后，鼠标至少移动该物理像素并落到别处才解除悬停静默
+pub const MUTE_MOVE_PX: i32 = 8;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum HoverAct { None, Arm, Switch, Leave, Cancel }
+
+pub fn cursor_pt() -> (i32, i32) {
+    let mut p = POINT::default();
+    unsafe { let _ = GetCursorPos(&mut p); }
+    (p.x, p.y)
+}
+
+fn live_cursor() -> bool {
+    #[cfg(feature = "shot")]
+    { crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) }
+    #[cfg(not(feature = "shot"))]
+    { true }
+}
+
+/// 点击图标后禁止原地自动重弹预览；只有真正离开区域，或实际移动足够距离并离开原图标才解除
+pub fn should_clear_mute(
+    mute: Option<(&str, (i32, i32))>,
+    cur_key: Option<&str>,
+    cur_pt: (i32, i32),
+    on_surface: bool,
+) -> bool {
+    let Some((mkey, mpt)) = mute else { return false };
+    if !on_surface { return true; }
+    let dist = (cur_pt.0 - mpt.0).abs() + (cur_pt.1 - mpt.1).abs();
+    dist >= MUTE_MOVE_PX && cur_key != Some(mkey)
+}
+
+/// 鼠标在 Dock 上移动时决定窗口预览的悬停动作
+#[allow(clippy::too_many_arguments)]
+pub fn hover_move_act(
+    was: Option<usize>,
+    now: Option<usize>,
+    has_win: bool,
+    previews: bool,
+    preview_open: bool,
+    preview_same: bool,
+    other_pop: bool,
+    armed: bool,
+    muted: bool,
+    just_unmuted: bool,
+) -> HoverAct {
+    if !previews || other_pop { return HoverAct::Cancel; }
+    if muted {
+        return if preview_open { HoverAct::Leave } else { HoverAct::Cancel };
+    }
+    if preview_open {
+        if now.is_some() && has_win {
+            return if preview_same { HoverAct::None } else { HoverAct::Switch };
+        }
+        return if now != was || just_unmuted { HoverAct::Leave } else { HoverAct::None };
+    }
+    if now.is_some() && has_win {
+        if now != was || just_unmuted || !armed { HoverAct::Arm } else { HoverAct::None }
+    } else {
+        HoverAct::Cancel
+    }
+}
+
+/// 按各图标放大后的实际单元格宽度与上沿命中测试，消除放大间距死区和未放大图标上方的透明误命中
+fn hit_at(rects: &[R], is_sep: impl Fn(usize) -> bool, plate_y: f32, icon: f32, gap: f32, x: f32, y: f32) -> Option<usize> {
+    rects.iter().enumerate().position(|(i, r)| {
+        if is_sep(i) || y < r.y.min(plate_y) { return false; }
+        let pad = (gap / 2.0) * if icon > 0.0 { (r.w / icon).max(1.0) } else { 1.0 };
+        x >= r.x - pad && x < r.x + r.w + pad
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ClickKind { Launch, Wake, Min }
@@ -121,6 +192,8 @@ pub struct Dock {
     gap: f32,
     /// 悬停计时器是否在走
     pub armed: bool,
+    /// 点击图标后的悬停静默：(应用键, 点击时的屏幕物理坐标)
+    pub hover_mute: Option<(String, (i32, i32))>,
     cover: Option<(u64, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
     wheel: Instant,
     last_click: Option<(String, ClickKind, Instant)>,
@@ -143,7 +216,7 @@ impl Dock {
         }
         Ok(Dock {
             surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, cover: None, wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
+            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -174,18 +247,23 @@ impl Dock {
     pub fn bounce(&mut self, k: &str) { self.bounce.insert(k.into(), Instant::now()); self.dirty = true; }
 
     pub fn at(&self, x: f32, y: f32) -> Option<usize> {
-        let top = self.rects.iter().map(|r| r.y).fold(f32::MAX, f32::min).min(self.plate.y);
-        if y < top { return None; }
-        self.rects.iter().position(|r| x >= r.x - self.gap / 2.0 && x < r.x + r.w + self.gap / 2.0).filter(|&i| self.items.get(i).is_some_and(|i| i.k != K::Sep))
+        hit_at(&self.rects, |i| self.items.get(i).is_none_or(|it| it.k == K::Sep), self.plate.y, self.icon, self.gap, x, y)
     }
     pub fn center(&self, i: usize) -> f32 { self.rects.get(i).map(|r| r.x + r.w / 2.0).unwrap_or(0.0) }
     pub fn top(&self) -> f32 { self.plate.y }
     pub fn cursor_over(&self) -> bool {
-        let mut p = POINT::default();
-        unsafe { let _ = GetCursorPos(&mut p); }
+        let p = cursor_pt();
         let (w, h) = self.dim();
-        let (x, y) = self.pt(p.x - self.surf.x, p.y - self.surf.y);
-        x >= 0.0 && x < w && y >= self.plate.y.min(h - 8.0) && y <= h + 0.5
+        let (x, y) = self.pt(p.0 - self.surf.x, p.1 - self.surf.y);
+        let (lo, hi) = if self.plate.w > 0.0 { (self.plate.x, self.plate.x + self.plate.w) } else { (0.0, w) };
+        x >= lo && x < hi && y >= self.plate.y.min(h - 8.0) && y <= h + 0.5
+    }
+    /// 光标当前实际落在哪个 Dock 图标上（兼容放大凸出底板顶部的图标）
+    pub fn cursor_at(&self) -> Option<usize> {
+        let p = cursor_pt();
+        let (w, h) = self.dim();
+        let (x, y) = self.pt(p.0 - self.surf.x, p.1 - self.surf.y);
+        (x >= 0.0 && x < w && y >= 0.0 && y <= h + 0.5).then(|| self.at(x, y)).flatten()
     }
     /// (沿边长度, 厚度)，逻辑像素
     fn dim(&self) -> (f32, f32) { let (w, h) = (self.surf.w as f32 / self.surf.scale, self.surf.h as f32 / self.surf.scale); if self.pos == 0 { (w, h) } else { (h, w) } }
@@ -442,6 +520,22 @@ impl App {
         self.dock.surf.liquid.set(c.style == crate::config::LIQUID);
         self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(out(plate)), rad, c.blur);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
+        // 鼠标先落进底板上方阴影区并停住时，放大动画会把图标顶到光标下面；此时补挂悬停计时
+        if self.cfg.previews && !self.full && !self.dock.armed
+            && self.dock.drag.is_none() && self.dock.hover_mute.is_none()
+            && hover.is_some_and(|i| self.dock.items[i].k == K::App && !self.dock.items[i].wins.is_empty())
+            && (!live_cursor() || (self.dock.cursor_at() == hover && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON.0 as i32) >= 0 }))
+        {
+            let cur_key = hover.map(|i| self.dock.items[i].key.as_str());
+            let preview_open = matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. }));
+            let preview_same = matches!(&self.pop, Some(Popup { kind: Kind::Preview(k), .. }) if cur_key == Some(k.as_str()));
+            let other_pop = self.pop.is_some() && !preview_open;
+            if !other_pop && !preview_same {
+                self.dock.armed = true;
+                self.untimer(T_LEAVE);
+                self.timer(T_HOVER, if preview_open { 60 } else { 420 });
+            }
+        }
         let menu_open = self.pop.is_some();
         let tk = tray::TASKS.lock().unwrap().clone();
         let icon_px = ((c.icon * if c.magnify { c.mag_scale } else { 1.0 }) * self.max_scale()).ceil().max(64.0) as i32;
@@ -560,24 +654,55 @@ impl App {
             if self.dock.drag.as_ref().is_some_and(|d| d.on) { self.reorder(); return; }
         }
         let now = self.dock.at(p.0, p.1);
-        if now != was {
-            if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) { self.hover_preview(); } else { self.dock.armed = true; self.timer(T_HOVER, 420); }
-        } else if self.pop.is_none() && !self.dock.armed && self.cfg.previews && now.is_some_and(|i| !self.dock.items[i].wins.is_empty()) {
-            // 点击会取消计时；鼠标没离开图标也要能再次弹出
-            self.dock.armed = true;
-            self.timer(T_HOVER, 700);
+        let cur_pt = if live_cursor() { cursor_pt() } else { (self.dock.surf.x + x, self.dock.surf.y + y) };
+        let cur_key = now.map(|i| self.dock.items[i].key.as_str());
+        let unmuted = should_clear_mute(self.dock.hover_mute.as_ref().map(|(k, pt)| (k.as_str(), *pt)), cur_key, cur_pt, true);
+        if unmuted { self.dock.hover_mute = None; }
+        let has_win = now.is_some_and(|i| self.dock.items[i].k == K::App && !self.dock.items[i].wins.is_empty());
+        let preview_open = matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. }));
+        let preview_same = matches!(&self.pop, Some(Popup { kind: Kind::Preview(k), .. }) if cur_key == Some(k.as_str()));
+        let other_pop = self.pop.is_some() && !preview_open;
+        let muted = self.dock.hover_mute.is_some();
+        match hover_move_act(was, now, has_win, self.cfg.previews, preview_open, preview_same, other_pop, self.dock.armed, muted, unmuted) {
+            HoverAct::Arm => { self.dock.armed = true; self.untimer(T_LEAVE); self.timer(T_HOVER, 420); }
+            HoverAct::Switch => { self.untimer(T_LEAVE); self.hover_preview(); }
+            HoverAct::Leave => { self.dock.armed = false; self.untimer(T_HOVER); self.timer(T_LEAVE, 220); }
+            HoverAct::Cancel => { self.dock.armed = false; self.untimer(T_HOVER); }
+            HoverAct::None => {}
         }
     }
 
     pub fn hover_preview(&mut self) {
-        if !self.cfg.previews { return; }
+        if !self.cfg.previews || self.full || self.dock.drag.is_some() || self.bar.hold.is_some() || self.tray_drag.is_some() { return; }
+        let live = live_cursor();
+        if live && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 } { return; }
+        if self.pop.as_ref().is_some_and(|p| !matches!(p.kind, Kind::Preview(_))) { return; }
+        if live && matches!(self.bar.hover, Some(Hit::Task(_) | Hit::Win(_))) && !self.bar.cursor_over() {
+            self.bar.hover = None;
+            self.draw_bar();
+        }
         let i = match &self.bar.hover {
             Some(h @ (Hit::Task(_) | Hit::Win(_))) => self.bar_item(h),
-            _ => self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)),
+            _ => if live {
+                let at = self.dock.cursor_at();
+                if at.is_none() {
+                    if !self.dock.cursor_over() {
+                        self.dock.hover_mute = None;
+                        if self.dock.mouse.is_some() { self.dock.mouse = None; self.dock.dirty = true; }
+                    }
+                    return;
+                }
+                at
+            } else {
+                self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1))
+            },
         };
-        if self.pop.as_ref().is_some_and(|p| !matches!(p.kind, Kind::Preview(_))) { return; }
         let Some(i) = i else { return };
         let it = &self.dock.items[i];
+        if let Some((mkey, mpt)) = &self.dock.hover_mute {
+            let dist = if live { let pt = cursor_pt(); (pt.0 - mpt.0).abs() + (pt.1 - mpt.1).abs() } else { MUTE_MOVE_PX };
+            if it.key == *mkey || dist < MUTE_MOVE_PX { return; }
+        }
         if it.k != K::App || it.wins.is_empty() { if self.pop.is_some() { self.close_pop(); } return; }
         if matches!(&self.pop, Some(Popup { kind: Kind::Preview(k), .. }) if *k == it.key) { return; }
         let at = self.above(i);
@@ -624,6 +749,11 @@ impl App {
     pub fn dock_down(&mut self, b: u8, x: i32, y: i32) {
         let p = self.dock.pt(x, y);
         let i = self.dock.at(p.0, p.1);
+        self.untimer(T_HOVER);
+        self.dock.armed = false;
+        if let Some(i) = i {
+            self.dock.hover_mute = Some((self.dock.items[i].key.clone(), cursor_pt()));
+        }
         // 按下时面板就会收起；记住它属于谁，松开时不要又打开
         self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor | Kind::Panel(_), .. }) => self.pop_from.clone(), _ => String::new() };
         if !matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) || b == 1 { self.close_pop(); }
@@ -640,6 +770,9 @@ impl App {
         let p = self.dock.pt(x, y);
         if let Some(d) = self.dock.drag.take() {
             if d.on {
+                self.untimer(T_HOVER);
+                self.dock.armed = false;
+                self.dock.hover_mute = Some((d.key.clone(), cursor_pt()));
                 if p.1 < self.dock.top() - 24.0 { self.cfg.pins.retain(|q| self.dock.items.iter().any(|i| i.key != d.key && i.target == q.target)); } else { self.save_pins(); }
                 self.cfg.save();
                 self.sync_dock();
@@ -657,6 +790,7 @@ impl App {
         };
         self.untimer(T_HOVER);
         self.dock.armed = false;
+        self.dock.hover_mute = Some((self.dock.items[i].key.clone(), cursor_pt()));
         match b {
             1 => { let m = self.dock_menu(i); let at = self.above(i); self.open(Kind::Menu(m), at); }
             2 => self.dock_middle(i),
@@ -973,5 +1107,62 @@ mod tests {
         assert!(!should_focus_launched("weixin.exe", 1200, 10, 30, "weixin.exe", 20));
         assert!(!should_focus_launched("weixin.exe", LAUNCH_FOCUS_MS, 10, 10, "weixin.exe", 20));
         assert!(!should_focus_launched("weixin.exe", 1200, 10, 10, "qq.exe", 20));
+    }
+    #[test]
+    fn hover_preview_blocks_repop_after_click_until_moved() {
+        let mute = Some(("chrome.exe", (1200, 1410)));
+        assert!(!should_clear_mute(mute, Some("chrome.exe"), (1200, 1410), true));
+        assert!(!should_clear_mute(mute, Some("chrome.exe"), (1225, 1408), true));
+        assert!(!should_clear_mute(mute, Some("explorer.exe"), (1203, 1412), true));
+        assert!(should_clear_mute(mute, Some("explorer.exe"), (1240, 1410), true));
+        assert!(should_clear_mute(mute, None, (1200, 1390), true));
+        assert!(should_clear_mute(mute, None, (1200, 1300), false));
+
+        // 点击静默中：即使未武装也不允许重弹
+        assert_eq!(hover_move_act(None, Some(1), true, true, false, false, false, false, true, false), HoverAct::Cancel);
+        assert_eq!(hover_move_act(Some(1), Some(1), true, true, false, false, false, false, true, false), HoverAct::Cancel);
+        assert_eq!(hover_move_act(Some(1), Some(1), true, true, true, true, false, false, true, false), HoverAct::Leave);
+        // 离开被点击图标解除静默后立即重新计时
+        assert_eq!(hover_move_act(Some(2), Some(2), true, true, false, false, false, false, false, true), HoverAct::Arm);
+        // 关键回归：鼠标先落阴影区被放大图标包住导致 was==now 但尚未 armed 时，必须启动计时；已 armed 时微动不重置
+        assert_eq!(hover_move_act(Some(1), Some(1), true, true, false, false, false, false, false, false), HoverAct::Arm);
+        assert_eq!(hover_move_act(Some(1), Some(1), true, true, false, false, false, true, false, false), HoverAct::None);
+        assert_eq!(hover_move_act(None, Some(1), true, true, false, false, false, false, false, false), HoverAct::Arm);
+        assert_eq!(hover_move_act(Some(1), Some(2), true, true, false, false, false, true, false, false), HoverAct::Arm);
+        assert_eq!(hover_move_act(None, Some(1), false, true, false, false, false, false, false, false), HoverAct::Cancel);
+        assert_eq!(hover_move_act(Some(1), None, false, true, false, false, false, true, false, false), HoverAct::Cancel);
+        // 预览已打开时：仍在同一应用不动作，换到别的运行中应用（哪怕 was==now）立刻切换，划到无窗口项只触发一次 Leave
+        assert_eq!(hover_move_act(Some(1), Some(1), true, true, true, true, false, false, false, false), HoverAct::None);
+        assert_eq!(hover_move_act(Some(2), Some(2), true, true, true, false, false, false, false, false), HoverAct::Switch);
+        assert_eq!(hover_move_act(Some(1), Some(2), true, true, true, false, false, false, false, false), HoverAct::Switch);
+        assert_eq!(hover_move_act(Some(1), None, false, true, true, false, false, false, false, false), HoverAct::Leave);
+        assert_eq!(hover_move_act(Some(3), Some(3), false, true, true, false, false, false, false, false), HoverAct::None);
+        assert_eq!(hover_move_act(None, Some(1), true, true, false, false, true, false, false, false), HoverAct::Cancel);
+        assert_eq!(hover_move_act(None, Some(1), true, false, false, false, false, false, false, false), HoverAct::Cancel);
+
+        // 放大后图标间缩放缝隙无死区，且未放大图标上方透明区不误命中
+        let icon = 48.0;
+        let gap = 6.0;
+        let k = 1.6;
+        let cw = (icon + gap) * k; // 86.4
+        let sz = icon * k;         // 76.8
+        let pad = (cw - sz) / 2.0; // 4.8
+        let rects = [
+            R::new(100.0 + pad, 51.0, sz, sz),               // 放大图标 0
+            R::new(100.0 + cw + pad, 51.0, sz, sz),          // 放大图标 1
+            R::new(100.0 + 2.0 * cw, 73.0, 13.0, 64.0),      // 分隔线 2
+            R::new(100.0 + 2.0 * cw + 16.0, 80.0, 48.0, 48.0), // 未放大图标 3
+        ];
+        let sep = [false, false, true, false];
+        let is_sep = |i: usize| sep.get(i).copied().unwrap_or(true);
+        // 落在图标 0 与图标 1 正中间的放大缝隙（旧版按 3.0 算这里返回 None）
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + cw - 0.5, 90.0), Some(0));
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + cw + 0.5, 90.0), Some(1));
+        // 分隔线不命中
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 6.0, 90.0), None);
+        // 放大图标顶部凸出底板的部分可命中，但未放大图标上方透明区（y=60 < plate_y=73）不误命中
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 140.0, 60.0), Some(0));
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 30.0, 60.0), None);
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 30.0, 85.0), Some(3));
     }
 }

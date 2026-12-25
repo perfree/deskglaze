@@ -87,6 +87,32 @@ pub fn tray_menu_step(seen: bool, elapsed_ms: u128, in_menu: bool, fg_is_pop: bo
     (seen, MenuAct::Close)
 }
 
+const PREV_OUT: f32 = 5.0;
+const PREV_GAP: f32 = 4.0;
+const PREV_PAD: f32 = 4.0;
+const PREV_HEAD: f32 = 24.0;
+const PREV_TH: f32 = 124.0;
+const PREV_TW_MIN: f32 = 132.0;
+const PREV_TW_MAX: f32 = 224.0;
+const PREV_TH_MIN: f32 = 96.0;
+
+/// 按窗口宽高比计算单张预览卡缩略图区域尺寸，消除固定宽卡导致的左右/上下大白边
+pub fn preview_slot(aspect: Option<f32>) -> (f32, f32) {
+    match aspect.filter(|a| a.is_finite() && *a > 0.1 && *a < 10.0) {
+        Some(a) => {
+            let w = (PREV_TH * a).clamp(PREV_TW_MIN, PREV_TW_MAX);
+            let h = if PREV_TH * a > PREV_TW_MAX { (PREV_TW_MAX / a).clamp(PREV_TH_MIN, PREV_TH) } else { PREV_TH };
+            (w.round(), h.round())
+        }
+        None => (184.0, 112.0),
+    }
+}
+
+/// DWM 缩略图源尺寸是否有效；最小化窗口有时只剩极小标题栏占位，此时退回「已最小化」提示
+pub fn valid_thumb_size(cx: i32, cy: i32, iconic: bool) -> bool {
+    cx > 0 && cy > 0 && (!iconic || cx > 200 || cy > 48)
+}
+
 pub struct Popup {
     pub kind: Kind,
     pub surf: Surface,
@@ -476,8 +502,10 @@ impl App {
             Kind::Apps if self.cfg.apps_radius > 0.0 => self.cfg.apps_radius,
             Kind::Settings => if soft { 18.0 } else { 11.0 },
             Kind::Menu(_) if own > 0.0 => own.min(14.0),
+            Kind::Preview(_) if own > 0.0 => own.min(16.0),
             _ if own > 0.0 => own,
             Kind::Menu(_) => if soft { 13.0 } else { 9.0 },
+            Kind::Preview(_) => if soft { 14.0 } else { 11.0 },
             Kind::Notes => if soft { 22.0 } else { 16.0 },
             _ => if soft { 24.0 } else { 16.0 },
         }
@@ -563,21 +591,29 @@ impl App {
         self.g.look.set(255);
         p.hits = hits;
         for t in p.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } }
-        for (src, r) in thumbs {
+        for (src, r, iconic) in thumbs {
             unsafe {
                 let Ok(t) = DwmRegisterThumbnail(p.surf.hwnd, tasks::hw(src)) else { continue };
                 let sz = DwmQueryThumbnailSourceSize(t).unwrap_or_default();
-                if sz.cx > 0 && sz.cy > 0 {
+                if valid_thumb_size(sz.cx, sz.cy, iconic) {
                     let k = (r.w / sz.cx as f32).min(r.h / sz.cy as f32);
                     let (tw, th) = (sz.cx as f32 * k, sz.cy as f32 * k);
                     let (tx, ty) = (r.x + (r.w - tw) / 2.0, r.y + (r.h - th) / 2.0);
-                    let _ = DwmUpdateThumbnailProperties(t, &DWM_THUMBNAIL_PROPERTIES {
+                    if DwmUpdateThumbnailProperties(t, &DWM_THUMBNAIL_PROPERTIES {
                         dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-                        rcDestination: RECT { left: (tx * s) as i32, top: (ty * s) as i32, right: ((tx + tw) * s) as i32, bottom: ((ty + th) * s) as i32 },
+                        rcDestination: RECT {
+                            left: (tx * s).round() as i32,
+                            top: (ty * s).round() as i32,
+                            right: ((tx + tw) * s).round() as i32,
+                            bottom: ((ty + th) * s).round() as i32,
+                        },
                         opacity: 255, fVisible: true.into(), ..Default::default()
-                    });
+                    }).is_ok() {
+                        p.thumbs.push(t);
+                        continue;
+                    }
                 }
-                p.thumbs.push(t);
+                let _ = DwmUnregisterThumbnail(t);
             }
         }
     }
@@ -585,7 +621,7 @@ impl App {
     // ---------- 内容 ----------
 
     /// 返回 (宽, 高, 最大滚动)
-    fn content(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, thumbs: &mut Vec<(isize, R)>) -> (f32, f32, f32) {
+    fn content(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, thumbs: &mut Vec<(isize, R, bool)>) -> (f32, f32, f32) {
         let (mx, my) = p.mouse;
         let (fg, fg2) = (g.fg(), g.fg2());
         let white = rgba(0xFFFFFF, 1.0);
@@ -689,35 +725,103 @@ impl App {
                 (w, h + 36.0, 0.0)
             }
             Kind::Preview(key) => {
+                enum PrevSrc { Shot(f32, f32), LiveDwm, ColdMinDwm }
                 let v: Vec<_> = self.wins.iter().filter(|w| w.key == *key).take(6).collect();
-                let (cw, ch) = (208.0, 150.0);
-                for (k, w) in v.iter().enumerate() {
-                    let r = R::new(M + 8.0 + k as f32 * (cw + 6.0), M + 8.0, cw, ch);
+                let mut cards = Vec::with_capacity(v.len());
+                for w in &v {
+                    let iconic = unsafe { IsIconic(tasks::hw(w.hwnd)) }.as_bool();
+                    let (src, aspect) = if !iconic {
+                        (PrevSrc::LiveDwm, tasks::window_aspect(w.hwnd, false))
+                    } else if let Some((pw, ph)) = tasks::shot_size(w.hwnd) {
+                        (PrevSrc::Shot(pw as f32, ph as f32), Some(pw as f32 / ph as f32))
+                    } else {
+                        (PrevSrc::ColdMinDwm, tasks::window_aspect(w.hwnd, true))
+                    };
+                    let (tw, th) = preview_slot(aspect);
+                    cards.push((w, src, aspect, tw, th));
+                }
+                let row_th = if cards.is_empty() { 112.0 } else { cards.iter().map(|c| c.4).fold(PREV_TH_MIN, f32::max) };
+                let ch = PREV_HEAD + row_th + PREV_PAD;
+                let liquid = self.pop_look(&p.kind).0 == crate::config::LIQUID;
+                let (rad_card, rad_img) = if liquid { (9.0, 6.0) } else { (7.0, 5.0) };
+                let edge = if g.dark { rgba(0xFFFFFF, 0.14) } else { rgba(0, 0.10) };
+                let app_icon = (!g.dry.get()).then(|| {
+                    self.dock.items.iter().chain(&self.dock.others).find(|i| i.key == *key).and_then(|it| {
+                        let target = if it.icon.is_empty() { &it.target } else { &it.icon };
+                        self.icons.get(&it.icon_key(), target, it.wins.first().copied().unwrap_or(0), 64)
+                    })
+                }).flatten();
+                let mut x = M + PREV_OUT;
+                for (k, (w, src, aspect, tw, _)) in cards.into_iter().enumerate() {
+                    if k > 0 { x += PREV_GAP; }
+                    let cw = tw + 2.0 * PREV_PAD;
+                    let r = R::new(x, M + PREV_OUT, cw, ch);
                     let hv = r.has(mx, my);
-                    g.fill(r, 11.0, if hv { g.hover() } else { rgba(0, 0.0) });
-                    g.text(&w.title, R::new(r.x + 9.0, r.y + 3.0, cw - 38.0, 24.0), 12.0, false, Al::L, fg);
+                    if hv { g.fill(r, rad_card, g.hover()); }
+                    g.text(&w.title, R::new(r.x + 6.0, r.y + 1.0, cw - 32.0, 22.0), 12.0, false, Al::L, fg);
                     hits.push((r, Act::Activate(w.hwnd)));
-                    let c = R::new(r.x + cw - 27.0, r.y + 5.0, 20.0, 20.0);
+                    let c = R::new(r.x + cw - 23.0, r.y + 2.0, 20.0, 20.0);
                     if hv {
-                        g.circle(c.x + 10.0, c.y + 10.0, 9.0, if c.has(mx, my) { rgba(0xFF5F57, 1.0) } else { g.hover() });
+                        g.circle(c.x + 10.0, c.y + 10.0, 8.5, if c.has(mx, my) { rgba(0xFF5F57, 1.0) } else { g.hover() });
                         g.glyph(0xE711, c, 8.0, if c.has(mx, my) { white } else { fg });
                     }
                     hits.push((c, Act::CloseWin(w.hwnd)));
-                    let t = R::new(r.x + 8.0, r.y + 30.0, cw - 16.0, ch - 38.0);
-                    if unsafe { IsIconic(tasks::hw(w.hwnd)) }.as_bool() {
-                        g.fill(t, 7.0, g.card());
-                        if let Some((b, pw, ph)) = tasks::shot(w.hwnd, |pw, ph, px| g.bitmap_wh(pw, ph, px).map(|b| (b, pw as f32, ph as f32))).flatten() {
-                            let k = (t.w / pw).min(t.h / ph);
-                            let (tw, th) = (pw * k, ph * k);
-                            g.image_round(&b, R::new(t.x + (t.w - tw) / 2.0, t.y + (t.h - th) / 2.0, tw, th), 7.0);
+                    let t = R::new(r.x + PREV_PAD, r.y + PREV_HEAD, tw, row_th);
+                    let draw_fallback = |slot: R| {
+                        g.fill(slot, rad_img, g.card());
+                        g.stroke(slot.inset(0.4), rad_img, edge, 0.8);
+                        if let Some(ic) = &app_icon {
+                            let sz = 32.0;
+                            g.image(ic, R::new(slot.x + (slot.w - sz) / 2.0, slot.y + (slot.h - sz - 20.0) / 2.0, sz, sz), 0.92);
+                            g.text(t!("preview.minimized"), R::new(slot.x + 4.0, slot.y + (slot.h + sz - 12.0) / 2.0, slot.w - 8.0, 18.0), 11.5, false, Al::C, fg2);
                         } else {
-                            // 启动前就最小化、还没有最后一帧时，改用 DWM 缩略图；绑不上再显示原来的提示
-                            g.text(t!("preview.minimized"), t, 12.0, false, Al::C, fg2);
-                            thumbs.push((w.hwnd, t));
+                            g.text(t!("preview.minimized"), slot, 12.0, false, Al::C, fg2);
                         }
-                    } else { thumbs.push((w.hwnd, t)); }
+                    };
+                    match src {
+                        PrevSrc::Shot(pw, ph) => {
+                            let scale = (t.w / pw).min(t.h / ph);
+                            let (iw, ih) = (pw * scale, ph * scale);
+                            let img = R::new(t.x + (t.w - iw) / 2.0, t.y + (t.h - ih) / 2.0, iw, ih);
+                            if !g.dry.get() {
+                                if let Some(b) = tasks::shot(w.hwnd, |pw, ph, px| g.bitmap_wh(pw, ph, px)).flatten() {
+                                    g.image_round(&b, img, rad_img);
+                                    g.stroke(img.inset(0.4), rad_img, edge, 0.8);
+                                } else {
+                                    draw_fallback(t);
+                                }
+                            }
+                        }
+                        PrevSrc::LiveDwm => {
+                            if !g.dry.get() {
+                                if let Some(a) = aspect.filter(|a| a.is_finite() && *a > 0.1 && *a < 10.0) {
+                                    let scale = (t.w / a).min(t.h);
+                                    let (iw, ih) = (a * scale, scale);
+                                    let img = R::new(t.x + (t.w - iw) / 2.0, t.y + (t.h - ih) / 2.0, iw, ih);
+                                    g.stroke(img.inset(-0.5), 1.5, edge, 0.8);
+                                }
+                            }
+                            thumbs.push((w.hwnd, t, false));
+                        }
+                        PrevSrc::ColdMinDwm => {
+                            // 尚无缓存帧的冷启动最小化窗口：底层铺图标+提示（与 DWM 目标矩形严格同框），顶层挂 DWM 缩略图；
+                            // DWM 有实时纹理时完整盖住底层，被系统回收画不出像素时也不露空白洞
+                            let slot = match aspect.filter(|a| a.is_finite() && *a > 0.1 && *a < 10.0) {
+                                Some(a) => {
+                                    let scale = (t.w / a).min(t.h);
+                                    let (iw, ih) = (a * scale, scale);
+                                    R::new(t.x + (t.w - iw) / 2.0, t.y + (t.h - ih) / 2.0, iw, ih)
+                                }
+                                None => t,
+                            };
+                            draw_fallback(slot);
+                            thumbs.push((w.hwnd, t, true));
+                        }
+                    }
+                    x += cw;
                 }
-                (10.0 + v.len().max(1) as f32 * (cw + 6.0), ch + 16.0, 0.0)
+                let total_w = if v.is_empty() { 184.0 + 2.0 * (PREV_PAD + PREV_OUT) } else { x - M + PREV_OUT };
+                (total_w, ch + 2.0 * PREV_OUT, 0.0)
             }
             Kind::Toast(n) => {
                 let r = R::new(M, M, 340.0, 74.0);
@@ -895,15 +999,27 @@ impl App {
             if self.bar_drag(x, y) { return; }
             let n = self.bar_hit(x, y);
             self.tray_hover(n.as_ref());
-            if n != self.bar.hover {
+            let bar_key = n.as_ref().and_then(|h| self.bar_item(h)).map(|i| self.dock.items[i].key.as_str());
+            let unmuted = crate::dock::should_clear_mute(self.dock.hover_mute.as_ref().map(|(k, pt)| (k.as_str(), *pt)), bar_key, crate::dock::cursor_pt(), true);
+            if unmuted { self.dock.hover_mute = None; }
+            if n != self.bar.hover || unmuted {
+                let changed = n != self.bar.hover;
                 self.bar.hover = n.clone();
                 // 菜单已展开时，滑过相邻标题直接切换
                 let menuish = matches!(n, Some(Hit::Logo | Hit::App | Hit::Edit | Hit::Window | Hit::Native(_)));
                 let task = matches!(n, Some(Hit::Task(_) | Hit::Win(_)));
-                if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) { if task { self.hover_preview(); } else { self.timer(T_LEAVE, 220); } }
-                else if task && self.pop.is_none() { self.timer(T_HOVER, 420); } else { self.untimer(T_HOVER); }
-                if menuish && matches!(&self.pop, Some(Popup { kind: Kind::Menu(_), at: At::Below(_), .. })) { self.bar_click(0, x, y); }
-                self.draw_bar();
+                let has_win = n.as_ref().and_then(|h| self.bar_item(h)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
+                let muted = self.dock.hover_mute.is_some();
+                let dock_armed = self.dock.armed || self.rest.iter().any(|v| v.dock.armed);
+                if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) {
+                    if task && has_win && !muted { self.hover_preview(); } else { if !dock_armed { self.untimer(T_HOVER); } self.timer(T_LEAVE, 220); }
+                } else if task && has_win && self.pop.is_none() && !muted {
+                    self.timer(T_HOVER, 420);
+                } else if !dock_armed {
+                    self.untimer(T_HOVER);
+                }
+                if changed && menuish && matches!(&self.pop, Some(Popup { kind: Kind::Menu(_), at: At::Below(_), .. })) { self.bar_click(0, x, y); }
+                if changed { self.draw_bar(); }
             }
             return;
         }
@@ -930,6 +1046,7 @@ impl App {
         if self.is_isle(h) { return self.island_leave(); }
         if h == self.dock.surf.hwnd.0 as isize {
             if self.dock.drag.is_none() { self.dock.mouse = None; }
+            if !self.dock.cursor_over() && self.dock.cursor_at().is_none() { self.dock.hover_mute = None; }
             self.dock.dirty = true;
             self.dock.armed = false;
             // 离开的消息可能晚到，别把另一块屏刚开始的计时取消了
@@ -939,8 +1056,9 @@ impl App {
             self.timer(T_LEAVE, 300);
         } else if h == self.bar.surf.hwnd.0 as isize {
             self.bar.hover = None;
+            if !self.bar.cursor_over() && !self.dock.cursor_over() && self.dock.cursor_at().is_none() { self.dock.hover_mute = None; }
             self.tray_hover(None);
-            self.untimer(T_HOVER);
+            if !self.dock.armed && !self.rest.iter().any(|v| v.dock.armed) { self.untimer(T_HOVER); }
             self.timer(T_LEAVE, 220);
             self.draw_bar();
         } else if self.is_toast(h) {
@@ -1275,7 +1393,14 @@ impl App {
             Act::CloseAll(v) => v.into_iter().for_each(tasks::close),
             Act::Min(h) => self.win_min(h),
             Act::Zoom(h) => tasks::zoom(h),
-            Act::MinAll(v) => v.into_iter().for_each(tasks::minimize),
+            Act::MinAll(v) => {
+                if self.cfg.previews {
+                    for &h in v.iter().take(6) {
+                        if !tasks::has_shot(h) && tasks::capture_now(h) { self.shots.insert(h, Instant::now()); }
+                    }
+                }
+                v.into_iter().for_each(tasks::minimize);
+            }
             Act::Cmd(h, id) => unsafe { let _ = PostMessageW(Some(tasks::hw(h)), WM_COMMAND, WPARAM(id as usize), LPARAM(0)); },
             Act::Pin(k) => {
                 if let Some(i) = self.dock.items.iter_mut().find(|i| i.key == k) { i.pinned = true; }
@@ -1557,5 +1682,18 @@ mod tests {
         assert_eq!(tray_menu_step(true, 600, false, true, false, true, false), (true, MenuAct::Done));
         // 应用本身忽略右键、500ms 未弹出菜单：停止轮询且保持打开
         assert_eq!(tray_menu_step(false, 520, false, true, false, true, false), (false, MenuAct::Done));
+    }
+    #[test]
+    fn preview_slot_adapts_aspect_and_validates_dwm_size() {
+        assert_eq!(preview_slot(Some(1548.0 / 1059.0)), (181.0, 124.0));
+        assert_eq!(preview_slot(Some(16.0 / 9.0)), (220.0, 124.0));
+        assert_eq!(preview_slot(Some(2560.0 / 1306.0)), (224.0, 114.0));
+        assert_eq!(preview_slot(Some(0.6)), (132.0, 124.0));
+        assert_eq!(preview_slot(None), (184.0, 112.0));
+
+        assert!(valid_thumb_size(1548, 1059, true));
+        assert!(!valid_thumb_size(160, 28, true));
+        assert!(!valid_thumb_size(0, 0, false));
+        assert!(valid_thumb_size(160, 28, false));
     }
 }

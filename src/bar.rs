@@ -81,6 +81,12 @@ impl Bar {
         std::mem::replace(&mut self.minute, m) != m
     }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
+    pub fn cursor_over(&self) -> bool {
+        if !self.surf.shown.get() { return false; }
+        let p = crate::dock::cursor_pt();
+        let s = &self.surf;
+        p.0 >= s.x && p.0 < s.x + s.w && p.1 >= s.y && p.1 < s.y + s.h
+    }
 }
 
 pub const WEEK: [&str; 7] = ["week.0", "week.1", "week.2", "week.3", "week.4", "week.5", "week.6"];
@@ -516,6 +522,11 @@ impl App {
             }
         }
         if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..))) = hit {
+            if matches!(h, Hit::Task(_) | Hit::Win(_)) {
+                self.untimer(crate::app::T_HOVER);
+                self.dock.armed = false;
+                self.dock.hover_mute = self.bar_item(&h).map(|i| (self.dock.items[i].key.clone(), crate::dock::cursor_pt()));
+            }
             self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false });
             unsafe { SetCapture(self.bar.surf.hwnd); }
             if let Hit::Tray(hw, u) = h {
@@ -583,6 +594,8 @@ impl App {
         if let Hit::Task(_) | Hit::Win(_) = &h {
             let Some(i) = self.bar_item(&h) else { return };
             self.untimer(crate::app::T_HOVER);
+            self.dock.armed = false;
+            self.dock.hover_mute = Some((self.dock.items[i].key.clone(), crate::dock::cursor_pt()));
             if let (Hit::Win(w), 0 | 3) = (&h, btn) {
                 let w = *w;
                 self.close_pop();

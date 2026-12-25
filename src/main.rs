@@ -231,6 +231,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 fn shutdown_clean() {
+    if !cfg!(feature = "shot") { tasks::save_shots(); }
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
     let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
     drop(a);
