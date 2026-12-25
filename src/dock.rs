@@ -169,6 +169,7 @@ impl App {
     /// 固定项 + 运行中的窗口 → Dock 条目
     pub fn sync_dock(&mut self) {
         self.home(|a| a.listers = a.find_listers());
+        if self.cfg.show_bin { tasks::bin_async(self.ctl); }
         self.each(|a| a.sync_one());
         // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放
         let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().map(|i| i.icon_key().into_owned())).collect();
@@ -211,7 +212,7 @@ impl App {
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.cfg.show_bin {
             if !v.is_empty() { v.push(mk(K::Sep, "", "#sep2")); }
-            self.dock.bin_full = tasks::bin_full();
+            self.dock.bin_full = tasks::bin_cached();
             v.push(mk(K::Bin, "回收站", "#bin"));
         }
         // 单独设过图标的；其次是图标文件夹里同名的图片
@@ -673,7 +674,7 @@ impl App {
         self.dock.dirty = true;
         let it = i.map(|i| self.dock.items[i].clone());
         match it {
-            Some(it) if it.k == K::Bin => tasks::recycle(&files),
+            Some(it) if it.k == K::Bin => tasks::recycle(&files, self.ctl),
             Some(it) if it.k == K::App && !files.iter().all(|f| is_app(f)) && !it.target.starts_with("shell:") => {
                 for f in &files { tasks::launch(&it.target, &format!("\"{f}\"")); }
             }

@@ -80,6 +80,7 @@ pub const NOTE_BORN: usize = 20;
 pub const NOTE_STORE: usize = 21;
 pub const NOTE_PICS: usize = 22;
 pub const NOTE_GLASS: usize = 23;
+pub const NOTE_BIN: usize = 24;
 pub const NOTE_UPDATE: usize = 40;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");

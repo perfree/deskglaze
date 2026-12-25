@@ -275,9 +275,98 @@ pub fn stock_icon(id: SHSTOCKICONID) -> Option<Pixels> {
     }
 }
 
+static BIN_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn bin_cached() -> bool {
+    BIN_FULL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn user_sid() -> Option<&'static str> {
+    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SID.get_or_init(|| unsafe {
+        use windows::Win32::Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+        let mut tok = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).ok()?;
+        let mut need = 0u32;
+        let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut need);
+        if (need as usize) < size_of::<TOKEN_USER>() { let _ = CloseHandle(tok); return None; }
+        let mut buf = vec![0u64; (need as usize).div_ceil(size_of::<u64>())];
+        let ok = GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr() as _), (buf.len() * size_of::<u64>()) as u32, &mut need).is_ok();
+        let _ = CloseHandle(tok);
+        if !ok { return None; }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut p = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut p).ok()?;
+        let s = p.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(p.0 as _)));
+        s
+    }).as_deref()
+}
+
+fn has_bin_entry(pat: &str) -> bool {
+    use windows::Win32::Storage::FileSystem::*;
+    unsafe {
+        let mut fd = WIN32_FIND_DATAW::default();
+        let Ok(h) = FindFirstFileExW(&HSTRING::from(pat), FindExInfoBasic, &mut fd as *mut _ as _, FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0)) else {
+            return false;
+        };
+        let mut found = false;
+        loop {
+            if fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+                found = true;
+                break;
+            }
+            if FindNextFileW(h, &mut fd).is_err() { break; }
+        }
+        let _ = FindClose(h);
+        found
+    }
+}
+
+/// 快速判断回收站是否非空：只探测本地卷 `$Recycle.Bin` 是否存在任意 `$I*` 条目，找到第 1 个即停。
+/// 避免 `SHQueryRecycleBinW` 全量遍历所有条目（文件多或被安全软件 Hook `CreateFileW` 时会耗时数分钟）。
 pub fn bin_full() -> bool {
-    let mut i = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-    unsafe { SHQueryRecycleBinW(None, &mut i).is_ok() && i.i64NumItems > 0 }
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE};
+    let sid = user_sid();
+    unsafe {
+        let mut prev = THREAD_ERROR_MODE(0);
+        let changed = SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut prev)).is_ok();
+        let mask = GetLogicalDrives();
+        let mut full = false;
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 { continue; }
+            let drive = (b'A' + i as u8) as char;
+            let root = HSTRING::from(format!("{drive}:\\"));
+            // 3 = DRIVE_FIXED, 2 = DRIVE_REMOVABLE（不触碰光驱和网络驱动器）
+            let dt = GetDriveTypeW(&root);
+            if dt != 3 && dt != 2 { continue; }
+            if let Some(sid) = sid {
+                if has_bin_entry(&format!("{drive}:\\$Recycle.Bin\\{sid}\\$I*")) { full = true; break; }
+            }
+            // FAT32 / exFAT 等无 SID 子目录的卷直接将 `$I*` 放在 `$Recycle.Bin` 下
+            if has_bin_entry(&format!("{drive}:\\$Recycle.Bin\\$I*")) { full = true; break; }
+        }
+        if changed { let _ = SetThreadErrorMode(prev, None); }
+        full
+    }
+}
+
+/// 后台核对回收站状态，避免阻塞界面线程；查询期间又有请求则结束后再查一次
+pub fn bin_async(ui: HWND) {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static WANT: AtomicUsize = AtomicUsize::new(0);
+    if WANT.fetch_add(1, SeqCst) > 0 { return; }
+    let ui = ui.0 as isize;
+    let r = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || loop {
+        let n = WANT.load(SeqCst);
+        let v = bin_full();
+        if BIN_FULL.swap(v, SeqCst) != v {
+            unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_BIN), LPARAM(0)); }
+        }
+        if WANT.compare_exchange(n, 0, SeqCst, SeqCst).is_ok() { return; }
+    });
+    if r.is_err() { WANT.store(0, SeqCst); }
 }
 
 pub fn display_name(target: &str) -> Option<String> {
@@ -454,15 +543,17 @@ pub fn launch(target: &str, args: &str) {
     });
 }
 
-pub fn recycle(files: &[String]) {
+pub fn recycle(files: &[String], ui: HWND) {
     let mut from: Vec<u16> = files.iter().flat_map(|f| f.encode_utf16().chain([0])).collect();
     from.push(0);
+    let ui = ui.0 as isize;
     let _ = std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // FOF_ALLOWUNDO：只进回收站，绝不直接删除；放不进回收站时系统会弹窗询问
         let mut o = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO.0 | FOF_WANTNUKEWARNING.0) as u16, ..Default::default() };
         let _ = SHFileOperationW(&mut o);
         CoUninitialize();
+        bin_async(HWND(ui as _));
     });
 }
 
@@ -508,4 +599,32 @@ pub fn all_apps() -> Vec<crate::launcher::Item> {
     v.sort_by_key(|a| a.name.to_lowercase());
     v.dedup_by(|a, b| a.target == b.target);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bin_entry_matches_only_index_files() {
+        let dir = std::env::temp_dir().join(format!("deskglaze_bin_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pat = format!("{}\\$I*", dir.display());
+        assert!(!has_bin_entry(&pat));
+        std::fs::write(dir.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
+        std::fs::write(dir.join("$R123456.txt"), b"data").unwrap();
+        std::fs::create_dir(dir.join("$Isubdir")).unwrap();
+        assert!(!has_bin_entry(&pat));
+        std::fs::write(dir.join("$I123456.txt"), b"meta").unwrap();
+        assert!(has_bin_entry(&pat));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bin_full_is_fast() {
+        let t = std::time::Instant::now();
+        let _ = bin_full();
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "bin_full took {:?}", t.elapsed());
+    }
 }

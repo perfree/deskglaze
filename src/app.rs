@@ -934,6 +934,7 @@ impl App {
                     // 「夜间自动」按钟点切换
                     if self.cfg.theme == 3 && self.cfg.dark() != self.g.dark { self.g.dark = self.cfg.dark(); self.redraw_all(); }
                     self.st.battery = sys::battery(); notify::send(notify::Cmd::Sync); taskbar::keep_hidden(); self.each(|a| a.check_reserve());
+                    if self.cfg.show_bin { tasks::bin_async(self.ctl); }
                     // 只改缩放时系统不一定通知
                     if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); } }
                 self.draw_bars();
@@ -1182,6 +1183,12 @@ impl App {
             NOTE_LENS => { self.each(|a| a.close_pop()); self.toast = None; self.rebuild_surfaces(); self.prefs_rebuild(); self.draw_prefs(); }
             // 面板或横幅的玻璃画好了第一帧
             NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.draw_pop(); } if a.toast.is_some() { a.draw_toast(); } }),
+            NOTE_BIN => {
+                let full = tasks::bin_cached();
+                let mut changed = false;
+                self.each(|a| if a.dock.bin_full != full { a.dock.bin_full = full; changed = true; });
+                if changed { self.dirty_docks(); }
+            }
             NOTE_CLIP => self.isle_clip(),
             NOTE_MON => self.mon_tick(),
             NOTE_PICS => self.draw_prefs(),

@@ -1145,7 +1145,15 @@ impl App {
             Act::Shut(x) => sys::shutdown(x),
             Act::Settings => self.open(Kind::Settings, At::Center),
             Act::Quit => unsafe { let _ = PostMessageW(Some(self.ctl), WM_CLOSE, WPARAM(0), LPARAM(0)); },
-            Act::EmptyBin => { std::thread::spawn(|| unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); let _ = SHEmptyRecycleBinW(None, None, 0); }); }
+            Act::EmptyBin => {
+                let ui = self.ctl.0 as isize;
+                std::thread::spawn(move || unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    let _ = SHEmptyRecycleBinW(None, None, 0);
+                    CoUninitialize();
+                    tasks::bin_async(HWND(ui as _));
+                });
+            }
             Act::NoteOpen(id, m) => {
                 self.leave = self.sub.is_some();
                 notify::send(notify::Cmd::Remove(id));
