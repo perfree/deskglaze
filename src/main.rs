@@ -11,6 +11,7 @@ mod desk;
 mod dock;
 mod fx;
 mod gfx;
+mod glide;
 mod helper;
 mod island;
 mod jump;
@@ -37,6 +38,7 @@ mod user;
 mod view;
 mod wall;
 mod weather;
+mod wifi;
 mod tasks;
 mod tray;
 
@@ -80,7 +82,8 @@ pub const NOTE_BORN: usize = 20;
 pub const NOTE_STORE: usize = 21;
 pub const NOTE_PICS: usize = 22;
 pub const NOTE_GLASS: usize = 23;
-pub const NOTE_BIN: usize = 24;
+pub const NOTE_WIFI: usize = 24;
+pub const NOTE_BIN: usize = 25;
 pub const NOTE_UPDATE: usize = 40;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
@@ -98,6 +101,7 @@ pub enum Ev {
     Char(isize, u16),
     Blur(isize),
     Focus(isize),
+    Cancel(isize),
     Drop(isize, Vec<String>, i32, i32),
     Timer(usize),
     Hotkey(usize),
@@ -159,6 +163,7 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),
         // 激活时必须自己取得键盘焦点，否则按键不会送到这个窗口
         WM_ACTIVATE => { let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
+        WM_CAPTURECHANGED => emit(Ev::Cancel(id)),
         WM_MOUSEACTIVATE => {
             let na = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0;
             return LRESULT(if na { MA_NOACTIVATE } else { MA_ACTIVATE } as isize);
@@ -224,6 +229,7 @@ fn shutdown_clean() {
     lens::set(false, HWND::default());
     fx::stop();
     tray::stop();
+    notify::quit();
     taskbar::restore(false);
 }
 
@@ -281,6 +287,7 @@ fn main() {
             if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } std::thread::sleep(std::time::Duration::from_millis(1500)); }
             taskbar::restore(true);
             fx::rescue();
+            notify::quit();
             return;
         }
         Some("--quit") => { if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } return; }

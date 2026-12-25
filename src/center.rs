@@ -145,9 +145,10 @@ impl App {
                     let q = R::new(x + 14.0, y + 13.0, 38.0, 38.0);
                     if !dry {
                         let t = notify::target(&n.aumid);
-                        match if n.aumid.is_empty() { None } else { self.icons.get(&t, &t, 0, 64) } {
-                            Some(b) => g.image(&b, q, 1.0),
-                            None => { g.fill(q, 9.0, g.track()); g.glyph(0xEA8F, q, 17.0, g.fg2()); }
+                        match (self.icons.note(n.id), if n.aumid.is_empty() { None } else { self.icons.get(&t, &t, 0, 64) }) {
+                            (Some((b, round)), _) => g.image_round(&b, q, if round { q.w / 2.0 } else { 9.0 }),
+                            (_, Some(b)) => g.image(&b, q, 1.0),
+                            _ => { g.fill(q, 9.0, g.track()); g.glyph(0xEA8F, q, 17.0, g.fg2()); }
                         }
                     }
                     let (tx, tw) = (x + 64.0, W - 82.0);

@@ -22,7 +22,8 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
     let k = (r.w - 26.0) * v.clamp(0.0, 1.0);
     let t = R::new(r.x, y + 10.5, r.w, 5.0);
     g.fill(t, 2.5, g.track());
-    g.fill(R::new(t.x, t.y, k + 13.0, 5.0), 2.5, g.accent);
+    // 在最左边时不露出一截
+    if k > 0.5 { g.fill(R::new(t.x, t.y, k + 13.0, 5.0), 2.5, g.accent); }
     g.knob(R::new(r.x + k + 1.0, y + 5.0, 24.0, 16.0));
     hits.push((r, a));
 }
@@ -31,7 +32,7 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 pub enum Act {
     None, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Pin(String), Unpin(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Shut(&'static str), Settings, Quit,
-    EmptyBin, Vol, Mute, Bright, Wifi, Bt, Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
+    EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), Place(u8, usize), Shift(u8, i32),
     Plug(String), PlugRun(String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
@@ -54,15 +55,37 @@ impl Mi {
 }
 
 #[derive(Clone, Debug)]
-pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, /** 插件自己的面板 */ Panel(String) }
+pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, Wifi, /** 插件自己的面板 */ Panel(String) }
 impl Kind {
     pub fn id(&self) -> u32 {
-        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10 }
+        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11 }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum At { Below(f32), BelowRight(f32), /** 以 x 为中心，贴着顶栏 */ Mid(f32), /** 左右两侧的 Dock 旁边：(纵向中心, 离边距离, 右侧) */ Beside(f32, f32, bool), Above(f32, f32), Center, /** 通知位置：0 右上 1 中上 2 左上 3 右下 */ Corner(u8), /** 左上角 */ Free(f32, f32), /** 鼠标处，放不下时翻到另一侧 */ Point(f32, f32) }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MenuAct { Keep, Done, Refocus, Close }
+
+/// 溢出面板里右键托盘图标后，跟踪应用菜单的生命周期
+#[derive(Clone, Copy, Debug)]
+pub struct TrayMenu { pub pid: u32, pub at: Instant, pub seen: bool }
+
+/// 根据当前前台窗口与系统菜单状态决定托盘溢出面板该保持、还焦点还是收起
+pub fn tray_menu_step(seen: bool, elapsed_ms: u128, in_menu: bool, fg_is_pop: bool, fg_same_pid: bool, fg_visible: bool, fg_popup_menu: bool) -> (bool, MenuAct) {
+    if in_menu || (fg_same_pid && fg_popup_menu) {
+        return (true, MenuAct::Keep);
+    }
+    if fg_is_pop {
+        return if seen || elapsed_ms >= 500 { (seen, MenuAct::Done) } else { (false, MenuAct::Keep) };
+    }
+    if fg_same_pid {
+        if fg_visible { return (seen, MenuAct::Close); }
+        return if !seen && elapsed_ms < 500 { (false, MenuAct::Keep) } else { (seen, MenuAct::Refocus) };
+    }
+    (seen, MenuAct::Close)
+}
 
 pub struct Popup {
     pub kind: Kind,
@@ -72,7 +95,7 @@ pub struct Popup {
     pub mouse: (f32, f32),
     pub scroll: f32,
     pub tab: usize,
-    max: f32,
+    pub max: f32,
     pub query: String,
     pub month: i32,
     drag: Option<(R, Act)>,
@@ -91,7 +114,7 @@ pub struct Popup {
     from: isize,
 }
 impl Drop for Popup {
-    fn drop(&mut self) { for t in self.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } } }
+    fn drop(&mut self) { if matches!(self.kind, Kind::Wifi) { crate::wifi::stop(); } for t in self.thumbs.drain(..) { unsafe { let _ = DwmUnregisterThumbnail(t); } } }
 }
 impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
@@ -109,6 +132,7 @@ impl Popup {
         p.x >= s.x && p.x < s.x + s.w && p.y >= s.y && p.y < s.y + s.h + 12
     }
     fn hit(&self) -> Option<usize> { self.hits.iter().rposition(|h| h.0.has(self.mouse.0, self.mouse.1)) }
+    pub fn hit_act(&self) -> Option<Act> { self.hit().map(|i| self.hits[i].1.clone()) }
 }
 
 pub fn edit_menu() -> Vec<Mi> {
@@ -201,14 +225,9 @@ impl App {
     }
 
     /// Dock 自身（空白处、应用程序按钮）的右键菜单
-    pub fn dock_self_menu(&self) -> Vec<Mi> {
-        vec![
-            mi("放大图标", Act::Toggle("magnify")).check(self.cfg.magnify), mi("自动隐藏", Act::Toggle("autohide")).check(self.cfg.autohide),
-            if self.rest.is_empty() { mi("显示顶栏", Act::Toggle("bar")).check(self.cfg.bar) } else { mi("在这块屏幕显示顶栏", Act::Screen(self.id.clone(), false)).check(self.cfg.bar_on()) },
-            if self.rest.is_empty() { sep() } else { mi("在这块屏幕显示 Dock", Act::Screen(self.id.clone(), true)).check(self.cfg.dock_on()) },
-            mi("DeskGlaze 设置…", Act::Settings), sep(), mi("退出并恢复系统任务栏", Act::Quit),
-        ]
-    }
+    pub fn dock_self_menu(&self) -> Vec<Mi> { dock_menu_items(&self.cfg, &self.id, !self.rest.is_empty()) }
+    /// 顶栏空白处的右键菜单：自动隐藏优先作用于顶栏，并与 Dock 开关明确区分
+    pub fn bar_self_menu(&self) -> Vec<Mi> { bar_menu_items(&self.cfg, &self.id, !self.rest.is_empty()) }
     pub fn plugin_menu(&self, i: usize) -> Vec<Mi> {
         let Some(p) = self.plugins.list.get(i) else { return vec![] };
         let mut v = vec![head(&p.name)];
@@ -298,12 +317,14 @@ impl App {
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         self.pop = Some(p);
         self.draw_pop();
-        if !passive && !cfg!(feature = "shot") { unsafe { let _ = SetForegroundWindow(h); } }
+        if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); } }
         self.apps_focus();
         self.dock.dirty = true;
     }
 
     pub fn close_pop(&mut self) {
+        self.tray_menu = None;
+        self.untimer(T_TRAY_MENU);
         let Some(p) = self.pop.take() else { return };
         if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); }
         let (apps, front) = (matches!(p.kind, Kind::Apps), unsafe { GetForegroundWindow() } == p.surf.hwnd);
@@ -405,6 +426,7 @@ impl App {
         self.timer(T_TOAST, (self.cfg.toast_secs * 1000.0) as u32);
     }
     pub fn draw_toast(&mut self) {
+        if self.away() { return self.home(|a| a.draw_toast()); }
         let Some(mut p) = self.toast.take() else { return };
         self.render(&mut p);
         self.toast = Some(p);
@@ -497,7 +519,10 @@ impl App {
             At::Center => ((sw - fw) / 2.0, (sh - fh) / 2.0),
         };
         let (x, y) = if matches!(p.at, At::Free(..)) { (x.clamp(90.0 - fw, sw - 90.0), y.clamp(top - M, sh - 60.0)) } else { (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0)) };
+        let was = (p.surf.w, p.surf.h);
         p.surf.place(self.screen.left + (x * s).round() as i32, self.screen.top + (y * s).round() as i32, (fw * s).round() as i32, (fh * s).round() as i32);
+        // 大小变了是一张新的空画布，必须整个画
+        let part = self.glide.part.get().filter(|_| matches!(p.kind, Kind::Settings) && was == (p.surf.w, p.surf.h));
         let rad = self.pop_rad(&p.kind);
         let plate = if full { R::new(0.0, 0.0, fw, fh) } else { R::new(M, M, w, h) };
         let mut look = self.pop_look(&p.kind);
@@ -509,7 +534,7 @@ impl App {
         if !loose { p.surf.glass(blur.then_some(plate), rad, op); }
         hits.clear();
         thumbs.clear();
-        p.surf.draw(&self.g, |g| {
+        p.surf.draw_in(&self.g, 255, part, |g| {
             if !loose { g.plate(plate, rad, look); }
             self.content(g, p, &mut hits, &mut thumbs);
         });
@@ -572,6 +597,7 @@ impl App {
             Kind::Control => self.control(g, p, hits),
             Kind::Clock => self.clock(g, p, hits),
             Kind::Monitor => self.monitor(g, p, hits),
+            Kind::Wifi => self.wifi(g, p, hits),
             Kind::Panel(id) => self.panel(g, p, id, hits),
             Kind::Notes => self.notes(g, p, hits),
             Kind::Apps => self.apps(g, p, hits),
@@ -579,18 +605,58 @@ impl App {
             Kind::Tray => {
                 // 平时只放收起来的图标；编辑时列出全部，点一下切换是否常驻
                 let ic = tray::snap(|_| true);
-                let (show, rest) = self.cfg.tray_split(&ic);
+                let (show, rest) = self.cfg.tray_view(&ic);
                 let edit = p.tab == 1;
                 let v: Vec<usize> = if edit { let mut v = [show.clone(), rest].concat(); v.sort(); v } else { rest };
+                let drag = (!edit).then(|| self.tray_drag.as_ref().filter(|d| d.on)).flatten();
                 let cell = |k: usize| R::new(M + 10.0 + (k % 6) as f32 * 42.0, M + 10.0 + (k / 6) as f32 * 42.0, 40.0, 40.0);
-                let mut tip = if edit { "点图标切换：打勾的常驻顶栏".to_string() } else if v.is_empty() { "没有收起的图标".into() } else { "收起的图标".into() };
+                let mut tip = if edit {
+                    "点图标切换：打勾的常驻顶栏".to_string()
+                } else if let Some(d) = drag {
+                    match (d.from, d.drop) {
+                        (crate::bar::TrayFrom::Bar, crate::bar::TrayDrop::Pop(_) | crate::bar::TrayDrop::Collapse) => "松手收进「更多」",
+                        (crate::bar::TrayFrom::Pop, crate::bar::TrayDrop::Bar(..)) => "松手常驻顶栏",
+                        (_, crate::bar::TrayDrop::Pop(_) | crate::bar::TrayDrop::Bar(..)) => "松手调整位置",
+                        _ => "拖动图标调整位置",
+                    }.into()
+                } else if v.is_empty() {
+                    "没有收起的图标".into()
+                } else if self.cfg.tray_drag {
+                    "拖动可排序或移至顶栏".into()
+                } else {
+                    "收起的图标".into()
+                };
                 for (k, &n) in v.iter().enumerate() {
                     let (r, i) = (cell(k), &ic[n]);
                     let on = show.contains(&n);
-                    if r.has(mx, my) { g.fill(r, 9.0, g.hover()); tip = tray::label(i, &ic); }
-                    if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) { g.image(b, r.inset(10.0), if edit && !on { 0.45 } else { 1.0 }); }
+                    let dim = drag.is_some_and(|d| (d.hwnd, d.uid) == (i.hwnd, i.uid));
+                    if drag.is_none() && r.has(mx, my) { g.fill(r, 9.0, g.hover()); tip = tray::label(i, &ic); }
+                    if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) {
+                        let n = (self.cfg.bar_icon + 1.0).clamp(16.0, 20.0);
+                        g.image(b, R::new(r.x + (r.w - n) / 2.0, r.y + (r.h - n) / 2.0, n, n), if dim { 0.35 } else if edit && !on { 0.45 } else { 1.0 });
+                    }
                     if edit && on { let q = R::new(r.x + 25.0, r.y + 25.0, 13.0, 13.0); g.fill(q, 6.5, g.accent); g.glyph(0xE73E, q, 8.0, rgba(0xFFFFFF, 1.0)); }
                     hits.push((r, if edit { Act::TrayKeep(self.cfg.tray_key(i, &ic), !on) } else { Act::Tray(i.hwnd, i.uid) }));
+                }
+                if let Some(d) = drag {
+                    if let crate::bar::TrayDrop::Pop(idx) = d.drop {
+                        let src = (d.from == crate::bar::TrayFrom::Pop).then(|| v.iter().position(|&n| (ic[n].hwnd, ic[n].uid) == (d.hwnd, d.uid))).flatten();
+                        if src != Some(idx) {
+                            if v.is_empty() {
+                                g.stroke(cell(0).inset(1.0), 9.0, g.accent, 1.6);
+                            } else if d.from == crate::bar::TrayFrom::Pop {
+                                let c = cell(idx.min(v.len() - 1));
+                                let x = if src.is_some_and(|s| idx > s) { c.x + c.w - 1.5 } else { c.x - 1.5 };
+                                g.fill(R::new(x, c.y + 5.0, 3.0, 30.0), 1.5, g.accent);
+                            } else if idx < v.len() {
+                                let c = cell(idx);
+                                g.fill(R::new(c.x - 1.5, c.y + 5.0, 3.0, 30.0), 1.5, g.accent);
+                            } else {
+                                let c = cell(v.len() - 1);
+                                g.fill(R::new(c.x + c.w - 1.5, c.y + 5.0, 3.0, 30.0), 1.5, g.accent);
+                            }
+                        }
+                    }
                 }
                 let h = 14.0 + v.len().max(1).div_ceil(6) as f32 * 42.0;
                 let w = 18.0 + 6.0 * 42.0;
@@ -629,9 +695,10 @@ impl App {
                 hits.push((r, Act::NoteOpen(n.id, n.aumid.clone())));
                 let q = R::new(M + 14.0, M + 17.0, 40.0, 40.0);
                 let t = notify::target(&n.aumid);
-                match if n.aumid.is_empty() { None } else { self.icons.get(&t, &t, 0, 64) } {
-                    Some(b) => g.image(&b, q, 1.0),
-                    None => { g.fill(q, 10.0, g.accent); g.glyph(0xEA8F, q, 19.0, white); }
+                match (self.icons.note(n.id), if n.aumid.is_empty() { None } else { self.icons.get(&t, &t, 0, 64) }) {
+                    (Some((b, round)), _) => g.image_round(&b, q, if round { q.w / 2.0 } else { 9.0 }),
+                    (_, Some(b)) => g.image(&b, q, 1.0),
+                    _ => { g.fill(q, 10.0, g.accent); g.glyph(0xEA8F, q, 19.0, white); }
                 }
                 g.text(&n.app, R::new(M + 66.0, M + 9.0, 230.0, 16.0), 11.0, false, Al::L, fg2);
                 g.text(&n.title, R::new(M + 66.0, M + 25.0, 258.0, 20.0), 13.0, true, Al::L, fg);
@@ -675,13 +742,19 @@ impl App {
                         "lens" => (oo(self.cfg.lens), ic, self.cfg.lens, Act::Toggle("lens")),
                         _ => (net.into(), ic, false, l("ms-availablenetworks:")),
                     };
+                    // 有列表可看的：点图标是开关，点其他地方打开列表；没有硬件时只剩后者
+                    let more = match id { "wifi" if inf.wifi.is_some() => Some(Act::Wlan(crate::wifi::Do::Open)), "wifi" => Some(l("ms-availablenetworks:")), "bt" => Some(l("ms-settings:bluetooth")), _ => None };
+                    let dot = R::new(r.x + 7.0, r.y + 7.0, 38.0, 38.0);
+                    let at = more.is_some() && dot.has(mx, my);
                     g.fill(r, g.soft(14.0), g.card());
-                    if r.has(mx, my) { g.fill(r, g.soft(14.0), g.hover()); }
+                    if r.has(mx, my) && !at { g.fill(r, g.soft(14.0), g.hover()); }
+                    if at { g.circle(r.x + 26.0, r.y + 26.0, 18.5, g.hover()); }
+                    if more.is_some() { g.glyph(0xE76C, R::new(r.x + r.w - 18.0, r.y, 12.0, r.h), 8.0, g.fg2()); }
                     g.circle(r.x + 26.0, r.y + 26.0, 15.0, if on { g.accent } else { g.hover() });
                     g.glyph(ic, R::new(r.x + 11.0, r.y + 11.0, 30.0, 30.0), 14.0, if on { rgba(0xFFFFFF, 1.0) } else { g.fg() });
                     g.text(name, R::new(r.x + 49.0, r.y + 8.0, r.w - 54.0, 18.0), 12.5, true, Al::L, g.fg());
                     g.text(&s, R::new(r.x + 49.0, r.y + 26.0, r.w - 54.0, 16.0), 11.0, false, Al::L, g.fg2());
-                    hits.push((r, a));
+                    match more { Some(m) => { hits.push((r, m)); hits.push((dot, a)); } None => hits.push((r, a)) }
                 }
                 2 => {
                     let bw = (cw - 32.0) / 5.0;
@@ -784,6 +857,7 @@ impl App {
     fn is_toast(&self, h: isize) -> bool { self.toast.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
 
     pub fn on_move(&mut self, h: isize, x: i32, y: i32) {
+        if !self.away() && self.tray_drag_move(h, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
         if h == self.dock.sensor.hwnd.0 as isize { let v = self.cfg.dock_pos != 0; self.dock.mouse = Some((if v { y } else { x } as f32 / self.scale, if v { self.dock.surf.w } else { self.dock.surf.h } as f32 / self.scale)); self.dock.dirty = true; self.timer(T_LEAVE, 400); return; }
@@ -860,10 +934,15 @@ impl App {
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_down(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_down(b, x, y, false); }
         if self.is_isle(h) { return self.island_down(b, x, y); }
+        let mut tray_start = None;
         if let Some(p) = self.pop.as_mut().filter(|p| p.surf.hwnd.0 as isize == h) {
             p.mouse = p.surf.to_logical(x, y);
             if let Some((r, a)) = p.hit().map(|i| p.hits[i].clone()) {
-                if b == 0 && matches!(a, Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::WinMove) {
+                if b == 0 && self.cfg.tray_drag && self.at.is_none() && matches!(p.kind, Kind::Tray) && p.tab == 0 {
+                    if let Act::Tray(hw, u) = a {
+                        tray_start = Some((hw, u, p.surf.hwnd, p.surf.x + x, p.surf.y + y));
+                    }
+                } else if b == 0 && matches!(a, Act::Vol | Act::Bright | Act::Slide(_) | Act::PlugSlide(_) | Act::WinMove) {
                     let mut c = POINT::default();
                     unsafe { let _ = GetCursorPos(&mut c); }
                     p.grab = (c.x - p.surf.x, c.y - p.surf.y);
@@ -873,9 +952,13 @@ impl App {
                 }
             }
         }
+        if let Some((hw, u, cap, sx, sy)) = tray_start {
+            self.tray_drag_start(hw, u, crate::bar::TrayFrom::Pop, cap, sx, sy);
+        }
     }
 
     pub fn on_up(&mut self, h: isize, b: u8, x: i32, y: i32) {
+        if !self.away() && self.tray_drag_up(h, b, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_up(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_up(b, x, y); }
         if self.is_isle(h) { return self.island_up(b, x, y); }
@@ -893,7 +976,7 @@ impl App {
         if toast { self.toast = None; self.untimer(T_TOAST); }
         match (b, a) {
             (0, a) => self.run(a),
-            (1, Act::Tray(hw, u)) => { self.close_pop(); self.tray_click(hw, u, 1); }
+            (1, Act::Tray(hw, u)) => self.tray_pop_rclick(hw, u),
             (1, Act::App(t)) => {
                 let n = app::APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.name.clone()).unwrap_or_default();
                 let key = tasks::target_key(&t);
@@ -954,6 +1037,11 @@ impl App {
             // 日历：滚轮翻月
             if matches!(p.kind, Kind::Clock) { p.month -= d.signum(); return self.draw_pop(); }
             let step = 80.0;
+            // 设置窗口平滑滚过去
+            if matches!(p.kind, Kind::Settings) {
+                let to = self.glide.wheel.get().unwrap_or(p.scroll) - d as f32 / 120.0 * step;
+                return self.glide.wheel.set(Some(to.clamp(0.0, p.max)));
+            }
             p.scroll = (p.scroll - d as f32 / 120.0 * step).clamp(0.0, p.max);
         }
         self.draw_pop();
@@ -967,6 +1055,9 @@ impl App {
             (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.query.clear(); p.scroll = 0.0; self.draw_pop(); }
             (VK_BACK, Kind::Panel(_)) => { p.query.pop(); self.draw_pop(); }
             (VK_RETURN, Kind::Panel(_)) => if !p.query.trim().is_empty() { if let Some(a) = self.panel_input() { self.panel_act(&a); } },
+            (VK_ESCAPE, Kind::Wifi) if p.page.is_some() => { p.page = None; p.query.clear(); self.draw_pop(); }
+            (VK_BACK, Kind::Wifi) => { p.query.pop(); self.draw_pop(); }
+            (VK_RETURN, Kind::Wifi) => self.wifi_do(&crate::wifi::Do::Join),
             (VK_ESCAPE, _) => self.close_pop(),
             (VK_BACK, Kind::Apps) => { p.query.pop(); p.scroll = 0.0; self.draw_pop(); }
             (VK_RETURN, Kind::Apps) => { let q = p.query.clone(); if let Some(t) = self.apps_first(&q) { self.run(Act::App(t)); } }
@@ -991,6 +1082,7 @@ impl App {
             return;
         }
         if (c < 32 && c != 22) || c == 127 { return; }
+        if matches!(self.pop, Some(Popup { kind: Kind::Wifi, .. })) { return self.wifi_type(c); }
         let typing = self.panel_input().is_some();
         if let Some(p) = &mut self.pop {
             if matches!(p.kind, Kind::Apps) || typing {
@@ -1019,6 +1111,7 @@ impl App {
                 if let Some(c) = cur { self.bg(move || sys::set_radio(wifi, !c)); }
                 return;
             }
+            Act::Wlan(d) => { let d = d.clone(); return self.wifi_do(&d); }
             Act::Dark => { sys::set_dark(!sys::dark()); return; }
             Act::Output(id) => { sys::set_output(id); return; }
             Act::Media(c) => { let c = *c; if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.bg(move || sys::media_cmd(c)); return; }
@@ -1033,9 +1126,11 @@ impl App {
             }
             Act::TrayEdit => { if let Some(p) = &mut self.pop { p.tab ^= 1; } return self.draw_pop(); }
             Act::TrayKeep(..) | Act::TrayAuto => {
-                if let Act::TrayKeep(k, on) = &a { self.cfg.trays.retain(|t| t.0 != *k); self.cfg.trays.push((k.clone(), *on)); } else { self.cfg.trays.clear(); }
+                if let Act::TrayKeep(k, on) = &a { self.cfg.set_tray_keep(k, *on); } else { self.cfg.trays.clear(); self.cfg.tray_order.clear(); }
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
                 self.cfg.save();
                 self.draw_bars();
+                self.draw_prefs();
                 return self.draw_pop();
             }
             Act::AppsJump(y) => { if let Some(p) = &mut self.pop { p.scroll = *y; } return self.draw_pop(); }
@@ -1156,12 +1251,61 @@ impl App {
             }
             Act::NoteOpen(id, m) => {
                 self.leave = self.sub.is_some();
+                // 应用给了链接就打开链接（比如直接到那个会话），没给才只是打开应用
+                let go = notify::link(id);
+                // 人已经过去了：这个应用排着队的、正显示着的横幅都收掉，不然点完会接着弹下一条
+                notify::opened(&m);
+                if matches!(&self.toast, Some(Popup { kind: Kind::Toast(n), .. }) if n.aumid == m) { self.toast = None; self.untimer(T_TOAST); }
                 notify::send(notify::Cmd::Remove(id));
-                if m.contains(":\\") { self.open_exe(&m); } else if !m.is_empty() { tasks::launch(&notify::target(&m), ""); }
+                if let Some(u) = go { notify::follow(u, m); } else if m.contains(":\\") { self.open_exe(&m); } else if !m.is_empty() { tasks::launch(&notify::target(&m), ""); }
             }
             Act::NoteAsk => notify::send(notify::Cmd::Ask),
             Act::Tray(h, u) => self.tray_click(h, u, 0),
             _ => {}
+        }
+    }
+
+    /// 溢出面板里右键托盘图标：保持面板不收起，等应用的右键菜单结束后再归还焦点或收起
+    pub fn tray_pop_rclick(&mut self, hw: isize, u: u32) {
+        let pid = taskbar::pid_of(tasks::hw(hw));
+        self.tray_menu = Some(TrayMenu { pid, at: Instant::now(), seen: false });
+        self.timer(T_TRAY_MENU, 80);
+        self.tray_click(hw, u, 1);
+    }
+
+    pub fn tray_menu_tick(&mut self) {
+        let Some(pop_hwnd) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Tray)).map(|p| p.surf.hwnd) else {
+            self.tray_menu = None;
+            self.untimer(T_TRAY_MENU);
+            return;
+        };
+        let Some(m) = self.tray_menu else {
+            self.untimer(T_TRAY_MENU);
+            return;
+        };
+        let fg = unsafe { GetForegroundWindow() };
+        let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let in_menu = unsafe { GetGUIThreadInfo(0, &mut gti) }.is_ok()
+            && (gti.flags.0 & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0) != 0);
+        let fg_is_pop = fg == pop_hwnd;
+        let fg_same_pid = m.pid != 0 && !fg.0.is_null() && taskbar::pid_of(fg) == m.pid;
+        let fg_visible = !fg.0.is_null() && unsafe { IsWindowVisible(fg) }.as_bool();
+        // 出现在任务栏里的是应用的正式窗口（不少应用的主窗口也没有标题栏），不能当成菜单，否则面板会一直不收
+        let fg_popup_menu = fg_visible && !self.wins.iter().any(|w| w.hwnd == fg.0 as isize) && {
+            let (ex, st) = unsafe { (GetWindowLongW(fg, GWL_EXSTYLE) as u32, GetWindowLongW(fg, GWL_STYLE) as u32) };
+            ex & WS_EX_TOOLWINDOW.0 != 0 || (st & (WS_CAPTION.0 | WS_MINIMIZEBOX.0 | WS_THICKFRAME.0) == 0)
+        };
+        let (seen, act) = tray_menu_step(m.seen, m.at.elapsed().as_millis(), in_menu, fg_is_pop, fg_same_pid, fg_visible, fg_popup_menu);
+        if let Some(m) = &mut self.tray_menu { m.seen = seen; }
+        match act {
+            MenuAct::Keep => {}
+            MenuAct::Done => { self.tray_menu = None; self.untimer(T_TRAY_MENU); }
+            MenuAct::Refocus => {
+                self.tray_menu = None;
+                self.untimer(T_TRAY_MENU);
+                if !cfg!(feature = "shot") { unsafe { let _ = SetForegroundWindow(pop_hwnd); } }
+            }
+            MenuAct::Close => self.close_pop(),
         }
     }
 }
@@ -1181,6 +1325,26 @@ pub fn ago(t: i64) -> String {
     match s { i64::MIN..60 => "刚刚".into(), 60..3600 => format!("{} 分钟前", s / 60), 3600..86400 => format!("{} 小时前", s / 3600), _ => format!("{} 天前", s / 86400) }
 }
 
+pub fn dock_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Vec<Mi> {
+    let mut v = vec![
+        mi("放大图标", Act::Toggle("magnify")).check(cfg.magnify),
+        mi("自动隐藏 Dock", Act::Toggle("autohide")).check(cfg.autohide),
+        if !multi { mi("显示顶栏", Act::Toggle("bar")).check(cfg.bar) } else { mi("在这块屏幕显示顶栏", Act::Screen(id.into(), false)).check(cfg.bar_on()) },
+    ];
+    if multi { v.push(mi("在这块屏幕显示 Dock", Act::Screen(id.into(), true)).check(cfg.dock_on())); }
+    v.extend([sep(), mi("DeskGlaze 设置…", Act::Settings), sep(), mi("退出并恢复系统任务栏", Act::Quit)]);
+    v
+}
+
+pub fn bar_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Vec<Mi> {
+    let mut v = vec![mi("自动隐藏顶栏", Act::Toggle("bar_autohide")).check(cfg.bar_autohide)];
+    if cfg.dock_on() { v.push(mi("自动隐藏 Dock", Act::Toggle("autohide")).check(cfg.autohide)); }
+    v.push(if !multi { mi("显示 Dock", Act::Toggle("dock")).check(cfg.dock) } else { mi("在这块屏幕显示 Dock", Act::Screen(id.into(), true)).check(cfg.dock_on()) });
+    if multi { v.push(mi("在这块屏幕显示顶栏", Act::Screen(id.into(), false)).check(cfg.bar_on())); }
+    v.extend([sep(), mi("DeskGlaze 设置…", Act::Settings), sep(), mi("退出并恢复系统任务栏", Act::Quit)]);
+    v
+}
+
 #[allow(dead_code)]
 fn _i(_: Instant) {}
 
@@ -1192,5 +1356,51 @@ mod tests {
         assert_eq!(weekday(2026, 12, 23), 3);
         assert_eq!(weekday(2024, 2, 29), 4);
         assert_eq!((days(2024, 2), days(2026, 2), days(1900, 2)), (29, 28, 28));
+    }
+    #[test]
+    fn bar_and_dock_self_menus_are_distinct() {
+        let mut cfg = crate::config::Config::default();
+        cfg.o.bar_autohide = true;
+        cfg.o.autohide = false;
+        let bar = bar_menu_items(&cfg, "m1", false);
+        assert_eq!(bar[0].text, "自动隐藏顶栏");
+        assert!(bar[0].check);
+        assert!(matches!(bar[0].act, Act::Toggle("bar_autohide")));
+        assert_eq!(bar[1].text, "自动隐藏 Dock");
+        assert!(!bar[1].check);
+        assert!(matches!(bar[1].act, Act::Toggle("autohide")));
+        assert!(bar.iter().any(|i| i.text == "显示 Dock" && matches!(i.act, Act::Toggle("dock"))));
+
+        let dock = dock_menu_items(&cfg, "m1", false);
+        assert_eq!(dock[1].text, "自动隐藏 Dock");
+        assert!(matches!(dock[1].act, Act::Toggle("autohide")));
+        assert!(dock.iter().any(|i| i.text == "显示顶栏" && matches!(i.act, Act::Toggle("bar"))));
+
+        // 关闭 Dock 时，顶栏右键菜单不再显示多余的「自动隐藏 Dock」
+        cfg.o.dock = false;
+        let bar_no_dock = bar_menu_items(&cfg, "m1", true);
+        assert!(!bar_no_dock.iter().any(|i| i.text == "自动隐藏 Dock"));
+        assert!(bar_no_dock.iter().any(|i| i.text == "在这块屏幕显示顶栏"));
+        assert!(bar_no_dock.iter().any(|i| i.text == "在这块屏幕显示 Dock"));
+    }
+    #[test]
+    fn tray_rclick_menu_lifecycle() {
+        // 刚右键还在等应用弹菜单：保持打开
+        assert_eq!(tray_menu_step(false, 80, false, true, false, true, false), (false, MenuAct::Keep));
+        assert_eq!(tray_menu_step(false, 80, false, false, true, false, false), (false, MenuAct::Keep));
+        // 系统右键菜单（#32768）弹出中：标记已出现并保持打开
+        assert_eq!(tray_menu_step(false, 120, true, false, true, false, false), (true, MenuAct::Keep));
+        // 自绘弹出菜单（微信 / QQ 等无标题弹窗）打开中：保持打开
+        assert_eq!(tray_menu_step(false, 120, false, false, true, true, true), (true, MenuAct::Keep));
+        // 按 Esc 取消菜单后焦点留在应用的隐藏托盘窗：把焦点还给溢出面板
+        assert_eq!(tray_menu_step(true, 600, false, false, true, false, false), (true, MenuAct::Refocus));
+        // 菜单里点了「显示窗口 / 选项」打开正常窗口或对话框：自动收起面板
+        assert_eq!(tray_menu_step(true, 600, false, false, true, true, false), (true, MenuAct::Close));
+        // 点到别的程序或桌面：自动收起面板
+        assert_eq!(tray_menu_step(true, 600, false, false, false, true, false), (true, MenuAct::Close));
+        // 点回溢出面板本身：停止轮询，保持打开
+        assert_eq!(tray_menu_step(true, 600, false, true, false, true, false), (true, MenuAct::Done));
+        // 应用本身忽略右键、500ms 未弹出菜单：停止轮询且保持打开
+        assert_eq!(tray_menu_step(false, 520, false, true, false, true, false), (false, MenuAct::Done));
     }
 }

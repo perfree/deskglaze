@@ -39,7 +39,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 | 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 15 built-in styles and 12 layouts |
 | 🖥️ **Multi-monitor** | Every screen gets its own top bar and Dock, each with its own switch. Runs on x64 and ARM64 |
 | 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`, installed online with one click |
-| 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone. The system taskbar comes back automatically after a crash |
+| 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone (when it takes over notification banners it changes each app's banner switch, and restores it on exit). The system taskbar comes back automatically after a crash |
 
 ## ✨ Features
 
@@ -49,12 +49,12 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 - 🧭 **Layout presets**: macOS, Windows 11 / 10, classic taskbar, Ubuntu, GNOME, ChromeOS, elementary, Linux Mint, right-hand Dock, touch and compact. Switch with one click and go back any time
 - 🔍 **App panel**: Frequent / All / Alphabet / Category tabs, search with full pinyin or initials, seven views (grid, list, full screen, start menu, split, compact list, spotlight search); icons can zoom, rise, bounce or just highlight on hover; lists apps only, without uninstallers, documents or URLs
 - 🪄 **Window animations**: genie effect when opening, closing, minimizing and restoring (on by default), and wobbly windows while dragging (off by default)
-- 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops; each tray icon can stay visible or go into the overflow, even when several belong to the same program (such as two WeChat accounts); the current user's picture and name can be shown at the top left (off by default); drag task icons and window buttons to reorder them; modules can be grouped into pills; it can hide while a window is maximized or full screen
+- 📏 **Top bar**: sits at the top, or at the bottom as a taskbar; start button, task icons, menus for the current app, tray icons, input method, battery, network, volume, clock, virtual desktops; each tray icon can stay visible or go into the overflow, even when several belong to the same program (such as two WeChat accounts), with optional dragging in settings to reorder or move between the bar and overflow; the current user's picture and name can be shown at the top left (off by default); drag task icons and window buttons to reorder them; modules can be grouped into pills; it can hide while a window is maximized or full screen
 - 📊 **Resource monitor**: CPU (including every core), memory, GPU, network, disks, battery and the busiest apps; open it from the control center or the `sysmon` plugin. Nothing is sampled while it is closed
 - ⬇️ **Online updates**: asks GitHub for a new version once a day and tells you; nothing is downloaded or installed until you click. Falls back to mirrors when GitHub is unreachable, checks the SHA-256, and restores the old version if the new one does not start. Turn it off in Settings → 系统 (System) → 更新 (Updates)
 - 🖥️ **Multiple monitors**: every screen gets its own top bar and Dock, each with its own switch; a Dock lists only the windows on its screen by default; scaling, wallpaper and full screen are handled per screen. See Settings → 系统 (System) → 显示器 (Displays)
 - 🖱️ **Hot corners**: rest the mouse in a screen corner to open the app panel, control center, notification center or task view, show the desktop, lock the screen and more (off by default)
-- 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls, battery details, resource use and more: 30 modules, with your choice of which to show and in what order
+- 🎛️ **Control center**: Wi-Fi, Bluetooth, dark mode, brightness, volume and output device, media controls, battery details, resource use and more: 30 modules, with your choice of which to show and in what order. Click the Wi-Fi icon to turn it on or off, or the rest of the tile to pick a network and enter its password; it only scans while that panel is open
 - 🏝️ **Dynamic island**: provided by a plugin (install it from Settings → 插件 → 在线安装); shows several activities at once: music and lyrics (bars follow the actual sound, and the progress bar can be dragged), timers, stopwatch, download progress, microphone and camera use; when idle, two slots show the time, date, weather, CPU, memory or battery; it blends into the top bar when the bar has a background; or keep only a thin line at the top edge that expands when the pointer comes near; it also expands on hover when idle, with timers, recently copied text (kept in memory only) and a file shelf; plus alerts for volume, charging, low battery, headphones, network, Caps Lock and do not disturb, each with its own switch
 - 🔔 **Notifications**: banners and a separate notification center (stacked by app, expand, clear, mute per app); apps that send no system notifications, such as WeChat and Feishu, still get a "new message" alert when their icon blinks. Requires permission in Windows Settings → Privacy → Notifications; without it, system notifications keep working as usual
 - ⚙️ **Settings window**: can be moved, minimized and made taller; each plugin gets its own settings page
@@ -99,7 +99,7 @@ Click the leftmost top bar icon and open Settings (设置), or right-click an em
 - **Top bar**: place each module left, center or right, or hide it, and change the order; height, width, floating mode, corner radius, font size, time format, bold text, number of tray icons; actions for the scroll wheel and for double-clicking an empty area
 - **Panels**: material, tint and corner radius for the control center, notification center, calendar, menus and app panel; the app panel also has its own layout, size and icon settings
 - **Notifications**: banner position, duration, do not disturb
-- **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`; the target can also be `:apps`, `:control`, `:monitor`, `:settings` or `:autohide`
+- **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`; the target can also be `:apps`, `:control`, `:monitor`, `:settings` or `:autohide`, or `:plugin:<plugin id>` to open that plugin's panel
 
 Settings and logs are stored in `%APPDATA%\DeskGlaze\`.
 
@@ -138,11 +138,13 @@ The program is built to `target\release\deskglaze.exe`. Put it in one folder wit
 - With multiple monitors, tray icons, the dynamic island, notification banners and the settings window appear on one screen only (you choose which): apps can look up just one position for a tray icon
 - Desktop WeChat, Feishu and similar apps draw their own popups instead of sending system notifications: when their icon blinks, the notification center can only record "new message" without the content, and their own popups still appear
 - Notification banners do not support buttons or quick replies; use the system notification center for those
+- While DeskGlaze shows its own banners, it turns off each app's "Show notification banners" switch in Windows Settings (only the ones that were on; notifications still reach the system notification center) and puts them back when you quit or turn the option off. After a crash the watchdog restores them, or run `deskglaze.exe --restore`
+- Clicking a notification: if the app put a link in it (QQ does), the link is opened, which takes you to that conversation; otherwise the app is opened
 - The genie effect covers windows controlled from the Dock and title bar buttons; shortcuts such as Alt+F4 and Win+D, and windows with their own transparency, keep the system animation
 - Only programs with a traditional menu bar can show their own menus in the top bar; others get generic Edit and Window menus
 - Minimizing, maximizing, restoring and closing windows that run as administrator requires 允许控制管理员窗口 (Allow controlling administrator windows). Their menus in the top bar still do not work. The feature places a helper in `Program Files\DeskGlaze` and registers a scheduled task; to remove it, turn the setting off, then click 移除管理员助手 (Remove administrator helper). Standard (non-administrator) accounts are not supported
 - Explorer keeps running (the desktop and file management need it), so its memory use does not go away
-- The tray, progress bars, jump lists and notification detection rely on undocumented system behavior and may need updates after major Windows releases
+- The tray, progress bars, jump lists, notification detection and notification links rely on undocumented system behavior and may need updates after major Windows releases
 
 </details>
 

@@ -15,6 +15,36 @@ pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), M
 /// 正按着的任务按钮或托盘图标：松开才算点击，移动超过几像素算拖动
 pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TrayFrom { Bar, Pop }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TrayDrop {
+    /// 顶栏托盘区：(插入下标, 插入线逻辑 x)
+    Bar(usize, f32),
+    /// 拖到「更多」按钮或拖离顶栏，松手收进「更多」
+    Collapse,
+    /// 溢出面板网格的插入下标
+    Pop(usize),
+    None,
+}
+
+/// 正在按住或拖动的托盘图标
+pub struct TrayDrag {
+    pub hwnd: isize,
+    pub uid: u32,
+    pub rev: u64,
+    pub from: TrayFrom,
+    pub cap: HWND,
+    pub start: (i32, i32),
+    pub on: bool,
+    pub drop: TrayDrop,
+    pub ghost: Option<Surface>,
+    badge: u8,
+    pub opened: bool,
+    pub over_more: bool,
+}
+
 /// 系统状态，所有屏的顶栏共用
 pub struct Status { pub net: sys::Net, pub battery: Option<(u8, bool)>, pub desks: (usize, usize), pub vol: Option<(f32, bool)>, pub ime: String }
 impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, battery: None, desks: (1, 0), vol: None, ime: String::new() } } }
@@ -139,8 +169,8 @@ impl App {
             // 应用只能查到一个图标位置，托盘只放在主位
             "tray" if self.away() => vec![],
             "tray" => {
-                let (show, rest) = c.tray_split(tray);
-                let mut v: Vec<Piece> = show.iter().rev().map(|&k| { let i = &tray[k]; Piece { w: c.bar_icon + 12.0, hit: Hit::Tray(i.hwnd, i.uid), d: D::Tray(k) } }).collect();
+                let (show, rest) = c.tray_view(tray);
+                let mut v: Vec<Piece> = show.into_iter().map(|k| { let i = &tray[k]; Piece { w: c.bar_icon + 12.0, hit: Hit::Tray(i.hwnd, i.uid), d: D::Tray(k) } }).collect();
                 if !rest.is_empty() { v.insert(0, Piece { w: 24.0, hit: Hit::More, d: D::Glyph(0xE70D) }); }
                 v
             }
@@ -254,6 +284,10 @@ impl App {
 
         let mut hits: Vec<(R, Hit)> = vec![];
         let (b, st, g, plugins) = (&self.bar, &self.st, &self.g, &self.plugins.list);
+        let drag = (!away).then(|| self.tray_drag.as_ref().filter(|d| d.on)).flatten();
+        let drag_bar_idx = drag.filter(|d| d.from == TrayFrom::Bar).and_then(|d| {
+            zones.iter().flatten().filter_map(|p| match p.hit { Hit::Tray(hw, u) => Some((hw, u)), _ => None }).position(|k| k == (d.hwnd, d.uid))
+        });
         let (f, y, bh) = (c.bar_font, plate.y, plate.h);
         let mid = y + bh / 2.0;
         g.ink.set(b.ink);
@@ -348,7 +382,14 @@ impl App {
                         }
                         D::Text(s, bold, Al::C) => g.text(s, r, f - 1.0, *bold, Al::C, fg),
                         D::Text(s, bold, _) => g.text(s, R::new(x + 10.0, y, p.w - 19.0, bh), f, *bold, Al::L, fg),
-                        D::Glyph(k) => g.glyph(*k, r, 10.0, fg),
+                        D::Glyph(k) => {
+                            if p.hit == Hit::More && drag.is_some_and(|d| d.drop == TrayDrop::Collapse || d.over_more) {
+                                let q = R::new(r.x + 1.0, y + 3.0, r.w - 2.0, bh - 6.0);
+                                g.fill(q, 6.0, C { a: 0.22, ..g.accent });
+                                g.stroke(q.inset(0.5), 6.0, g.accent, 1.2);
+                            }
+                            g.glyph(*k, r, 10.0, fg);
+                        }
                         D::Desks => for i in 0..st.desks.0.min(9) {
                             let on = i == st.desks.1;
                             g.circle(x + 11.5 + i as f32 * 11.0, mid, if on { 3.6 } else { 2.6 }, if on { fg } else { g.fg2() });
@@ -356,7 +397,8 @@ impl App {
                         D::Tray(i) => {
                             let ic = &mut tray[*i];
                             let n = c.bar_icon + 1.0;
-                            if let Some(Some(bm)) = b.tray.borrow().get(&ic.rev) { g.image(bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), 1.0); }
+                            let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { 1.0 };
+                            if let Some(Some(bm)) = b.tray.borrow().get(&ic.rev) { g.image(bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), op); }
                             let (l, t) = (self.screen.left, b.surf.y);
                             ic.rect = RECT { left: l + (x * s) as i32, top: t + (y * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + (h * s) as i32 };
                         }
@@ -396,6 +438,13 @@ impl App {
                     x += p.w;
                 }
             }
+            if let Some(d) = drag {
+                if let TrayDrop::Bar(idx, lx) = d.drop {
+                    if d.from == TrayFrom::Pop || drag_bar_idx != Some(idx) {
+                        g.fill(R::new(lx - 1.5, y + 4.0, 3.0, bh - 8.0), 1.5, g.accent);
+                    }
+                }
+            }
         });
         g.ink.set(0);
         if !away {
@@ -425,6 +474,13 @@ impl App {
 
     pub fn bar_down(&mut self, b: u8, x: i32, y: i32, dbl: bool) {
         let hit = self.bar_hit(x, y);
+        if b == 0 && !dbl && self.cfg.tray_drag && !self.away() {
+            if let Some(Hit::Tray(hw, u)) = hit {
+                if !matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { self.close_pop(); }
+                self.tray_drag_start(hw, u, TrayFrom::Bar, self.bar.surf.hwnd, self.bar.surf.x + x, self.bar.surf.y + y);
+                return;
+            }
+        }
         if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..))) = hit {
             self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false });
             unsafe { SetCapture(self.bar.surf.hwnd); }
@@ -485,8 +541,8 @@ impl App {
                 }
                 return;
             }
-            // 空白处右键：总菜单
-            if btn == 1 { let p = self.bar.surf.to_logical(x, y).0; let m = self.dock_self_menu(); self.open(Kind::Menu(m), At::Below(p)); }
+            // 空白处右键：顶栏菜单
+            if btn == 1 { let p = self.bar.surf.to_logical(x, y).0; let m = self.bar_self_menu(); self.open(Kind::Menu(m), At::Below(p)); }
             return;
         };
         let r = self.bar.rect(&h);
@@ -504,6 +560,12 @@ impl App {
         }
         if btn == 1 && h == Hit::Start { let m = self.system_menu(); return self.toggle(Kind::Menu(m), At::Below(r.x)); }
         if btn == 1 && h == Hit::Clock { return self.open_notes(); }
+        if btn == 1 && h == Hit::More {
+            let mut m = vec![mi("允许拖动托盘图标", Act::Toggle("tray_drag")).check(self.cfg.tray_drag)];
+            if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { m.push(mi("恢复默认排列", Act::TrayAuto)); }
+            m.push(mi("托盘图标设置…", Act::Goto(3)));
+            return self.toggle(Kind::Menu(m), At::BelowRight(r.x + r.w + 60.0));
+        }
         if btn == 1 && h == Hit::Control {
             let f = |t: &str, k: &'static str, on: bool| mi(t, Act::Toggle(k)).check(on);
             let c = &self.cfg;
@@ -568,6 +630,247 @@ impl App {
         unsafe { let _ = GetCursorPos(&mut p); }
         if let Some(i) = i { tray::click(&i, btn, ph, p.x, p.y); }
     }
+
+    pub fn tray_drag_start(&mut self, hwnd: isize, uid: u32, from: TrayFrom, cap: HWND, sx: i32, sy: i32) {
+        let ic = tray::snap(|_| true);
+        let Some(icon) = ic.iter().find(|i| (i.hwnd, i.uid) == (hwnd, uid)) else { return };
+        self.tray_drag = Some(TrayDrag {
+            hwnd, uid, rev: icon.rev, from, cap, start: (sx, sy),
+            on: false, drop: TrayDrop::None, ghost: None, badge: 255, opened: false, over_more: false,
+        });
+        unsafe { SetCapture(cap); }
+    }
+
+    fn tray_drag_screen(&self, h: isize, x: i32, y: i32) -> Option<(i32, i32)> {
+        if h == self.bar.surf.hwnd.0 as isize { Some((self.bar.surf.x + x, self.bar.surf.y + y)) }
+        else { self.pop.as_ref().filter(|p| p.surf.hwnd.0 as isize == h).map(|p| (p.surf.x + x, p.surf.y + y)) }
+    }
+
+    fn tray_drop_at(&self, d: &TrayDrag, sx: i32, sy: i32) -> (TrayDrop, bool) {
+        let s = self.scale;
+        if let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Tray) && p.tab == 0) {
+            let (px, py) = ((sx - p.surf.x) as f32 / s, (sy - p.surf.y) as f32 / s);
+            let (pw, ph) = (p.surf.w as f32 / s - 2.0 * M, p.surf.h as f32 / s - 2.0 * M);
+            let ic = tray::snap(|_| true);
+            let (_, rest) = self.cfg.tray_view(&ic);
+            let peers = rest.iter().filter(|&&i| (ic[i].hwnd, ic[i].uid) != (d.hwnd, d.uid)).count();
+            if let Some(idx) = tray_drop_pop(px, py, pw, ph, peers, d.from == TrayFrom::Bar) {
+                return (TrayDrop::Pop(idx), false);
+            }
+        }
+        let (bx, by) = ((sx - self.bar.surf.x) as f32 / s, (sy - self.bar.surf.y) as f32 / s);
+        let (bh, low) = (self.cfg.bar_total(), self.cfg.low());
+        let more = self.bar.hits.iter().find(|h| h.1 == Hit::More).map(|h| h.0);
+        let trays: Vec<(R, isize, u32)> = self.bar.hits.iter().filter_map(|(r, h)| match *h { Hit::Tray(hw, u) => Some((*r, hw, u)), _ => None }).collect();
+        let in_y = if low { by >= -18.0 && by <= bh + 10.0 } else { by >= -10.0 && by <= bh + 18.0 };
+        let over_more = in_y && d.from == TrayFrom::Bar && more.is_some_and(|m| bx >= m.x - 6.0 && bx <= m.x + m.w + 4.0);
+        (tray_drop_bar(bx, by, bh, low, d.from, (d.hwnd, d.uid), more, &trays), over_more)
+    }
+
+    fn tray_drag_ghost(&mut self, sx: i32, sy: i32) {
+        let s = self.scale;
+        let (gw, gh) = ((104.0 * s).round() as i32, (62.0 * s).round() as i32);
+        let (gx, gy) = (sx - (52.0 * s).round() as i32, sy - (20.0 * s).round() as i32);
+        let Some(d) = &mut self.tray_drag else { return };
+        let badge: u8 = match (d.from, d.drop) {
+            (TrayFrom::Bar, TrayDrop::Collapse | TrayDrop::Pop(_)) => 2,
+            (TrayFrom::Pop, TrayDrop::Bar(..)) => 3,
+            (_, TrayDrop::Bar(..) | TrayDrop::Pop(_)) => 1,
+            _ => 0,
+        };
+        if d.ghost.is_none() {
+            d.ghost = Surface::bare(SURF_CLASS, false, s).ok().inspect(|surf| surf.pass());
+        }
+        let Some(ghost) = d.ghost.as_mut() else { return };
+        if d.badge == badge && ghost.shown.get() {
+            ghost.shift(gx, gy);
+            return;
+        }
+        d.badge = badge;
+        let rev = d.rev;
+        let ic_size = (self.cfg.bar_icon + 3.0).clamp(16.0, 22.0);
+        ghost.place(gx, gy, gw, gh);
+        ghost.draw(&self.g, |g| {
+            let tile = R::new(36.0, 4.0, 32.0, 32.0);
+            let bg = if g.dark { rgba(0x323235, 0.94) } else { rgba(0xFAFAFC, 0.96) };
+            let bd = if badge > 0 { g.accent } else if g.dark { rgba(0xFFFFFF, 0.24) } else { rgba(0, 0.14) };
+            g.fill(tile, 9.0, bg);
+            g.stroke(tile.inset(0.6), 9.0, bd, if badge > 0 { 1.5 } else { 0.9 });
+            if let Some(Some(bm)) = self.bar.tray.borrow().get(&rev) {
+                g.image(bm, R::new(52.0 - ic_size / 2.0, 20.0 - ic_size / 2.0, ic_size, ic_size), 1.0);
+            }
+            let tag = match badge { 2 => Some("收进更多"), 3 => Some("常驻顶栏"), _ => None };
+            if let Some(t) = tag {
+                let tw = g.width(t, 10.5, false) + 14.0;
+                let pill = R::new(52.0 - tw / 2.0, 40.0, tw, 18.0);
+                g.fill(pill, 9.0, g.accent);
+                g.text(t, pill, 10.5, false, Al::C, rgba(0xFFFFFF, 1.0));
+            }
+        });
+        ghost.raise();
+    }
+
+    pub fn tray_drag_move(&mut self, h: isize, x: i32, y: i32) -> bool {
+        if self.tray_drag.as_ref().is_none_or(|d| d.cap.0 as isize != h) { return false; }
+        let Some((sx, sy)) = self.tray_drag_screen(h, x, y) else { return true };
+        let mut started = false;
+        if let Some(d) = &mut self.tray_drag {
+            if !d.on {
+                if ((sx - d.start.0).abs() + (sy - d.start.1).abs()) as f32 <= 7.0 * self.scale { return true; }
+                d.on = true;
+                started = true;
+            }
+        }
+        if started {
+            self.bar.hover = None;
+            self.tray_hover(None);
+            self.untimer(crate::app::T_TIP);
+            self.untimer(crate::app::T_HOVER);
+        }
+        let (drop, over_more) = {
+            let d = self.tray_drag.as_ref().unwrap();
+            self.tray_drop_at(d, sx, sy)
+        };
+        let (changed, was_more) = {
+            let d = self.tray_drag.as_mut().unwrap();
+            let c = d.drop != drop || d.over_more != over_more;
+            let wm = d.over_more;
+            (d.drop, d.over_more) = (drop, over_more);
+            (c, wm)
+        };
+        if over_more && !matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) {
+            if !was_more { self.timer(crate::app::T_TRAY_OPEN, 220); }
+        } else if was_more {
+            self.untimer(crate::app::T_TRAY_OPEN);
+        }
+        self.tray_drag_ghost(sx, sy);
+        if started || changed {
+            self.draw_bar();
+            if matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { self.draw_pop(); }
+            if let Some(g) = self.tray_drag.as_ref().and_then(|d| d.ghost.as_ref()) { g.raise(); }
+        }
+        true
+    }
+
+    pub fn tray_drag_open_pop(&mut self) {
+        let ok = self.tray_drag.as_ref().is_some_and(|d| d.on && d.from == TrayFrom::Bar && d.over_more)
+            && !matches!(self.pop, Some(Popup { kind: Kind::Tray, .. }));
+        if !ok { return; }
+        let r = self.bar.rect(&Hit::More);
+        if r.w <= 0.0 { return; }
+        if let Some(d) = &mut self.tray_drag { d.opened = true; }
+        self.open(Kind::Tray, At::BelowRight(r.x + r.w + 60.0));
+        if let Some(g) = self.tray_drag.as_ref().and_then(|d| d.ghost.as_ref()) { g.raise(); }
+    }
+
+    pub fn tray_drag_up(&mut self, h: isize, b: u8, x: i32, y: i32) -> bool {
+        if self.tray_drag.as_ref().is_none_or(|d| d.cap.0 as isize != h) { return false; }
+        if b != 0 { return true; }
+        let pt = self.tray_drag_screen(h, x, y);
+        let Some(d) = self.tray_drag.take() else { return false };
+        self.untimer(crate::app::T_TRAY_OPEN);
+        unsafe { let _ = ReleaseCapture(); }
+        if !d.on {
+            let same = match d.from {
+                TrayFrom::Bar => self.bar_hit(x, y) == Some(Hit::Tray(d.hwnd, d.uid)),
+                TrayFrom::Pop => self.pop.as_mut().is_some_and(|p| {
+                    p.mouse = p.surf.to_logical(x, y);
+                    p.hit_act().is_some_and(|a| matches!(a, Act::Tray(hw, u) if (hw, u) == (d.hwnd, d.uid)))
+                }),
+            };
+            if same { self.close_pop(); self.tray_click(d.hwnd, d.uid, 0); }
+            self.draw_bar();
+            return true;
+        }
+        let drop = pt.map(|(sx, sy)| self.tray_drop_at(&d, sx, sy).0).unwrap_or(d.drop);
+        let ic = tray::snap(|_| true);
+        if let Some(live) = ic.iter().find(|i| (i.hwnd, i.uid) == (d.hwnd, d.uid)) {
+            let key = self.cfg.tray_key(live, &ic);
+            let (bar_vis, pop_vis) = self.cfg.tray_view(&ic);
+            let peers = |v: &[usize]| -> Vec<String> {
+                v.iter().filter(|&&i| (ic[i].hwnd, ic[i].uid) != (d.hwnd, d.uid)).map(|&i| self.cfg.tray_key(&ic[i], &ic)).collect()
+            };
+            match drop {
+                TrayDrop::Bar(idx, _) => {
+                    let p = peers(&bar_vis);
+                    if d.from == TrayFrom::Pop { self.cfg.set_tray_keep(&key, true); }
+                    self.cfg.move_tray(&key, &p, idx);
+                    self.cfg.save();
+                }
+                TrayDrop::Pop(idx) => {
+                    let p = peers(&pop_vis);
+                    if d.from == TrayFrom::Bar { self.cfg.set_tray_keep(&key, false); }
+                    self.cfg.move_tray(&key, &p, idx);
+                    self.cfg.save();
+                }
+                TrayDrop::Collapse if d.from == TrayFrom::Bar => {
+                    let p = peers(&pop_vis);
+                    self.cfg.set_tray_keep(&key, false);
+                    self.cfg.move_tray(&key, &p, p.len());
+                    self.cfg.save();
+                }
+                _ => {}
+            }
+        }
+        let (_, rest_after) = self.cfg.tray_view(&ic);
+        if d.opened || (rest_after.is_empty() && matches!(self.pop, Some(Popup { kind: Kind::Tray, tab: 0, .. }))) {
+            self.close_pop();
+        }
+        self.draw_bars();
+        if matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { self.draw_pop(); }
+        self.draw_prefs();
+        true
+    }
+
+    pub fn tray_drag_cancel(&mut self) {
+        let Some(d) = self.tray_drag.take() else { return };
+        self.untimer(crate::app::T_TRAY_OPEN);
+        unsafe { if GetCapture() == d.cap { let _ = ReleaseCapture(); } }
+        if d.opened { self.close_pop(); }
+        self.draw_bar();
+        if matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { self.draw_pop(); }
+    }
+}
+
+/// 顶栏及拖离顶栏时的托盘落点计算（逻辑坐标）
+pub fn tray_drop_bar(bx: f32, by: f32, bh: f32, low: bool, from: TrayFrom, dragged: (isize, u32), more: Option<R>, trays: &[(R, isize, u32)]) -> TrayDrop {
+    let in_y = if low { by >= -18.0 && by <= bh + 10.0 } else { by >= -10.0 && by <= bh + 18.0 };
+    if in_y {
+        if from == TrayFrom::Bar && more.is_some_and(|m| bx >= m.x - 6.0 && bx <= m.x + m.w + 4.0) {
+            return TrayDrop::Collapse;
+        }
+        if !trays.is_empty() {
+            let left = more.map(|m| m.x + m.w).unwrap_or(trays[0].0.x - 18.0);
+            let right = trays.last().unwrap().0.x + trays.last().unwrap().0.w + 18.0;
+            if bx >= left && bx <= right {
+                let peers: Vec<R> = trays.iter().filter(|t| (t.1, t.2) != dragged).map(|t| t.0).collect();
+                if peers.is_empty() { return TrayDrop::Bar(0, trays[0].0.x); }
+                let idx = peers.iter().filter(|r| bx >= r.x + r.w / 2.0).count();
+                let lx = if idx == 0 { peers[0].x } else { peers[idx - 1].x + peers[idx - 1].w };
+                return TrayDrop::Bar(idx, lx);
+            }
+        } else if from == TrayFrom::Pop {
+            if let Some(m) = more {
+                if bx >= m.x - 16.0 && bx <= m.x + m.w + 64.0 { return TrayDrop::Bar(0, m.x + m.w); }
+            }
+        }
+    }
+    if from == TrayFrom::Bar {
+        let pull = if low { -by } else { by - bh };
+        if pull >= 26.0 { return TrayDrop::Collapse; }
+    }
+    TrayDrop::None
+}
+
+/// 溢出面板网格内的落点下标；在面板外返回 None
+pub fn tray_drop_pop(px: f32, py: f32, pw: f32, ph: f32, peers: usize, insert: bool) -> Option<usize> {
+    let m = crate::popup::M;
+    if px < m || px > m + pw || py < m || py > m + ph { return None; }
+    let shift = if insert { 21.0 } else { 0.0 };
+    let max_col = if insert { 6.0 } else { 5.0 };
+    let col = ((px - (m + 10.0) + shift) / 42.0).floor().clamp(0.0, max_col) as usize;
+    let row = ((py - (m + 10.0)) / 42.0).floor().max(0.0) as usize;
+    Some((row * 6 + col).min(peers))
 }
 
 /// explorer 自己的音量 / 网络图标由控制中心代替
@@ -582,10 +885,27 @@ impl crate::config::Config {
         let (a, b) = tray::split(&want, &vis.iter().map(|&i| tray[i].promoted).collect::<Vec<_>>(), self.tray_max as usize);
         (a.into_iter().map(|k| vis[k]).collect(), b.into_iter().map(|k| vis[k]).collect())
     }
+    /// (顶栏从左到右显示的, 溢出面板里从前往后显示的)，按自定义顺序排好
+    pub fn tray_view(&self, tray: &[tray::Icon]) -> (Vec<usize>, Vec<usize>) {
+        let (mut show, mut rest) = self.tray_split(tray);
+        show.reverse();
+        if !self.tray_order.is_empty() {
+            let rank = |i: usize| {
+                let ic = &tray[i];
+                let own = ic.own();
+                self.tray_order.iter().position(|k| *k == own)
+                    .or_else(|| self.tray_order.iter().position(|k| *k == ic.key()))
+                    .unwrap_or(usize::MAX)
+            };
+            show.sort_by_key(|&i| rank(i));
+            rest.sort_by_key(|&i| rank(i));
+        }
+        (show, rest)
+    }
     /// 改这个图标时记在哪个键下：程序有几个图标、或者单独指定过它，就只改它；否则记程序名
     pub fn tray_key(&self, i: &tray::Icon, all: &[tray::Icon]) -> String {
         let own = i.own();
-        if tray::twin(i, all) || self.trays.iter().any(|t| t.0 == own) { own } else { i.key() }
+        if tray::twin(i, all) || self.trays.iter().any(|t| t.0 == own) || self.tray_order.iter().any(|k| *k == own) { own } else { i.key() }
     }
 }
 pub fn shown(i: &tray::Icon) -> bool { !i.hidden && i.rev != 0 &&!i.exe.to_lowercase().ends_with("\\explorer.exe") }
@@ -637,7 +957,8 @@ pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::arrange;
+    use super::{arrange, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
+    use crate::gfx::R;
     #[test]
     fn zones() {
         // 正常：左贴左、中居中、右贴右
@@ -653,5 +974,52 @@ mod tests {
         assert_eq!(super::clean("文件(&F)"), "文件");
         assert_eq!(super::clean("&Open...\tCtrl+O"), "Open...");
         assert_eq!(super::clean("A && B"), "A & B");
+    }
+    #[test]
+    fn tray_order_and_view() {
+        let mk = |uid: u32, exe: &str, n: u8| crate::tray::Icon {
+            hwnd: uid as isize, uid, rev: 1, exe: format!("C:\\{exe}"), seat: crate::tray::Seat { n, ..Default::default() }, ..Default::default()
+        };
+        let ic = vec![mk(1, "a.exe", 1), mk(2, "b.exe", 1), mk(3, "c.exe", 1), mk(4, "d.exe", 1)];
+        let mut c = crate::config::Config::default();
+        // 默认未排序时，顶栏保持逆序（新图标靠左）
+        assert_eq!(c.tray_view(&ic), (vec![3, 2, 1, 0], vec![]));
+        // 顶栏把最右的 a.exe 拖到最左（下标 0）
+        c.move_tray("a.exe", &["d.exe".into(), "c.exe".into(), "b.exe".into()], 0);
+        assert_eq!(c.tray_view(&ic), (vec![0, 3, 2, 1], vec![]));
+        // 把 c.exe 和 b.exe 收进「更多」，再在溢出面板内把 b 排到 c 前面
+        c.set_tray_keep("c.exe", false);
+        c.set_tray_keep("b.exe", false);
+        assert_eq!(c.tray_view(&ic), (vec![0, 3], vec![2, 1]));
+        c.move_tray("b.exe", &["c.exe".into()], 0);
+        assert_eq!(c.tray_view(&ic), (vec![0, 3], vec![1, 2]));
+        // 同一程序多开：旧顺序里的 weixin.exe 拆成 :1 / :2 后，再新开 :3 排在它们后面
+        c.tray_order = vec!["a.exe".into(), "weixin.exe".into(), "d.exe".into()];
+        c.move_tray("weixin.exe:2", &["a.exe".into(), "weixin.exe:1".into(), "d.exe".into()], 1);
+        let tw = vec![mk(1, "a.exe", 1), mk(2, "weixin.exe", 1), mk(3, "weixin.exe", 2), mk(4, "weixin.exe", 3), mk(5, "d.exe", 1)];
+        assert_eq!(c.tray_view(&tw).0, vec![0, 2, 1, 3, 4]);
+    }
+    #[test]
+    fn tray_drop_zones() {
+        let more = Some(R::new(100.0, 0.0, 24.0, 30.0));
+        let trays = vec![
+            (R::new(124.0, 0.0, 28.0, 30.0), 1, 1),
+            (R::new(152.0, 0.0, 28.0, 30.0), 2, 2),
+            (R::new(180.0, 0.0, 28.0, 30.0), 3, 3),
+        ];
+        // 顶栏内把第 1 个拖到最右、拖到「更多」按钮、向下拖出顶栏收起
+        assert_eq!(tray_drop_bar(205.0, 15.0, 30.0, false, TrayFrom::Bar, (1, 1), more, &trays), TrayDrop::Bar(2, 208.0));
+        assert_eq!(tray_drop_bar(112.0, 15.0, 30.0, false, TrayFrom::Bar, (1, 1), more, &trays), TrayDrop::Collapse);
+        assert_eq!(tray_drop_bar(160.0, 62.0, 30.0, false, TrayFrom::Bar, (1, 1), None, &trays), TrayDrop::Collapse);
+        // 底部任务栏模式：向上拖出收起
+        assert_eq!(tray_drop_bar(160.0, -30.0, 30.0, true, TrayFrom::Bar, (1, 1), None, &trays), TrayDrop::Collapse);
+        // 从溢出面板拖到顶栏中间；顶栏为空时拖到「更多」旁边也能常驻
+        assert_eq!(tray_drop_bar(145.0, 15.0, 30.0, false, TrayFrom::Pop, (9, 9), more, &trays), TrayDrop::Bar(1, 152.0));
+        assert_eq!(tray_drop_bar(130.0, 15.0, 30.0, false, TrayFrom::Pop, (9, 9), more, &[]), TrayDrop::Bar(0, 124.0));
+        // 溢出面板内排序、跨栏插入（含满 6 格末尾）、面板外取消
+        let m = crate::popup::M;
+        assert_eq!(tray_drop_pop(m - 2.0, m + 20.0, 270.0, 92.0, 3, false), None);
+        assert_eq!(tray_drop_pop(m + 60.0, m + 25.0, 270.0, 92.0, 3, false), Some(1));
+        assert_eq!(tray_drop_pop(m + 250.0, m + 25.0, 270.0, 92.0, 6, true), Some(6));
     }
 }

@@ -161,9 +161,10 @@ impl Tasks {
             let (_, exe, aumid) = self.cache[&id].clone();
             let title = title_of(h);
             if title.is_empty() && exe.is_empty() { continue; }
-            out.push(Win { hwnd: id, key: key_for(&exe, &aumid), exe, aumid, title, mon: crate::view::mon_of(id) });
+            out.push(Win { hwnd: id, key: key_for(&exe, &aumid), exe, aumid, title, mon: crate::view::note_mon(id) });
         }
         self.cache.retain(|k, _| out.iter().any(|w| w.hwnd == *k));
+        crate::view::keep_mons(|k| out.iter().any(|w| w.hwnd == k));
         // Z 序会变，按句柄排序保证稳定
         out.sort_by_key(|w| w.hwnd);
         out

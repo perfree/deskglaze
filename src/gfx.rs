@@ -41,11 +41,25 @@ pub enum Al { L, C, R }
 #[cfg(feature = "shot")]
 pub static CUT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// 常规 UI 字号上限：不超过此字号增强灰度对比度（常规字用 NATURAL 纵向贴像素，粗体用 NATURAL_SYMMETRIC 保持首字母与小写粗细均匀）
+const CRISP_MAX: f32 = 18.0;
+
 pub struct Gfx {
     dw: IDWriteFactory,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
+    /// ≤18px 非粗体用 NATURAL（纵向贴像素、水平保留亚像素字距）；粗体用 NATURAL_SYMMETRIC 避免大写字母过粗；大字和图标保持默认平滑
+    p_text: IDWriteRenderingParams,
+    p_bold: IDWriteRenderingParams,
+    p_smooth: IDWriteRenderingParams,
+    rmode: std::cell::Cell<u8>,
     fmts: RefCell<HashMap<(u32, u32, bool, Al), IDWriteTextFormat>>,
+    /// 量过的文字宽度，键是 (文字, 字号, 粗细) 的散列
+    widths: RefCell<HashMap<u64, f32>>,
+    /// 排好版的文字，键再加上对齐和框的大小；整页重画时不必每次重排
+    lines: RefCell<HashMap<u64, IDWriteTextLayout>>,
+    /// 当前生效的裁剪区，完全落在外面的不画
+    clips: RefCell<Vec<R>>,
     comp: Option<Compositor>,
     /// 每个线程只能建一次，关掉玻璃也要留着，否则再打开会失败
     queue: Option<DispatcherQueueController>,
@@ -87,8 +101,12 @@ impl Gfx {
                 ..Default::default()
             })?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let p_smooth = dw.CreateRenderingParams()?;
+            let p_text = dw.CreateCustomRenderingParams(1.8, 0.85, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL)?;
+            let p_bold = dw.CreateCustomRenderingParams(1.8, 0.85, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
+            rt.SetTextRenderingParams(Some(&p_text));
             let brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
-            Ok(Gfx { dw, rt, brush, fmts: Default::default(), comp: None, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            Ok(Gfx { dw, rt, brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -119,7 +137,7 @@ impl Gfx {
     fn duo(&self) -> (u32, u32) { let p = &crate::config::PALS[self.pal as usize]; if self.dark { p.dark } else { p.light } }
     pub fn base(&self, a: f32) -> C { rgba(self.duo().0, a) }
     pub fn fg(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.97); } if self.lit() { rgba(0xFFFFFF, 0.95) } else { rgba(0x101012, 0.92) } }
-    pub fn fg2(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.62); } if self.lit() { rgba(0xFFFFFF, 0.58) } else { rgba(0x000000, 0.52) } }
+    pub fn fg2(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.64); } if self.lit() { rgba(0xFFFFFF, 0.60) } else { rgba(0x000000, 0.64) } }
     pub fn tint(&self, style: u8, alpha: f32) -> C {
         use crate::config::*;
         let a = match style {
@@ -136,7 +154,7 @@ impl Gfx {
         use crate::config::*;
         // 只托住最低限度，其余完全跟随设置，才看得出材质的区别
         let low = |d: f32, l: f32| self.alpha.max(if self.dark { d } else { l });
-        match self.style { LIQUID => (LIQUID, low(0.26, 0.34)), SOLID => (SOLID, self.alpha), CLEAR => (CLEAR, low(0.42, 0.55)), _ => (FROST, low(0.45, 0.58)) }
+        match self.style { LIQUID => (LIQUID, low(0.26, 0.48)), SOLID => (SOLID, self.alpha), CLEAR => (CLEAR, low(0.42, 0.55)), _ => (FROST, low(0.45, 0.58)) }
     }
     fn now(&self) -> u8 { match self.look.get() { 255 => self.style, k => k } }
     /// 面板里的卡片：液态、透明材质下更薄，让背景透得出来
@@ -165,18 +183,18 @@ impl Gfx {
     fn br(&self, c: C) -> &ID2D1SolidColorBrush { unsafe { self.brush.SetColor(&c) }; &self.brush }
 
     pub fn fill(&self, r: R, rad: f32, c: C) {
-        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 { return; }
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
         unsafe {
             if rad <= 0.0 { self.rt.FillRectangle(&r.d2(), self.br(c)) }
             else { self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, self.br(c)) }
         }
     }
     pub fn stroke(&self, r: R, rad: f32, c: C, w: f32) {
-        if self.dry.get() { return; }
+        if self.dry.get() || self.out(r, w) { return; }
         unsafe { self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, self.br(c), w, None) }
     }
     pub fn circle(&self, x: f32, y: f32, r: f32, c: C) {
-        if self.dry.get() { return; }
+        if self.dry.get() || self.out(R::new(x - r, y - r, 2.0 * r, 2.0 * r), 1.0) { return; }
         unsafe { self.rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: r, radiusY: r }, self.br(c)) }
     }
     pub fn image(&self, b: &ID2D1Bitmap, r: R, op: f32) {
@@ -251,6 +269,23 @@ impl Gfx {
         let mut q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(Some(p.clone())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
         unsafe { self.rt.PushLayer(&q, None); std::mem::ManuallyDrop::drop(&mut q.geometricMask); }
     }
+    /// 之后画在 r 里的内容整体半透明，直到 unlayer
+    pub fn sheer(&self, r: R, op: f32) {
+        let q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(None), maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
+        unsafe { self.rt.PushLayer(&q, None); }
+    }
+    /// 自上而下的渐变
+    pub fn wash(&self, r: R, rad: f32, c: &[C]) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
+        let n = (c.len() - 1).max(1) as f32;
+        let s: Vec<_> = c.iter().enumerate().map(|(i, &color)| D2D1_GRADIENT_STOP { position: i as f32 / n, color }).collect();
+        let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: r.x, Y: r.y + r.h } };
+        unsafe {
+            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
+                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
+            }
+        }
+    }
     pub fn unlayer(&self) { unsafe { self.rt.PopLayer() } }
     /// 形状里的一团柔光，向外渐隐
     pub fn glow(&self, r: &ID2D1Geometry, (x, y): (f32, f32), size: f32, c: C) {
@@ -273,12 +308,25 @@ impl Gfx {
             self.circle(x + rad * a.sin(), y - rad * a.cos(), w / 2.0, c);
         }
     }
+    /// 在裁剪区外，画了也看不见；pad 是笔画、字形可能超出 r 的部分
+    fn out(&self, r: R, pad: f32) -> bool {
+        self.clips.borrow().last().is_some_and(|c| r.x - pad > c.x + c.w || r.x + r.w + pad < c.x || r.y - pad > c.y + c.h || r.y + r.h + pad < c.y)
+    }
     pub fn clip(&self, r: Option<R>) {
         if self.dry.get() { return; }
+        let mut v = self.clips.borrow_mut();
+        match r {
+            Some(r) => {
+                let c = match v.last() { Some(c) => { let (x, y) = (r.x.max(c.x), r.y.max(c.y)); R::new(x, y, ((r.x + r.w).min(c.x + c.w) - x).max(0.0), ((r.y + r.h).min(c.y + c.h) - y).max(0.0)) } None => r };
+                v.push(c);
+            }
+            None => { v.pop(); }
+        }
+        drop(v);
         unsafe { match r { Some(r) => self.rt.PushAxisAlignedClip(&r.d2(), D2D1_ANTIALIAS_MODE_ALIASED), None => self.rt.PopAxisAlignedClip() } }
     }
 
-    pub fn set_font(&mut self, f: u8) { if self.font != f { self.font = f; self.fmts.borrow_mut().clear(); } }
+    pub fn set_font(&mut self, f: u8) { if self.font != f { self.font = f; self.fmts.borrow_mut().clear(); self.widths.borrow_mut().clear(); self.lines.borrow_mut().clear(); } }
     fn fmt(&self, size: f32, weight: u32, icon: bool, al: Al) -> Option<IDWriteTextFormat> {
         let k = ((size * 4.0) as u32, weight, icon, al);
         if let Some(f) = self.fmts.borrow().get(&k) { return Some(f.clone()); }
@@ -295,23 +343,60 @@ impl Gfx {
             Some(f)
         }
     }
+    fn set_rmode(&self, m: u8) {
+        if self.rmode.replace(m) != m {
+            let p = match m { 1 => &self.p_text, 2 => &self.p_bold, _ => &self.p_smooth };
+            unsafe { self.rt.SetTextRenderingParams(Some(p)); }
+        }
+    }
     pub fn text(&self, s: &str, r: R, size: f32, bold: bool, al: Al, c: C) {
         if self.dry.get() || s.is_empty() { return; }
         #[cfg(feature = "shot")]
         { let n = self.width(s, size, bold); if n > r.w + 0.5 { CUT.lock().unwrap().insert(format!("{s} ({n:.0} > {:.0})", r.w)); } }
-        let Some(f) = self.fmt(size, if bold { 600 } else { 400 }, false, al) else { return };
-        let u: Vec<u16> = s.encode_utf16().collect();
-        unsafe { self.rt.DrawText(&u, &f, &r.d2(), self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL) }
+        if self.out(r, 1.0) { return; }
+        use std::hash::{Hash, Hasher};
+        let mut k = std::hash::DefaultHasher::new();
+        (s, size.to_bits(), bold, al, r.w.to_bits(), r.h.to_bits()).hash(&mut k);
+        let k = k.finish();
+        let old = self.lines.borrow().get(&k).cloned();
+        let l = old.or_else(|| {
+            let f = self.fmt(size, if bold { 600 } else { 400 }, false, al)?;
+            let u: Vec<u16> = s.encode_utf16().collect();
+            let l = unsafe { self.dw.CreateTextLayout(&u, &f, r.w.max(0.0), r.h.max(0.0)) }.ok()?;
+            let mut m = self.lines.borrow_mut();
+            // 够放下一两页；时钟、网速这些一直在变，满了就重来
+            if m.len() >= 400 { m.clear(); }
+            m.insert(k, l.clone());
+            Some(l)
+        });
+        let Some(l) = l else { return };
+        self.set_rmode(if size > CRISP_MAX { 0 } else if bold { 2 } else { 1 });
+        unsafe { self.rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
     }
     /// Segoe Fluent Icons 字形，居中于 r
     pub fn glyph(&self, code: u32, r: R, size: f32, c: C) {
-        if self.dry.get() { return; }
+        if self.dry.get() || self.out(r, size) { return; }
         let Some(f) = self.fmt(size, 400, true, Al::C) else { return };
+        self.set_rmode(0);
         let mut b = [0u16; 2];
         let u = char::from_u32(code).unwrap_or(' ').encode_utf16(&mut b);
         unsafe { self.rt.DrawText(u, &f, &r.d2(), self.br(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) }
     }
     pub fn width(&self, s: &str, size: f32, bold: bool) -> f32 {
+        if s.is_empty() { return 0.0; }
+        use std::hash::{Hash, Hasher};
+        let mut k = std::hash::DefaultHasher::new();
+        (s, size.to_bits(), bold).hash(&mut k);
+        let k = k.finish();
+        if let Some(w) = self.widths.borrow().get(&k) { return *w; }
+        let w = self.measure(s, size, bold);
+        let mut m = self.widths.borrow_mut();
+        // 时钟、网速这些一直在变
+        if m.len() > 1500 { m.clear(); }
+        m.insert(k, w);
+        w
+    }
+    fn measure(&self, s: &str, size: f32, bold: bool) -> f32 {
         let Some(f) = self.fmt(size, if bold { 600 } else { 400 }, false, Al::L) else { return 0.0 };
         let u: Vec<u16> = s.encode_utf16().collect();
         unsafe {
@@ -343,7 +428,7 @@ impl Gfx {
     }
     /// 液态玻璃的表面光泽：顶部高光、极细的亮边、外侧加深的轮廓
     pub fn liquid(&self, r: R, rad: f32) {
-        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 { return; }
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 4.0) { return; }
         let Some((body, rim)) = self.grads() else { return };
         let k = if self.dark { 0.62 } else { 1.0 };
         unsafe {
@@ -661,14 +746,22 @@ impl Surface {
         self.draw_a(g, 255, f)
     }
 
-    pub fn draw_a(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) {
+    pub fn draw_a(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) { self.draw_in(g, alpha, None, f) }
+    /// part 有值时只重画这一块，其余留着上一帧的；窗口软件绘制，耗时与面积成正比
+    pub fn draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) {
         if self.w <= 0 || self.h <= 0 { return; }
         unsafe {
             if g.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h }).is_err() { return; }
+            g.rt.SetDpi(96.0 * self.scale, 96.0 * self.scale);
             g.rt.BeginDraw();
-            g.rt.SetTransform(&Matrix3x2 { M11: self.scale, M12: 0.0, M21: 0.0, M22: self.scale, M31: 0.0, M32: 0.0 });
+            g.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
+            // 对齐到整像素，边上才不会留下半透明的缝
+            let s = self.scale;
+            let part = part.map(|r| { let (x, y) = ((r.x * s).floor() / s, (r.y * s).floor() / s); R::new(x, y, ((r.x + r.w) * s).ceil() / s - x, ((r.y + r.h) * s).ceil() / s - y) });
+            if part.is_some() { g.clip(part); }
             g.rt.Clear(Some(&rgba(0, 0.0)));
             f(g);
+            if part.is_some() { g.clip(None); }
             let _ = g.rt.EndDraw(None, None);
             let _ = GdiFlush();
             let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
@@ -855,3 +948,31 @@ pub fn hicon_pixels(hi: HICON) -> Option<(u32, Vec<u8>)> {
 
 #[allow(dead_code)]
 pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_rendering_params_and_width() {
+        let g = Gfx::new().expect("gfx");
+        assert_eq!(g.width("", 12.5, false), 0.0);
+        let w_base = g.width("Google Chrome 设置", 12.5, false);
+        let w_space = g.width("Google Chrome 设置 ", 12.5, false);
+        assert!(w_base > 0.0);
+        assert!(w_space > w_base, "尾随空格宽度应计入，保证输入框光标对齐");
+        assert!(g.width("24px 大字标题", 24.0, true) > 0.0);
+    }
+
+    #[test]
+    fn light_liquid_panel_and_secondary_contrast() {
+        let mut g = Gfx::new().expect("gfx");
+        g.dark = false;
+        g.style = crate::config::LIQUID;
+        g.alpha = 0.24;
+        assert!(g.panel().1 >= 0.48 - 1e-6);
+        assert!(g.fg2().a >= 0.64 - 1e-6);
+        g.dark = true;
+        assert!(g.panel().1 >= 0.26 - 1e-6);
+    }
+}

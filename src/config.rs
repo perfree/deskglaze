@@ -71,7 +71,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, labels = true, bounce = true, genie = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, bar_autohide = false,
+        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -168,6 +168,8 @@ pub struct Config {
     pub mutes: Vec<String>,
     /// 托盘图标：(程序，或「程序:第几个」单独指定其中一个, 常驻显示 / 收进「更多」)
     pub trays: Vec<(String, bool)>,
+    /// 托盘图标自定义顺序（键见 Config::tray_key）
+    pub tray_order: Vec<String>,
     /// 控制中心显示哪些模块、什么顺序（CTLS 下标）
     pub control: Vec<u8>,
     /// 自定义图标：(应用标识或 #开头的内置图标, 图片文件)
@@ -206,7 +208,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts::default(), clock: CLOCK.into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], trays: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), first_run: true,
+            hotkeys: vec![], plugins: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), icons: vec![], screens: vec![], home: String::new(), first_run: true,
         }
     }
 }
@@ -253,6 +255,7 @@ impl Config {
                 "hide" => c.hidden.push(v.into()),
                 "mute" => c.mutes.push(v.into()),
                 "tray" => if let Some((k, on)) = v.rsplit_once('|') { c.trays.push((k.into(), on.trim() == "1")); },
+                "tray_order" => if !v.is_empty() && !c.tray_order.iter().any(|x| x == v) { c.tray_order.push(v.into()); },
                 // 旧版本保存的清单里没有电池和资源占用，补上；之后按新键原样读
                 "control" => {
                     c.control = ctls(v);
@@ -296,6 +299,7 @@ impl Config {
         for (t, k) in &self.kinds { s += &format!("kind={t}|{k}\n"); }
         for t in &self.mutes { s += &format!("mute={t}\n"); }
         for (k, on) in &self.trays { s += &format!("tray={k}|{}\n", *on as u8); }
+        for k in &self.tray_order { s += &format!("tray_order={k}\n"); }
         s += &format!("control2={}\n", self.control.iter().map(|i| CTLS[*i as usize].0).collect::<Vec<_>>().join(","));
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
@@ -367,6 +371,31 @@ impl Config {
     }
     pub fn kind_of(&self, t: &str) -> Option<u8> { self.kinds.iter().find(|k| k.0 == t).map(|k| k.1) }
     pub fn apps_key(&self) -> &str { self.hotkeys.iter().find(|h| h.target == ":apps").map(|h| h.keys.as_str()).unwrap_or("") }
+    /// 记下某个托盘图标常驻或收起
+    pub fn set_tray_keep(&mut self, k: &str, on: bool) {
+        self.trays.retain(|t| t.0 != k);
+        self.trays.push((k.into(), on));
+    }
+    /// 把 key 排到同组同伴（不含 key 的当前视觉顺序）的第 idx 个位置，保留未运行程序的相对顺序
+    pub fn move_tray(&mut self, key: &str, peers: &[String], idx: usize) {
+        self.tray_order.retain(|k| k != key);
+        for p in peers {
+            if self.tray_order.iter().any(|k| k == p) { continue; }
+            // 多开图标插在旧程序名之前，之后再开新实例才不会插到前面
+            if let Some(at) = p.split_once(':').and_then(|(b, _)| self.tray_order.iter().position(|k| k == b)) {
+                self.tray_order.insert(at, p.clone());
+            } else {
+                self.tray_order.push(p.clone());
+            }
+        }
+        let idx = idx.min(peers.len());
+        let at = if idx == 0 {
+            peers.first().and_then(|p| self.tray_order.iter().position(|k| k == p)).unwrap_or(self.tray_order.len())
+        } else {
+            peers.get(idx - 1).and_then(|p| self.tray_order.iter().position(|k| k == p)).map(|i| i + 1).unwrap_or(self.tray_order.len())
+        };
+        self.tray_order.insert(at, key.into());
+    }
 }
 
 /// yyyy yy MM M dd d ddd(周几) HH H hh h mm ss tt(上午/下午)，其余字符原样输出
@@ -401,11 +430,13 @@ mod tests {
     }
     #[test]
     fn roundtrip() {
-        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nplugin=a\nplugin=a\nhide=x!y\nkind=x!y|3\nmute=m\ntray=a|b.exe|1\ntray=c.exe:2|0\ntray=bad\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
-        assert_eq!((c.icon, c.theme, c.accent, c.plugins.len()), (48.0, 0, 0xFF0000, 1));
+        let mut c = Config::parse("style=1\naccent=#FF0000\nicon=nan\nbar_right=tray\nbar_center=clock,nope,clock\nplugin=a\nplugin=a\nhide=x!y\nkind=x!y|3\nmute=m\ntray=a|b.exe|1\ntray=c.exe:2|0\ntray=bad\ntray_drag=1\ntray_order=c.exe:2\ntray_order=a|b.exe\ntray_order=c.exe:2\nhotkey=alt+space|:apps\npin=a|b|--x|c.png\ntheme=9");
+        assert_eq!((c.icon, c.theme, c.accent, c.plugins.len(), c.tray_drag), (48.0, 0, 0xFF0000, 1, true));
         assert_eq!((c.zone_of(9), c.zone_of(4), c.zone_of(5)), (1, 2, 3));
         assert_eq!(c.trays, [("a|b.exe".to_string(), true), ("c.exe:2".to_string(), false)]);
+        assert_eq!(c.tray_order, ["c.exe:2".to_string(), "a|b.exe".to_string()]);
         assert_eq!(Config::parse(&c.text()).trays, c.trays);
+        assert_eq!(Config::parse(&c.text()).tray_order, c.tray_order);
         assert_eq!((c.kind_of("x!y"), c.hidden[0].as_str(), c.mutes[0].as_str()), (Some(3), "x!y", "m"));
         assert_eq!(Config::parse(&c.text()), c);
         let mut k = c.clone();

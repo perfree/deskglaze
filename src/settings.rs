@@ -52,9 +52,16 @@ impl Preset {
     fn on(&self, o: &Opts) -> bool { let mut n = *o; self.put(&mut n); n == *o }
 }
 
+/// 设置里的卡片、按钮：比面板的更实，加一圈细边，分组才看得清
+fn plate(g: &Gfx, r: R, rad: f32) {
+    g.fill(r, rad, if g.dark { rgba(0xFFFFFF, 0.075) } else { rgba(0xFFFFFF, 0.78) });
+    g.stroke(r.inset(0.4), rad - 0.4, if g.dark { rgba(0xFFFFFF, 0.07) } else { rgba(0, 0.06) }, 0.8);
+}
+fn mix(a: C, b: C, k: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * k; C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) } }
+
 /// 逐行排版；滚出可视区的部分不接收点击。
 /// 卡片要先知道高度才能画底色：测量那一遍记下各组高度，正式绘制时取用
-struct Rows<'a> { g: &'a Gfx, hits: &'a mut Vec<(R, Act)>, m: (f32, f32), y: f32, top: f32, bot: f32, o: Opts, tall: &'a std::cell::RefCell<Vec<f32>>, gi: usize, from: Option<f32>, last: f32 }
+struct Rows<'a> { g: &'a Gfx, hits: &'a mut Vec<(R, Act)>, m: (f32, f32), y: f32, top: f32, bot: f32, o: Opts, tall: &'a std::cell::RefCell<Vec<f32>>, gi: usize, from: Option<f32>, last: f32, glide: &'a crate::glide::Glide }
 impl Rows<'_> {
     const X: f32 = CX + 30.0;
     /// 控件的左、右边缘
@@ -65,13 +72,18 @@ impl Rows<'_> {
         let (t, b) = (r.y.max(self.top), (r.y + r.h).min(self.bot));
         if b > t { self.hits.push((R::new(r.x, t, r.w, b - t), a)); }
     }
+    /// 这一组里叫 t 的东西滑到 to；测量时直接就位
+    fn go(&self, t: &str, part: &str, to: f32) -> f32 {
+        if self.g.dry.get() { return to; }
+        self.glide.at_in(&format!("{}{part}{t}", self.gi), to, R::new(CX, self.y - 1.0, W, 52.0))
+    }
     /// 开始一行：需要时开新卡片，行间画细线
     fn row(&mut self) {
         if self.last == self.y { return; }
         self.last = self.y;
         if self.from.is_some() { self.g.fill(R::new(Self::X, self.y - 0.5, Self::R - Self::X, 0.7), 0.0, self.g.line()); return; }
         self.from = Some(self.y);
-        if !self.g.dry.get() { if let Some(h) = self.tall.borrow().get(self.gi) { self.g.fill(R::new(CX + 18.0, self.y, W - 36.0, *h), 12.0, self.g.card()); } }
+        if !self.g.dry.get() { if let Some(h) = self.tall.borrow().get(self.gi) { plate(self.g, R::new(CX + 18.0, self.y, W - 36.0, *h), 12.0); } }
         self.gi += 1;
     }
     /// 结束当前卡片
@@ -83,7 +95,7 @@ impl Rows<'_> {
     fn head(&mut self, t: &str) {
         self.end();
         self.y += 6.0;
-        self.g.text(t, R::new(CX + 26.0, self.y, 400.0, 20.0), 12.5, true, Al::L, self.g.fg());
+        self.g.text(t, R::new(CX + 26.0, self.y, 400.0, 20.0), 13.0, true, Al::L, self.g.fg());
         self.y += 26.0;
     }
     fn note(&mut self, t: &str) {
@@ -99,8 +111,9 @@ impl Rows<'_> {
         g.text(t, R::new(Self::X, self.y + if sub.is_empty() { 0.0 } else { 7.0 }, W - 160.0, if sub.is_empty() { h } else { 20.0 }), 13.0, false, Al::L, g.fg());
         if !sub.is_empty() { g.text(sub, R::new(Self::X, self.y + 26.0, W - 150.0, 16.0), 11.0, false, Al::L, g.fg2()); }
         let b = R::new(Self::R - 40.0, self.y + h / 2.0 - 10.5, 40.0, 21.0);
-        g.fill(b, 10.5, if v { g.accent } else { g.track() });
-        g.knob(R::new(b.x + if v { 15.0 } else { 2.0 }, b.y + 2.0, 23.0, 17.0));
+        let k = self.go(t, "开关", v as u8 as f32);
+        g.fill(b, 10.5, mix(g.track(), g.accent, k));
+        g.knob(R::new(b.x + 2.0 + 13.0 * k, b.y + 2.0, 23.0, 17.0));
         self.hit(R::new(CX + 18.0, self.y, W - 36.0, h), a);
         self.y += h;
     }
@@ -131,11 +144,15 @@ impl Rows<'_> {
         let tw: Vec<f32> = opts.iter().map(|s| g.width(s, 12.0, false) + 12.0).collect();
         let extra = (bg.w - tw.iter().sum::<f32>()) / opts.len() as f32;
         let mut x = bg.x;
+        if let Some(c) = cur.filter(|c| *c < opts.len()) {
+            let (px, pw) = (tw[..c].iter().sum::<f32>() + extra * c as f32, tw[c] + extra);
+            g.knob(R::new(bg.x + self.go(t, "左", px), bg.y, self.go(t, "宽", pw), 26.0).inset(2.0));
+        }
         for (i, s) in opts.iter().enumerate() {
             let r = R::new(x, bg.y, tw[i] + extra, 26.0);
             x += r.w;
             let on = cur == Some(i);
-            if on { g.knob(r.inset(2.0)); } else if self.over(r) { g.fill(r.inset(2.0), 11.0, g.hover()); }
+            if !on && self.over(r) { g.fill(r.inset(2.0), 11.0, g.hover()); }
             g.text(s, r, 12.0, on, Al::C, if on { g.on_knob() } else { g.fg() });
             self.hit(r, a(i));
         }
@@ -192,8 +209,9 @@ impl Rows<'_> {
     }
     fn btn(&mut self, r: R, t: &str, c: C, a: Act) {
         let g = self.g;
-        g.fill(r, r.h / 2.0, g.track());
-        if self.over(r) { g.fill(r, r.h / 2.0, g.hover()); }
+        let rad = (r.h * 0.3).min(9.0);
+        plate(g, r, rad);
+        if self.over(r) { g.fill(r, rad, g.hover()); }
         g.text(t, r, 12.5, false, Al::C, c);
         self.hit(r, a);
     }
@@ -237,7 +255,8 @@ impl App {
         let rad = self.pop_rad(&p.kind);
         // 内容区近乎不透明，边栏透出玻璃
         g.clip(Some(R::new(CX, M, W, h)));
-        g.fill(R::new(CX - 40.0, M, W + 40.0, h), rad, if g.pal > 0 { g.base(0.90) } else if g.dark { rgba(0x1E1E20, 0.86) } else { rgba(0xF7F7F9, 0.88) });
+        let ground = if g.pal > 0 { g.base(0.90) } else if g.dark { rgba(0x1E1E20, 0.88) } else { rgba(0xF1F1F4, 0.90) };
+        g.fill(R::new(CX - 40.0, M, W + 40.0, h), rad, ground);
         g.clip(None);
         g.fill(R::new(CX - 0.7, M + 1.0, 0.7, h - 2.0), 0.0, g.line());
         hits.push((R::new(M, M, SIDE + W, TOP), Act::WinMove));
@@ -251,15 +270,20 @@ impl App {
             if near { g.glyph(k, R::new(x - 6.0, y - 6.0, 12.0, 12.0), 7.0, rgba(0, 0.62)); }
             hits.push((R::new(x - 10.0, y - 11.0, 20.0, 22.0), Act::Win(i as u8)));
         }
+        // 选中的底色滑到新的一项，文字颜色跟着它变
+        let at = if g.dry.get() { p.tab as f32 } else { self.glide.at_in("#tab", p.tab as f32, R::new(M, M + TOP - 2.0, SIDE, TABS.len() as f32 * 34.0 + 4.0)) };
+        g.fill(R::new(M + 10.0, M + TOP + at * 34.0, SIDE - 20.0, 32.0), 9.0, g.accent);
         for (i, (t, ic, c)) in TABS.into_iter().enumerate() {
             let r = R::new(M + 10.0, M + TOP + i as f32 * 34.0, SIDE - 20.0, 32.0);
-            let on = p.tab == i;
-            if on { g.fill(r, 9.0, g.accent); } else if r.has(p.mouse.0, p.mouse.1) { g.fill(r, 9.0, g.hover()); }
+            let on = (1.0 - (at - i as f32).abs()).max(0.0);
+            if p.tab != i && r.has(p.mouse.0, p.mouse.1) { g.fill(r, 9.0, g.hover()); }
             let q = R::new(r.x + 8.0, r.y + 5.5, 21.0, 21.0);
             g.fill(q, 5.5, rgba(c, 1.0));
             g.fill(R::new(q.x, q.y, 21.0, 10.0), 5.5, rgba(0xFFFFFF, 0.12));
+            // 图标与强调色相近时也分得开
+            if on > 0.0 { g.stroke(q.inset(-0.5), 6.0, rgba(0xFFFFFF, 0.55 * on), 1.0); }
             g.glyph(ic, q, 12.0, rgba(0xFFFFFF, 1.0));
-            g.text(t, R::new(r.x + 38.0, r.y, r.w - 40.0, 32.0), 13.0, false, Al::L, if on { rgba(0xFFFFFF, 1.0) } else { g.fg() });
+            g.text(t, R::new(r.x + 38.0, r.y, r.w - 40.0, 32.0), 13.0, false, Al::L, mix(g.fg(), rgba(0xFFFFFF, 1.0), on));
             hits.push((r, Act::Tab(i)));
         }
 
@@ -275,12 +299,18 @@ impl App {
             hits.push((b, Act::PlugPage(String::new())));
             tx = CX + 58.0;
         }
-        g.text(page.map(|x| x.name.as_str()).unwrap_or(if store { "在线安装" } else { TABS[p.tab].0 }), R::new(tx, M + 10.0, 380.0, 30.0), 16.0, true, Al::L, g.fg());
+        g.text(page.map(|x| x.name.as_str()).unwrap_or(if store { "在线安装" } else { TABS[p.tab].0 }), R::new(tx, M + 11.0, 380.0, 30.0), 17.0, true, Al::L, g.fg());
 
-        let (top, bot) = (M + TOP, M + h - 8.0);
+        let (top, bot) = (M + TOP, M + h - 1.0);
         if g.dry.get() { self.tall.borrow_mut().clear(); }
-        g.clip(Some(R::new(CX, top, W, bot - top)));
-        let mut r = Rows { g, hits, m: p.mouse, y: top - p.scroll, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN };
+        // 换页时新内容淡入，同时往上靠一点
+        let k = if g.dry.get() { 1.0 } else { self.glide.page(&format!("{}/{}", p.tab, p.page.as_deref().unwrap_or(""))) };
+        let drop = (1.0 - k) * 10.0;
+        let view = R::new(CX, top, W, bot - top);
+        if !g.dry.get() && (k < 1.0 || self.glide.wheel.get().is_some()) { self.glide.mark(R::new(CX, top - 2.0, W, bot - top + 3.0)); }
+        if k < 1.0 { g.sheer(view, k); }
+        g.clip(Some(view));
+        let mut r = Rows { g, hits, m: p.mouse, y: top - p.scroll + drop, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide };
         match (p.tab, page) {
             (_, Some(x)) => self.page_plug(&mut r, x, p),
             _ if store => self.page_store(&mut r, p),
@@ -296,12 +326,24 @@ impl App {
             _ => self.tab_plug(&mut r),
         }
         r.end();
-        let max = (r.y + p.scroll - bot + 6.0).max(0.0);
+        let max = (r.y - drop + p.scroll - bot + 14.0).max(0.0);
         g.clip(None);
+        if k < 1.0 { g.unlayer(); }
+        // 还有内容时在边缘淡出，不生硬地切断
+        let solid = C { a: 1.0, ..ground };
+        let more = ((max - p.scroll) / 24.0).clamp(0.0, 1.0);
+        if more > 0.0 {
+            // 与窗口同样的圆角，不从角上溢出去
+            g.clip(Some(R::new(CX, bot - 26.0, W, 27.0)));
+            g.wash(R::new(CX - 40.0, bot - 52.0, W + 39.0, 52.0), rad - 1.0, &[C { a: 0.0, ..solid }, C { a: 0.0, ..solid }, C { a: 0.85 * more, ..solid }]);
+            g.clip(None);
+        }
+        let under = (p.scroll / 16.0).clamp(0.0, 1.0);
+        if under > 0.0 { let l = g.line(); g.fill(R::new(CX, top - 0.7, W, 0.7), 0.0, C { a: l.a * under, ..l }); }
         if max > 0.0 {
             let vh = bot - top;
             let k = vh / (vh + max);
-            g.fill(R::new(CX + W - 9.0, top + vh * (1.0 - k) * p.scroll / max, 5.0, vh * k - 4.0), 2.5, g.track());
+            g.fill(R::new(CX + W - 9.0, top + 2.0 + (vh * (1.0 - k) - 14.0).max(0.0) * p.scroll / max, 4.0, vh * k - 4.0), 2.0, g.track());
         }
         (SIDE + W, h, max)
     }
@@ -316,6 +358,7 @@ impl App {
             let on = p.on(&self.cfg.o);
             g.text(p.name, R::new(q.x, q.y + 97.0, cw, 18.0), 12.5, on, Al::C, g.fg());
             g.text(p.note, R::new(q.x, q.y + 114.0, cw, 16.0), 10.5, false, Al::C, g.fg2());
+            g.stroke(b.inset(0.4), 11.6, rgba(0, 0.12), 0.8);
             if on || r.over(q) { g.stroke(b.inset(-2.5), 14.0, if on { g.accent } else { g.track() }, 2.4); }
             r.hit(q, Act::Preset(i));
         }
@@ -383,6 +426,7 @@ impl App {
             let on = p.on(&self.cfg);
             g.text(p.name, R::new(q.x, q.y + 97.0, cw, 18.0), 12.5, on, Al::C, g.fg());
             g.text(p.note, R::new(q.x, q.y + 114.0, cw, 16.0), 10.5, false, Al::C, g.fg2());
+            g.stroke(b.inset(0.4), 11.6, rgba(0, 0.12), 0.8);
             if on || r.over(q) { g.stroke(b.inset(-2.5), 12.0, if on { g.accent } else { g.track() }, 2.4); }
             r.hit(q, Act::Layout(i));
         }
@@ -452,15 +496,10 @@ impl App {
 
     /// 风格小样：一小块带顶栏和 Dock 的桌面
     fn sample(&self, g: &Gfx, b: R, p: &Preset) {
-        for (i, c) in [0x1D3B8B, 0x2A56B0, 0x3F78CF, 0x6A9FE2, 0x9BC2EE].into_iter().enumerate() {
-            let k = i as f32 * 17.0;
-            g.clip(Some(R::new(b.x, b.y + k, b.w, b.h - k)));
-            g.fill(b, 12.0, rgba(c, 1.0));
-            g.clip(None);
-        }
+        g.wash(b, 12.0, &[0x1D3B8B, 0x2F5FBA, 0x5B92DD, 0xA9CCF2].map(|c| rgba(c, 1.0)));
         g.clip(Some(b));
-        g.circle(b.x + b.w * 0.30, b.y + 70.0, 24.0, rgba(0xFF8FB5, 0.75));
-        g.circle(b.x + b.w * 0.74, b.y + 62.0, 20.0, rgba(0xFFD27A, 0.8));
+        g.circle(b.x + b.w * 0.30, b.y + 66.0, 22.0, rgba(0xFF8FB5, 0.62));
+        g.circle(b.x + b.w * 0.74, b.y + 58.0, 17.0, rgba(0xFFD27A, 0.70));
         let (bg, fg) = { let p = &crate::config::PALS[p.pal as usize]; if g.dark { p.dark } else { p.light } };
         let base = |a: f32| rgba(bg, a);
         // 顶栏
@@ -588,6 +627,7 @@ impl App {
         r.flip("音量", "st_volume");
         r.flip("控制中心", "st_control");
         r.head("托盘图标");
+        r.switch("允许拖动托盘图标", "按住拖动可排序，或在顶栏与「更多」之间拖入拖出", self.cfg.tray_drag, Act::Toggle("tray_drag"));
         let ic = tray::snap(|_| true);
         let (show, rest) = self.cfg.tray_split(&ic);
         let mut all = [show.clone(), rest].concat();
@@ -599,7 +639,7 @@ impl App {
             if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) { r.g.image(b, R::new(Rows::X, y + 10.0, 18.0, 18.0), 1.0); }
         }
         r.slide("自动显示的上限", "tray_max", px);
-        if !self.cfg.trays.is_empty() { let fg = r.g.fg(); r.btns(vec![("全部恢复自动", fg, Act::TrayAuto)]); }
+        if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { let fg = r.g.fg(); r.btns(vec![("全部恢复自动", fg, Act::TrayAuto)]); }
         r.note("打开的常驻顶栏，关掉的收进「更多」；没动过的按上限自动安排");
         if all.iter().any(|&n| tray::twin(&ic[n], &ic)) { r.note("括号里是同一程序的第几个图标，可以分开设置；程序重启后补回原来的号"); }
     }
@@ -859,7 +899,7 @@ impl App {
                 Have::Same if on => ("设置", false, Act::PlugPage(e.id.clone())),
                 Have::Same => ("启用", false, Act::Plug(e.id.clone())),
             };
-            g.fill(c, 12.0, g.card());
+            plate(g, c, 12.0);
             let shot = R::new(c.x, c.y, c.w, ph);
             // 流光从左上往右下依次扫过
             let wave = ((self.born.elapsed().as_secs_f32() / 1.3 + 1.0 - (i % 2 + i / 2) as f32 * 0.09).fract() * 1.25).min(1.0);
@@ -985,6 +1025,7 @@ impl App {
             f(&mut p.query);
             p.query = p.query.chars().filter(|c| !c.is_control()).take(40).collect();
             p.scroll = 0.0;
+            self.glide.wheel.set(None);
             return self.draw_pop();
         }
         let def = self.plugins.list.iter().find(|x| x.id == id).and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.clone()).unwrap_or_default();
@@ -1016,6 +1057,7 @@ impl App {
     }
 
     pub fn setting(&mut self, a: Act) {
+        self.glide.wheel.set(None);
         let old = self.cfg.clone();
         let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
         match a {

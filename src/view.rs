@@ -55,8 +55,37 @@ fn info(m: HMONITOR) -> Option<Info> {
     }
 }
 
-/// 窗口在哪块屏上；最小化的按还原后的位置算
-pub fn mon_of(h: isize) -> isize { unsafe { MonitorFromWindow(tasks::hw(h), MONITOR_DEFAULTTONEAREST) }.0 as isize }
+/// 窗口最小化之前的 (所在屏, 普通位置所在屏)
+static MONS: std::sync::Mutex<Vec<(isize, isize, isize)>> = std::sync::Mutex::new(Vec::new());
+fn mon_now(h: isize) -> isize { unsafe { MonitorFromWindow(tasks::hw(h), MONITOR_DEFAULTTONEAREST) }.0 as isize }
+/// 窗口的「普通位置」（不是最大化、最小化时的位置）在哪块屏；查不到返回 0
+fn mon_plain(h: isize) -> isize {
+    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    unsafe { if GetWindowPlacement(tasks::hw(h), &mut p).is_err() { return 0; } MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONEAREST).0 as isize }
+}
+/// 窗口在哪块屏上。最小化的窗口系统按普通位置算，在主屏最大化、普通位置却留在副屏的会算错，所以用最小化之前记下的
+pub fn mon_of(h: isize) -> isize {
+    let now = mon_now(h);
+    if !unsafe { IsIconic(tasks::hw(h)) }.as_bool() { return now; }
+    let was = MONS.lock().unwrap().iter().find(|m| m.0 == h).map(|m| (m.1, m.2));
+    kept(was, mon_plain(h), now, |m| work_of(m).is_some())
+}
+/// 最小化的窗口归哪块屏。普通位置换了屏，说明记下之后窗口又挪过；那块屏拔掉了也不能再用
+fn kept(was: Option<(isize, isize)>, plain: isize, now: isize, live: impl Fn(isize) -> bool) -> isize {
+    was.filter(|w| w.1 == plain && live(w.0)).map_or(now, |w| w.0)
+}
+/// 同 mon_of，并在没有最小化时记下来
+pub fn note_mon(h: isize) -> isize {
+    let m = mon_of(h);
+    if !unsafe { IsIconic(tasks::hw(h)) }.as_bool() {
+        let p = mon_plain(h);
+        let mut v = MONS.lock().unwrap();
+        match v.iter_mut().find(|x| x.0 == h) { Some(x) => (x.1, x.2) = (m, p), None => v.push((h, m, p)) }
+    }
+    m
+}
+/// 已经关掉的窗口不用再记
+pub fn keep_mons(f: impl Fn(isize) -> bool) { MONS.lock().unwrap().retain(|m| f(m.0)); }
 /// 屏幕上没被占用的区域
 pub fn work_of(m: isize) -> Option<RECT> {
     let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -292,6 +321,15 @@ mod tests {
         assert!(mine(2, 1, &[1]) && !mine(2, 2, &[1]));
         // 只有副屏能列
         assert!(mine(1, 2, &[2]) && !mine(1, 1, &[2]));
+    }
+    #[test]
+    fn minimized() {
+        // 在 1 最大化、普通位置在 2：最小化后仍归 1
+        assert_eq!(kept(Some((1, 2)), 2, 2, |_| true), 1);
+        // 没记过、记下之后又挪过、那块屏拔掉了：按系统算的
+        assert_eq!(kept(None, 2, 2, |_| true), 2);
+        assert_eq!(kept(Some((1, 1)), 2, 2, |_| true), 2);
+        assert_eq!(kept(Some((1, 2)), 2, 2, |m| m != 1), 2);
     }
     #[test]
     fn full_screen() {

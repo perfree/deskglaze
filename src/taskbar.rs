@@ -113,6 +113,8 @@ pub fn keep_hidden() {
 
 /// 恢复任务栏。可在任何进程中调用；没有状态文件时只在 force 下动作。
 pub fn restore(force: bool) {
+    // 自检与正在用的那份同时运行，别去动它藏起来的任务栏
+    if cfg!(feature = "shot") { return; }
     HIDDEN.set(false);
     let (h, _) = HOOK.replace((0, 0));
     if h != 0 {
@@ -182,6 +184,8 @@ pub fn watchdog(pid: u32) {
         }
     }
     crate::fx::rescue();
+    // 主进程没来得及还的系统横幅
+    crate::notify::quit();
     // Explorer 可能正在重启，多试几次
     for _ in 0..40 {
         if !state_file().exists() { return; }
@@ -208,15 +212,18 @@ pub fn spawn_watchdog() -> bool {
 
 // ---------- 屏幕边缘占位（AppBar） ----------
 
-pub struct AppBar { hwnd: HWND, edge: u32, on: bool }
+pub struct AppBar { hwnd: HWND, edge: u32, on: bool, /** 上次登记的 (屏幕, 大小) */ last: (RECT, i32) }
 
 impl AppBar {
-    pub fn new(hwnd: HWND, edge: u32) -> Self { AppBar { hwnd, edge, on: false } }
+    pub fn new(hwnd: HWND, edge: u32) -> Self { AppBar { hwnd, edge, on: false, last: Default::default() } }
 
     /// 换到屏幕的另一条边
     pub fn side(&mut self, edge: u32) { if edge != self.edge { self.release(); self.edge = edge; } }
     pub fn reserve(&mut self, screen: RECT, size: i32) {
         if cfg!(feature = "shot") { return; }
+        // 要等 Explorer 回话，没变就不去打扰；被它冲掉时 check_reserve 会先释放再登记
+        if self.on && self.last == (screen, size) { return; }
+        self.last = (screen, size);
         let edge = self.edge;
         let mut d = APPBARDATA {
             cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: crate::WM_APPBAR, uEdge: self.edge, ..Default::default()

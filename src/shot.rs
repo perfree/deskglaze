@@ -133,6 +133,87 @@ pub fn run() {
                 say(format!("托盘 {v} 之后 {:?} 配置 {:?}", a.cfg.tray_split(&tray::snap(|_| true)), a.cfg.trays));
             }),
             "trayedit" => with(|a| a.run(popup::Act::TrayEdit)),
+            // 托盘拖拽：开启开关后测顶栏排序、拖离顶栏收起、溢出面板内排序、从溢出面板拖回顶栏并存图
+            "traydrag" => {
+                let snap_order = || {
+                    let mut r = (vec![], vec![]);
+                    with(|a| {
+                        let ic = tray::snap(|_| true);
+                        let (s, o) = a.cfg.tray_view(&ic);
+                        r = (s.into_iter().map(|i| ic[i].uid).collect::<Vec<_>>(), o.into_iter().map(|i| ic[i].uid).collect::<Vec<_>>());
+                    });
+                    r
+                };
+                with(|a| { a.cfg.tray_drag = true; a.cfg.trays.clear(); a.cfg.tray_order.clear(); a.draw_bar(); });
+                let r0 = snap_order();
+                // 1) 顶栏内把最左的图标拖到最右
+                let mut p = None;
+                with(|a| {
+                    let v: Vec<_> = a.bar.hits.iter().filter(|h| matches!(h.1, bar::Hit::Tray(..))).cloned().collect();
+                    if v.len() >= 3 {
+                        let s = a.scale;
+                        p = Some((a.bar.surf.hwnd.0 as isize, ((v[0].0.x + v[0].0.w / 2.0) * s) as i32, (v[0].0.h / 2.0 * s) as i32, ((v.last().unwrap().0.x + v.last().unwrap().0.w) * s) as i32));
+                    }
+                });
+                if let Some((bh, x0, y0, x1)) = p {
+                    emit(Ev::Down(bh, 0, x0, y0));
+                    emit(Ev::Move(bh, x1, y0));
+                    with(|a| { a.bar.surf.save(&out.join("traydrag-bar-mid.bmp")); if let Some(g) = a.tray_drag.as_ref().and_then(|d| d.ghost.as_ref()) { g.save(&out.join("traydrag-ghost-mid.bmp")); } });
+                    emit(Ev::Up(bh, 0, x1, y0));
+                }
+                let r1 = snap_order();
+                // 2) 从顶栏垂直拖离收进「更多」（依次收起 2 个，方便测面板内排序和拖回）
+                for step in 0..2 {
+                    let mut q = None;
+                    with(|a| {
+                        if let Some((r, _)) = a.bar.hits.iter().find(|h| matches!(h.1, bar::Hit::Tray(..))) {
+                            let s = a.scale;
+                            q = Some((a.bar.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * s) as i32, (r.h / 2.0 * s) as i32, ((r.h + 44.0) * s) as i32));
+                        }
+                    });
+                    if let Some((bh, x0, y0, y1)) = q {
+                        emit(Ev::Down(bh, 0, x0, y0));
+                        emit(Ev::Move(bh, x0, y1));
+                        if step == 1 {
+                            with(|a| { a.bar.surf.save(&out.join("traydrag-collapse-bar.bmp")); if let Some(g) = a.tray_drag.as_ref().and_then(|d| d.ghost.as_ref()) { g.save(&out.join("traydrag-collapse-ghost.bmp")); } });
+                        }
+                        emit(Ev::Up(bh, 0, x0, y1));
+                    }
+                }
+                let r2 = snap_order();
+                // 3) 打开溢出面板，在面板内把第 1 个拖到第 2 个
+                with(|a| { let r = a.bar.rect(&bar::Hit::More); a.bar_click(0, ((r.x + r.w / 2.0) * a.scale) as i32, 10); });
+                pump(100);
+                let mut pm = None;
+                with(|a| if let Some(p) = &a.pop {
+                    let s = a.scale;
+                    pm = Some((p.surf.hwnd.0 as isize, ((popup::M + 30.0) * s) as i32, ((popup::M + 30.0) * s) as i32, ((popup::M + 72.0) * s) as i32));
+                });
+                if let Some((ph, x0, y0, x1)) = pm {
+                    emit(Ev::Down(ph, 0, x0, y0));
+                    emit(Ev::Move(ph, x1, y0));
+                    with(|a| if let Some(p) = &a.pop { p.surf.save(&out.join("traydrag-pop-mid.bmp")); });
+                    emit(Ev::Up(ph, 0, x1, y0));
+                }
+                let r3 = snap_order();
+                // 4) 把溢出面板里的第 1 个拖到顶栏最左侧常驻
+                let mut back = None;
+                with(|a| if let Some(p) = &a.pop {
+                    if let Some((tr, _)) = a.bar.hits.iter().find(|h| matches!(h.1, bar::Hit::Tray(..))) {
+                        let s = a.scale;
+                        let (tx, ty) = (a.bar.surf.x + ((tr.x + 2.0) * s) as i32 - p.surf.x, a.bar.surf.y + (tr.h / 2.0 * s) as i32 - p.surf.y);
+                        back = Some((p.surf.hwnd.0 as isize, ((popup::M + 30.0) * s) as i32, ((popup::M + 30.0) * s) as i32, tx, ty));
+                    }
+                });
+                if let Some((ph, x0, y0, tx, ty)) = back {
+                    emit(Ev::Down(ph, 0, x0, y0));
+                    emit(Ev::Move(ph, tx, ty));
+                    with(|a| { a.bar.surf.save(&out.join("traydrag-pin-bar.bmp")); if let Some(p) = &a.pop { p.surf.save(&out.join("traydrag-pin-pop.bmp")); } if let Some(g) = a.tray_drag.as_ref().and_then(|d| d.ghost.as_ref()) { g.save(&out.join("traydrag-pin-ghost.bmp")); } });
+                    emit(Ev::Up(ph, 0, tx, ty));
+                }
+                let r4 = snap_order();
+                say(format!("托盘拖拽: 初始={r0:?} 顶栏重排={r1:?} 拖出收起={r2:?} 面板重排={r3:?} 拖回常驻={r4:?}"));
+            }
             // 应用面板：鼠标移到第 v 个应用上，隔几帧存图，报告每帧耗时
             "applift" => {
                 let (k, most) = v.split_once('/').map(|(a, b)| (a.parse().unwrap_or(0usize), b.parse().unwrap_or(60))).unwrap_or((v.parse().unwrap_or(0), 60));
@@ -237,6 +318,29 @@ pub fn run() {
                 pump(200);
                 list("列出全部窗口");
             }
+            // 双屏（先设 DESKGLAZE_SCREENS=1）：横幅重画后还在主位；在主位最大化、普通位置在副屏的窗口，最小化后归属不变。只用自己建的窗口
+            "stray" => with(|a| {
+                let Some(o) = a.rest.first().map(|v| v.screen) else { return say("只有一块屏".into()) };
+                notify::FRESH.lock().unwrap().push(notify::Note { id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: "t".into(), body: "t".into(), time: 0 });
+                a.next_toast();
+                let at = |a: &app::App| a.toast.as_ref().map(|p| (p.surf.x, p.surf.y));
+                let was = at(a);
+                a.note(NOTE_GLASS);
+                say(format!("横幅 {was:?} 重画后 {:?} 不变={}", at(a), was.is_some() && was == at(a)));
+                a.toast = None;
+                unsafe {
+                    let Ok(h) = CreateWindowExW(WS_EX_NOACTIVATE, w!("STATIC"), w!("stray"), WS_OVERLAPPEDWINDOW, o.left + 200, o.top + 200, 500, 400, None, None, None, None) else { return };
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    let _ = ShowWindow(h, SW_MAXIMIZE);
+                    let _ = SetWindowPos(h, None, a.screen.left + 100, a.screen.top + 100, 800, 600, SWP_NOZORDER | SWP_NOACTIVATE);
+                    let id = h.0 as isize;
+                    let was = view::note_mon(id);
+                    let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+                    let sys = windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST).0 as isize;
+                    say(format!("窗口 主位={} 最小化前={was} 系统说={sys} 我们说={} 正确={}", a.mon, view::mon_of(id), was == a.mon && view::note_mon(id) == a.mon));
+                    let _ = DestroyWindow(h);
+                }
+            }),
             // 上次 cut 以来被裁掉的文字
             "cut" => { let v: Vec<String> = std::mem::take(&mut *gfx::CUT.lock().unwrap()).into_iter().collect(); say(format!("被裁 {}: {v:?}", v.len()).chars().take(900).collect()); }
             // 面板里每个应用的图标状态
@@ -399,6 +503,26 @@ pub fn run() {
                 say(format!("方案套用还原={} 可撤销到 {u:?}", a.cfg.icon == i));
             }),
             "close" => with(|a| a.close_pop()),
+            // 无线局域网面板：live 读真实的列表（只读）并核对关闭后线程退出，其余是假数据；逗号后可再跟要输入的密码
+            "wifi" => {
+                let (k, key) = v.split_once(',').unwrap_or((v, ""));
+                with(|a| a.run(popup::Act::Wlan(wifi::Do::Open)));
+                if k == "live" { pump(4000); } else { wifi::fake(k); }
+                with(|a| {
+                    a.wifi_tick();
+                    if !key.is_empty() { a.run(popup::Act::Wlan(wifi::Do::Pick(b"Neighbor".to_vec()))); for c in key.encode_utf16() { a.pop_char(c); } }
+                    if k == "many" { a.pop_wheel(-240); }
+                    let s = wifi::STATE.lock().unwrap();
+                    say(format!("无线 {k}: 开={:?} 网络 {} 已连接 {} 原因 {:?} 高 {:?}", s.on, s.nets.len(), s.nets.iter().filter(|n| n.on).count(), s.why, a.pop.as_ref().map(|p| p.surf.h as f32 / a.scale)));
+                });
+                if k == "live" {
+                    let n = || wifi::LIVE.load(std::sync::atomic::Ordering::SeqCst);
+                    let was = n();
+                    with(|a| a.close_pop());
+                    pump(1000);
+                    say(format!("无线线程 开着时 {was} 关闭 1 秒后 {}", n()));
+                } else { save(&format!("wifi-{k}")); }
+            }
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
@@ -545,6 +669,8 @@ pub fn run() {
                     n(4, "示例邮件", "Microsoft.Office.WINWORD.EXE.15", "本周周报", "各位好，附件是本周的工作进展，请在周五下班前补充各自负责的部分。如有问题随时联系，谢谢大家的配合与支持，辛苦了！", 42),
                     n(5, "旧程序", "", "下载完成", "", 130),
                 ];
+                // 通知自带的头像：DG_AVATAR 指向一张图片时，第一条裁圆、第四条保持方形
+                if let Ok(f) = std::env::var("DG_AVATAR") { notify::fake_logo(1, &f, true); notify::fake_logo(4, &f, false); }
                 with(|a| { a.wraps.borrow_mut().clear(); if v == "open" { a.run(popup::Act::NoteGroup("Chrome".into())); } a.draw_pop(); });
                 pump(500);
             }
