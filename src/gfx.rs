@@ -48,7 +48,7 @@ pub struct Gfx {
     dw: IDWriteFactory,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
-    /// ≤18px 非粗体用 NATURAL（纵向贴像素、水平保留亚像素字距）；粗体用 NATURAL_SYMMETRIC 避免大写字母过粗；大字和图标保持默认平滑
+    /// ≤18px 用 DEFAULT 让中英文字体各自遵循内嵌规则（微软雅黑纵向贴像素、Segoe UI Variable 对称平滑），常规字略增对比度、粗体克制防发堵；大字和图标保持默认
     p_text: IDWriteRenderingParams,
     p_bold: IDWriteRenderingParams,
     p_smooth: IDWriteRenderingParams,
@@ -102,8 +102,8 @@ impl Gfx {
             })?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let p_smooth = dw.CreateRenderingParams()?;
-            let p_text = dw.CreateCustomRenderingParams(1.8, 0.85, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL)?;
-            let p_bold = dw.CreateCustomRenderingParams(1.8, 0.85, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
+            let p_text = dw.CreateCustomRenderingParams(1.8, 0.85, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_DEFAULT)?;
+            let p_bold = dw.CreateCustomRenderingParams(1.8, 0.55, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_DEFAULT)?;
             rt.SetTextRenderingParams(Some(&p_text));
             let brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
             Ok(Gfx { dw, rt, brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })

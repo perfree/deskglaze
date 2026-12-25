@@ -280,9 +280,10 @@ impl App {
     fn island_compact(&self) -> Option<(f32, f32)> {
         let i = self.island.as_ref()?;
         let h = self.isle_h();
-        let tw = |s: &str, step: f32| (self.g.width(s, 12.5, true) / step).ceil() * step;
+        let bold = self.cfg.bar_bold;
+        let tw = |s: &str, step: f32| (self.g.width(s, 12.5, bold) / step).ceil() * step;
         match &i.flash {
-            Some((Flash::Msg(_, _, t, s, _), _)) => return Some((64.0 + tw(t, 8.0).max(self.g.width(s, 11.5, false)).clamp(90.0, 300.0), if s.is_empty() { h } else { h.max(46.0) })),
+            Some((Flash::Msg(_, _, t, s, _), _)) => return Some((64.0 + ((self.g.width(t, 12.5, true) / 8.0).ceil() * 8.0).max(self.g.width(s, 11.5, false)).clamp(90.0, 300.0), if s.is_empty() { h } else { h.max(46.0) })),
             Some(_) => return Some((232.0, h)),
             None => {}
         }
@@ -558,7 +559,7 @@ impl App {
         let (act, rest) = self.stage();
         let rest = if line { vec![] } else { rest };
         let (pages, hh, style, rows) = (self.pages(), self.isle_h(), self.isle_opt("look"), self.isle_opt("lines") as usize);
-        let (dnd, muted, dark, bat) = (self.cfg.dnd, self.st.vol.is_some_and(|v| v.1), self.g.dark, self.st.battery);
+        let (dnd, muted, dark, bat, bar_bold) = (self.cfg.dnd, self.st.vol.is_some_and(|v| v.1), self.g.dark, self.st.battery, self.cfg.bar_bold);
         // 文件图标：读好之前先画通用图标
         let pics: Vec<_> = if matches!(act, A::Shelf) && self.island.as_ref().is_some_and(|i| i.open) { self.isle.shelf.iter().rev().take(12).map(|f| self.icons.get(&format!("file:{f}"), f, 0, 64)).collect() } else { vec![] };
         let (g, s, st, plugins) = (&self.g, self.scale, &self.isle, &self.plugins.list);
@@ -916,7 +917,7 @@ impl App {
             } else {
                 let q = R::new(r.x + r.h * 0.18, r.y + r.h * 0.18, r.h * 0.64, r.h * 0.64);
                 let tx = r.x + r.h;
-                let line = |g: &Gfx, s: &str, c: C, x: f32, e: f32| g.text(s, R::new(x, r.y, e - x, r.h), 12.5, true, Al::L, c);
+                let line = |g: &Gfx, s: &str, c: C, x: f32, e: f32| g.text(s, R::new(x, r.y, e - x, r.h), 12.5, bar_bold, Al::L, c);
                 let e = r.x + r.w - 10.0;
                 match act {
                     A::Tools | A::Clips if !st.rest.is_empty() => {
@@ -943,12 +944,12 @@ impl App {
                                 _ => crate::bar::battery(g, x, cy, (*v % 1000.0) as u8, *v >= 1000.0),
                             }
                             let lead = lead_w(*k);
-                            let w = (g.width(t, 12.5, true) / 6.0).ceil() * 6.0;
-                            g.text(t, R::new(x + lead, r.y, w + 2.0, r.h), 12.5, true, Al::L, white);
+                            let w = (g.width(t, 12.5, bar_bold) / 6.0).ceil() * 6.0;
+                            g.text(t, R::new(x + lead, r.y, w + 2.0, r.h), 12.5, bar_bold, Al::L, white);
                             x += lead + w + 16.0;
                         }
                     }
-                    A::Tools | A::Clips => { let n = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }; g.text(&crate::config::fmt_time("HH:mm", &n), r, 12.5, true, Al::C, white); }
+                    A::Tools | A::Clips => { let n = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }; g.text(&crate::config::fmt_time("HH:mm", &n), r, 12.5, bar_bold, Al::C, white); }
                     A::Timer => { badge(g, act, q); line(g, &hms(st.left().unwrap_or(0.0).ceil()), or, tx, e); }
                     A::Watch => { badge(g, act, q); line(g, &hms(st.passed().unwrap_or(0.0)), or, tx, e); }
                     A::Job(k) => { badge(g, act, q); line(g, &st.jobs[k].name, white, tx, e - 42.0); if st.jobs[k].pct >= 0.0 { g.text(&format!("{:.0}%", st.jobs[k].pct * 100.0), R::new(e - 42.0, r.y, 40.0, r.h), 12.0, true, Al::R, tint(&st.jobs[k])); } }
@@ -961,7 +962,7 @@ impl App {
                         // 歌词换句时从下面滑上来
                         let k = media::get(|n| { let (v, c) = n.lines(); c.and_then(|c| v.get(c)).filter(|l| l.1 == p.bar.text).map(|l| ease(((n.position() + 0.15 - l.0) / 0.3) as f32)) }).flatten().unwrap_or(1.0);
                         let (a, b) = (if lead { tx } else { r.x + 14.0 }, if p.anim { r.x + r.w - 38.0 } else { e });
-                        g.text(&p.bar.text, R::new(a, r.y + (1.0 - k) * 9.0, b - a, r.h), 12.5, true, Al::L, C { a: 0.25 + 0.75 * k, ..white });
+                        g.text(&p.bar.text, R::new(a, r.y + (1.0 - k) * 9.0, b - a, r.h), 12.5, bar_bold, Al::L, C { a: 0.25 + 0.75 * k, ..white });
                         if p.anim { beats(g, R::new(r.x + r.w - 32.0, r.y + r.h * 0.22, 20.0, r.h * 0.56)); }
                     }
                 }

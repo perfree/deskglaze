@@ -175,7 +175,7 @@ impl App {
                 v
             }
             "desks" if st.desks.0 > 1 => vec![Piece { w: st.desks.0.min(9) as f32 * 11.0 + 12.0, hit: Hit::Desk, d: D::Desks }],
-            "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, f - 1.0, true).max(12.0) + 16.0, hit: Hit::Ime, d: D::Text(st.ime.clone(), true, Al::C) }],
+            "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Text(st.ime.clone(), c.bar_bold, Al::C) }],
             "status" => {
                 let n = c.st_net as u8 as f32 + c.st_volume as u8 as f32 + c.st_control as u8 as f32;
                 let bat = st.battery.filter(|_| c.st_battery).map(|p| 40.0 + if c.st_percent { g.width(&format!("{}%", p.0), f - 1.0, false) + 6.0 } else { 0.0 }).unwrap_or(0.0);
@@ -380,7 +380,7 @@ impl App {
                             if let Some(t) = tk.get(hw).filter(|t| t.state != 0) { gauge(g, q, t); }
                             else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true); }
                         }
-                        D::Text(s, bold, Al::C) => g.text(s, r, f - 1.0, *bold, Al::C, fg),
+                        D::Text(s, bold, Al::C) => g.text(s, r, f, *bold, Al::C, fg),
                         D::Text(s, bold, _) => g.text(s, R::new(x + 10.0, y, p.w - 19.0, bh), f, *bold, Al::L, fg),
                         D::Glyph(k) => {
                             if p.hit == Hit::More && drag.is_some_and(|d| d.drop == TrayDrop::Collapse || d.over_more) {
