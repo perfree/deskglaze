@@ -923,7 +923,7 @@ fn ready(r: HANDLE) -> Vec<u8> {
 }
 
 /// UTF-8 优先，否则按系统控制台代码页（中文系统为 GBK）
-fn decode(b: &[u8]) -> String {
+pub fn decode(b: &[u8]) -> String {
     let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
     if let Ok(s) = std::str::from_utf8(b) { return s.into(); }
     from_cp(b, system_cp())

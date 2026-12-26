@@ -36,6 +36,7 @@ mod lunar;
 mod media;
 mod migrate;
 mod monitor;
+mod ncm;
 mod panel;
 mod notify;
 mod pinyin;
@@ -44,6 +45,7 @@ mod plog;
 mod plugin;
 mod seek;
 mod popup;
+mod qrc;
 mod settings;
 #[cfg(feature = "shot")]
 mod shot;
