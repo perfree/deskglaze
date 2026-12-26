@@ -2,6 +2,8 @@
 //!
 //! 插件在单独的仓库里，合并后自动生成清单 index.txt，记着提交号和每个文件的 SHA-256。
 //! 清单只从 GitHub 或 jsDelivr 取；文件可以走任意加速源，但校验值对不上就丢弃，所以加速源不需要被信任。
+use std::borrow::Cow;
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -40,7 +42,7 @@ pub struct File { pub name: String, pub sha: String, pub size: usize }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry { pub id: String, pub name: String, pub desc: String, pub by: String, /** 分类，照清单里写的 */ pub kind: String, pub run: bool, pub version: String, /** 至少需要的能力版本 */ pub api: u32, /** 声明的权限 */ pub perms: Vec<String>, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have }
 #[derive(Default)]
-pub struct Shop { pub list: Vec<Entry>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Vec<String>, /** 没下载到的（下载源 + 校验值，什么时候），过一会儿、刷新或换源后再试 */ fail: Vec<(String, Instant)>, pub busy: Option<String>, tag: String, kinds: Vec<Kind>, /** 清单开头 top= 指定的推荐插件 */ pub top: String, when: Option<Instant> }
+pub struct Shop { pub list: Vec<Entry>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Vec<String>, fail: Vec<PicFailure>, pub busy: Option<String>, tag: String, kinds: Vec<Kind>, /** 清单开头 top= 指定的推荐插件 */ pub top: String, when: Option<Instant> }
 pub static SHOP: Mutex<Shop> = Mutex::new(Shop { list: vec![], loading: false, err: String::new(), late: false, pics: vec![], fail: vec![], busy: None, tag: String::new(), kinds: vec![], top: String::new(), when: None });
 
 fn old_dir() -> PathBuf { crate::config::dir().join("plugins-old") }
@@ -178,21 +180,149 @@ pub fn mirrors(src: usize, own: &str) -> Vec<String> {
         _ => FAST.map(String::from).to_vec(),
     }
 }
+// 只给更新和商店的 curl 指定代理，不修改进程环境或插件的网络请求。
+#[derive(Clone, PartialEq)]
+enum Proxy { Environment, System, Direct, Custom(String) }
+static PROXY: Mutex<(Proxy, u64)> = Mutex::new((Proxy::System, 0));
+
+pub(crate) fn configure_proxy(cfg: &crate::config::Config) {
+    let next = match cfg.val(PAGE, "proxy") {
+        Some("1") => Proxy::Direct,
+        Some("2") => Proxy::Custom(cfg.val(PAGE, "proxy_url").unwrap_or_default().trim().into()),
+        // 所有下载都使用 HTTPS。已有代理时让 curl 自己解释地址、凭据和 NO_PROXY。
+        _ if ["HTTPS_PROXY", "ALL_PROXY"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) => Proxy::Environment,
+        _ => Proxy::System,
+    };
+    let mut p = PROXY.lock().unwrap();
+    if p.0 != next { *p = (next, p.1.wrapping_add(1)); }
+}
+
+// 地址要拼进命令行，拒绝凭据、路径、引号和其他额外参数。
+pub(crate) fn valid_proxy(url: &str) -> bool {
+    let Some(addr) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) else { return false };
+    let Some((host, port)) = addr.trim_end_matches('/').rsplit_once(':') else { return false };
+    port.parse::<u16>().is_ok_and(|p| p != 0) && !host.is_empty() &&
+        (host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) ||
+        host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok()))
+}
+
+fn ascii_host(host: &str) -> Option<String> {
+    if host.is_ascii() { return Some(host.into()); }
+    let wide: Vec<_> = host.encode_utf16().collect();
+    let mut buf = [0u16; 256];
+    let n = unsafe { windows::Win32::Globalization::IdnToAscii(0, &wide, Some(&mut buf)) };
+    if n == 0 { return None; }
+    String::from_utf16(&buf[..n as usize]).ok()
+}
+
+// Windows 根据目标 URL 处理 PAC 和绕过规则。仅在下载线程等待，不阻塞界面。
+fn system_proxy(url: &str, deadline: Instant) -> windows::core::Result<Option<String>> {
+    use windows::{Foundation::Uri, Networking::Connectivity::NetworkInformation};
+    let until = deadline.min(Instant::now() + Duration::from_secs(4));
+    let uri = Uri::CreateUri(&url.into())?;
+    let op = NetworkInformation::GetProxyConfigurationAsync(&uri)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(move |_, _| {
+        let _ = tx.send(());
+        Ok(())
+    }))?;
+    if rx.recv_timeout(until.saturating_duration_since(Instant::now())).is_err() {
+        let _ = op.Cancel();
+        return Err(windows::core::Error::from_hresult(ERROR_TIMEOUT.to_hresult()));
+    }
+    let config = op.GetResults()?;
+    for proxy in config.ProxyUris()? {
+        let Some(host) = ascii_host(&proxy.Host()?.to_string()) else { continue };
+        let addr = format!("{}://{host}:{}", proxy.SchemeName()?, proxy.Port()?);
+        if valid_proxy(&addr) { return Ok(Some(addr)); }
+    }
+    if config.CanConnectDirectly()? { Ok(None) } else { Err(windows::core::Error::from_hresult(ERROR_INVALID_DATA.to_hresult())) }
+}
+
+impl Proxy {
+    fn args(&self, url: &str, deadline: Instant) -> Option<Cow<'static, str>> {
+        if Instant::now() >= deadline { return None; }
+        let via = |addr: &str| Cow::Owned(format!(" --noproxy \"\" --proxy \"{addr}\""));
+        match self {
+            Self::Environment => Some(Cow::Borrowed("")),
+            Self::Direct => Some(Cow::Borrowed(" --noproxy *")),
+            Self::Custom(addr) => valid_proxy(addr).then(|| via(addr)),
+            Self::System => match system_proxy(url, deadline).ok()? {
+                Some(addr) => Some(via(&addr)),
+                None => Some(Cow::Borrowed("")),
+            },
+        }
+    }
+}
+
+// 版本元数据只信任 GitHub API 本身。其他下载可以跳转，但每一跳都重新匹配 PAC。
+fn redirect(from: &str, to: &str) -> bool {
+    to.starts_with("https://") && to.len() <= 8192 && !to.contains(['"', '\\', '{', '}']) &&
+        !to.chars().any(|c| c.is_control() || c.is_whitespace()) &&
+        (!from.starts_with("https://api.github.com/") || to.starts_with("https://api.github.com/"))
+}
+
+struct Transfer<'a> { target: Option<Cow<'a, str>>, out: &'a str, ok: bool }
+impl<'a> Transfer<'a> {
+    fn new(url: impl Into<Cow<'a, str>>, out: &'a str) -> Self {
+        Self { target: Some(url.into()), out, ok: false }
+    }
+}
+
+// 并发下载的完成顺序不固定，按 -w 中的序号匹配结果，只重发需要跳转的项。
+fn finish_transfers(files: &mut [Transfer], status: &str) {
+    for (i, f) in files.iter_mut().enumerate() {
+        let Some(url) = f.target.take() else { continue };
+        let Some((_, result)) = status.lines().filter_map(|l| l.split_once(' ')).find(|(id, _)| id.parse::<usize>() == Ok(i)) else { continue };
+        match result.trim().split_once(' ') {
+            Some(("301" | "302" | "303" | "307" | "308", next)) if redirect(&url, next) => f.target = Some(next.to_owned().into()),
+            _ => f.ok = result.trim() == "200",
+        }
+    }
+}
+
+fn download(proxy: &Proxy, dir: &Path, files: &mut [Transfer], max: usize, secs: u32, kind: &str) {
+    let deadline = Instant::now() + Duration::from_secs(secs.into());
+    for _ in 0..=8 {
+        let mut cmd = String::from("curl.exe -q");
+        if files.len() > 1 { cmd.push_str(" -Z --parallel-max 6"); }
+        let mut first = true;
+        for (i, f) in files.iter_mut().enumerate() {
+            let Some(url) = f.target.as_deref() else { continue };
+            let Some(route) = proxy.args(url, deadline) else { f.target = None; continue };
+            // --next 隔开每张图的代理、输出文件和超时设置，共用同一个 curl 进程。
+            if !first { cmd.push_str(" --next"); }
+            first = false;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.as_millis() == 0 { return; }
+            let _ = write!(cmd, " -gsf{route} --proto =https --connect-timeout 4 --max-time {}.{:03} --speed-limit 4096 --speed-time 12 --max-filesize {max} -H \"Accept: {kind}\" -o {} -w \"{i} %{{http_code}} %{{redirect_url}}\\n\" \"{url}\"", left.as_secs(), left.subsec_millis(), f.out);
+        }
+        if first { return; }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return; }
+        let Ok(status) = crate::plugin::exec(&cmd, dir, left.as_millis().div_ceil(1000) as u32, 96) else { return };
+        finish_transfers(files, &status);
+        if files.iter().all(|f| f.target.is_none()) { return; }
+    }
+}
+
 /// 返回内容和它来自第几个地址
 fn fetch(v: &[String], dir: &Path, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { load(v, dir, 0, good) }
 /// size 是文件多大：大的多给些时间，按每秒 32 KB 算；连不上、卡住不动的仍然很快换下一个地址
 fn load(v: &[String], dir: &Path, size: usize, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { grab(v, dir, BIG, 7 + (size >> 15) as u32, "application/vnd.github.raw", good) }
 /// max 是大小上限，secs 是每个地址最多用的秒数，kind 是想要的内容类型
 pub fn grab(v: &[String], dir: &Path, max: usize, secs: u32, kind: &str, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> {
+    let proxy = PROXY.lock().unwrap().0.clone();
+    if matches!(&proxy, Proxy::Custom(addr) if !valid_proxy(addr)) { return Err(t!("set.proxy.invalid").into()); }
     let mut bad = false;
     for (i, u) in v.iter().enumerate() {
         // 自检：模拟连不上某些地址
         #[cfg(feature = "shot")]
         if std::env::var("DESKGLAZE_BLOCK").is_ok_and(|b| u.contains(&b)) { continue; }
         let _ = std::fs::remove_file(dir.join("download"));
-        // 只允许 https，跳转后也一样
-        let r = crate::plugin::exec(&format!("curl.exe -sfL --proto =https --proto-redir =https --connect-timeout 4 --max-time {secs} --speed-limit 4096 --speed-time 12 --max-filesize {max} -H \"Accept: {kind}\" -o download \"{u}\""), dir, secs + 13, 64);
-        if r.is_err() { continue; }
+        let mut file = Transfer::new(u.as_str(), "download");
+        download(&proxy, dir, std::slice::from_mut(&mut file), max, secs, kind);
+        if !file.ok { continue; }
         match std::fs::read(dir.join("download")) { Ok(b) if good(&b) => { let _ = std::fs::remove_file(dir.join("download")); return Ok((b, i)); } _ => bad = true }
     }
     Err(if bad { t!("store.err.sha") } else { t!("store.err.net") }.into())
@@ -203,6 +333,13 @@ fn go(ui: isize, f: impl FnOnce() + Send + 'static) -> bool { std::thread::Build
 
 /// 图片没下载到，隔多久再试：网络只是断了一下的，不用等到重新打开
 const AGAIN: Duration = Duration::from_secs(20);
+// 按任务开始时的代理配置记失败，换代理前发出的请求即使晚到也不会阻挡新请求。
+struct PicFailure { generation: u64, src: usize, sha: String, at: Instant }
+impl PicFailure {
+    fn blocks(&self, generation: u64, src: usize, sha: &str) -> bool {
+        self.generation == generation && self.src == src && self.sha == sha && self.at.elapsed() < AGAIN
+    }
+}
 /// 一张要显示的图片
 struct Want { id: String, file: File, tag: String, src: usize, own: String }
 /// 等着下载的和正在下载的
@@ -211,8 +348,10 @@ static LINE: Mutex<Line> = Mutex::new(Line { q: vec![], now: vec![], running: 0 
 
 /// 卡片滚动到眼前才调用：排队下载图片。返回是否还在加载（false 表示没有下载到）
 pub fn want(s: &Shop, ui: isize, id: &str, f: &File, src: usize, own: &str) -> bool {
-    let key = format!("{src}{}", f.sha);
-    if s.fail.iter().any(|x| x.0 == key && x.1.elapsed() < AGAIN) { return false; }
+    if !s.fail.is_empty() {
+        let generation = PROXY.lock().unwrap().1;
+        if s.fail.iter().any(|x| x.blocks(generation, src, &f.sha)) { return false; }
+    }
     let mut l = LINE.lock().unwrap();
     if l.now.contains(&f.sha) || l.q.iter().any(|w| w.file.sha == f.sha) { return true; }
     l.q.push(Want { id: id.into(), file: f.clone(), tag: s.tag.clone(), src, own: own.into() });
@@ -228,9 +367,8 @@ pub fn want(s: &Shop, ui: isize, id: &str, f: &File, src: usize, own: &str) -> b
                 l.now.extend(v.iter().map(|w| w.file.sha.clone()));
                 v
             };
-            let mine: Vec<String> = part.iter().map(|w| w.file.sha.clone()).collect();
-            pics(part);
-            LINE.lock().unwrap().now.retain(|s| !mine.contains(s));
+            pics(&part);
+            LINE.lock().unwrap().now.retain(|s| !part.iter().any(|w| w.file.sha == *s));
             tell(ui, crate::NOTE_PICS);
         }).is_ok();
         if ok { l.running += 1; }
@@ -238,31 +376,41 @@ pub fn want(s: &Shop, ui: isize, id: &str, f: &File, src: usize, own: &str) -> b
     true
 }
 /// 一个 curl 并行下载几张图片，核对后才放进缓存
-fn pics(mut left: Vec<Want>) {
+fn pics(part: &[Want]) {
     let d = pic_dir();
     let _ = std::fs::create_dir_all(&d);
-    let mark = |v: &mut Vec<Want>| v.retain(|w| {
-        let ok = std::fs::read(pic(&w.file)).is_ok_and(|b| sha(&b) == w.file.sha);
-        if ok { SHOP.lock().unwrap().pics.push(w.file.sha.clone()); }
-        !ok
-    });
-    mark(&mut left);
-    for k in 0..6 {
-        let v: Vec<(String, &File)> = left.iter().filter_map(|w| Some((urls(w.src, &w.own, &w.tag, &format!("plugins/{}/{}", w.id, w.file.name)).into_iter().nth(k)?, &w.file))).collect();
-        if v.is_empty() { break; }
-        #[cfg(feature = "shot")]
-        if let Ok(b) = std::env::var("DESKGLAZE_BLOCK") { if v.iter().any(|x| x.0.contains(&b)) { std::thread::sleep(Duration::from_millis(400)); continue; } }
-        let to: String = v.iter().map(|(u, f)| format!(" -o {}.part \"{u}\"", f.sha)).collect();
-        let _ = crate::plugin::exec(&format!("curl.exe -sfL -Z --parallel-max 6 --proto =https --proto-redir =https --connect-timeout 4 --max-time 12 --max-filesize {BIG}{to}"), &d, 20, 96);
-        for (_, f) in v {
-            let p = d.join(format!("{}.part", f.sha));
-            if std::fs::read(&p).is_ok_and(|b| b.len() == f.size && sha(&b) == f.sha) { let _ = std::fs::rename(&p, pic(f)); } else { let _ = std::fs::remove_file(&p); }
+    let (proxy, generation) = PROXY.lock().unwrap().clone();
+    let mut left: Vec<_> = part.iter().filter_map(|w| {
+        if std::fs::read(pic(&w.file)).is_ok_and(|b| sha(&b) == w.file.sha) {
+            SHOP.lock().unwrap().pics.push(w.file.sha.clone());
+            return None;
         }
-        mark(&mut left);
+        let path = format!("plugins/{}/{}", w.id, w.file.name);
+        Some((w, urls(w.src, &w.own, &w.tag, &path).into_iter(), format!("{}.part", w.file.sha)))
+    }).collect();
+    while !left.is_empty() {
+        let mut batch: Vec<_> = left.iter_mut().filter_map(|(_, urls, out)| {
+            #[cfg(feature = "shot")]
+            let mut urls = urls.filter(|u| !std::env::var("DESKGLAZE_BLOCK").is_ok_and(|b| u.contains(&b)));
+            urls.next().map(|u| Transfer::new(u, out))
+        }).collect();
+        if batch.is_empty() { break; }
+        download(&proxy, &d, &mut batch, BIG, 12, "*/*");
+        // 某一路失败时 curl 整体也可能报错，仍逐个验收已完成的图片。
+        left.retain(|(w, _, out)| {
+            let f = &w.file;
+            let tmp = d.join(out);
+            if std::fs::read(&tmp).is_ok_and(|b| b.len() == f.size && sha(&b) == f.sha) && std::fs::rename(&tmp, pic(f)).is_ok() {
+                SHOP.lock().unwrap().pics.push(f.sha.clone());
+                return false;
+            }
+            let _ = std::fs::remove_file(&tmp);
+            true
+        });
     }
     let mut s = SHOP.lock().unwrap();
-    s.fail.retain(|x| x.1.elapsed() < AGAIN);
-    s.fail.extend(left.iter().map(|w| (format!("{}{}", w.src, w.file.sha), Instant::now())));
+    s.fail.retain(|x| x.at.elapsed() < AGAIN);
+    s.fail.extend(left.into_iter().map(|(w, _, _)| PicFailure { generation, src: w.src, sha: w.file.sha.clone(), at: Instant::now() }));
 }
 /// 删掉清单里已经没有的图片
 fn tidy(list: &[Entry]) {
@@ -432,6 +580,47 @@ mod tests {
         assert!(custom("http://a.example.com").is_none() && custom("https://a.com/\" -o x").is_none() && custom("").is_none());
         assert_eq!(custom(" https://a.example.com/gh ").as_deref(), Some("https://a.example.com/gh/"));
         assert!(!remove("..") && !remove("") && !remove("a/b") && !remove("c:"));
+    }
+    #[test]
+    fn picture_retry_after_proxy_change() {
+        let failed = PicFailure { generation: 1, src: 3, sha: "icon".into(), at: Instant::now() };
+        assert!(failed.blocks(1, 3, "icon"));
+        assert!(!failed.blocks(2, 3, "icon"));
+        assert!(!failed.blocks(1, 4, "icon"));
+        assert!(!failed.blocks(1, 3, "preview"));
+    }
+    #[test]
+    fn parallel_redirect_keeps_completed_picture() {
+        let mut batch = [Transfer::new("https://example.org/a", "a.part"), Transfer::new("https://example.org/b", "b.part")];
+        finish_transfers(&mut batch, "1 302 https://cdn.example.org/b\r\n0 200 \r\n");
+        assert!(batch[0].ok && batch[0].target.is_none());
+        assert_eq!(batch[1].target.as_deref(), Some("https://cdn.example.org/b"));
+        finish_transfers(&mut batch, "1 301 http://example.org/b\n");
+        assert!(batch[0].ok && !batch[1].ok && batch[1].target.is_none());
+    }
+    #[test]
+    fn download_redirect() {
+        let api = "https://api.github.com/repos/perfree/deskglaze/releases/latest";
+        assert!(!redirect(api, "https://api.github.com.example/metadata"));
+        assert!(redirect(api, "https://api.github.com/repositories/1/releases/latest"));
+        assert!(redirect("https://github.com/asset", "https://release-assets.githubusercontent.com/file?x=1&y=2"));
+        assert!(!redirect("https://github.com/asset", "http://example.com/file"));
+        assert!(!redirect("https://github.com/asset", "https://example.com/\" -k"));
+    }
+    #[test]
+    fn download_proxy() {
+        assert_eq!(ascii_host("中国.example").as_deref(), Some("xn--fiqs8s.example"));
+        let url = "https://example.org/index.txt";
+        let until = Instant::now() + Duration::from_secs(4);
+        assert_eq!(Proxy::Environment.args(url, until).unwrap(), "");
+        assert_eq!(Proxy::Direct.args(url, until).unwrap(), " --noproxy *");
+        assert!(Proxy::System.args(url, Instant::now()).is_none());
+        for addr in ["http://localhost:3128", "https://10.1.2.3:8443", "http://[::1]:8080"] {
+            assert_eq!(Proxy::Custom(addr.into()).args(url, until).unwrap(), format!(" --noproxy \"\" --proxy \"{addr}\""));
+        }
+        for addr in ["", "http://:80", "http://user:pass@localhost:80", "http://host:0", "http://host:65536", "http://host:80/path", "http://host:80\" -k \"x:80", "file:///a:80"] {
+            assert!(Proxy::Custom(addr.into()).args(url, until).is_none());
+        }
     }
     #[test]
     fn sources() {
