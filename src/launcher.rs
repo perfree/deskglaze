@@ -1245,17 +1245,14 @@ impl App {
             if area_right > card_right { hits.push((R::new(card_right, card.y, area_right - card_right, card.h), close_act)); }
             hits.push((card, Act::None));
 
-            // 柔和扩散微阴影（随背景透明度自适应，避免生硬灰框）
-            if ga > 0.04 {
-                for (d, dy, a) in [(9.0, 4.0, 0.024), (4.5, 2.5, 0.036), (1.5, 1.0, 0.048)] {
-                    g.fill(R::new(card.x - d, card.y - d + dy, card.w + 2.0 * d, card.h + 2.0 * d), crad + d, rgba(0, a * ga));
-                }
-            }
+            // 纯净无黑影卡片底板 + 细腻边缘高光（避免半透明时卡片背面发灰及外圈台阶阴影）
             if ga > 0.005 {
                 let fill_c = if g.dark { rgba(0x28282E, ga * 0.94) } else { rgba(0xFFFFFF, ga * 0.94) };
                 g.fill(card, crad, fill_c);
-                let bd_c = if g.dark { rgba(0xFFFFFF, 0.14 * ga.max(0.25)) } else { rgba(0x000000, 0.07 * ga.max(0.25)) };
-                g.stroke(card.inset(0.5), crad, bd_c, 0.9);
+                let inner_c = if g.dark { rgba(0xFFFFFF, 0.14 * ga.max(0.25)) } else { rgba(0xFFFFFF, 0.65 * ga.max(0.25)) };
+                let outer_c = if g.dark { rgba(0xFFFFFF, 0.10 * ga.max(0.25)) } else { rgba(0x000000, 0.06 * ga.max(0.25)) };
+                g.stroke(card.inset(0.5), (crad - 0.5).max(0.0), inner_c, 0.8);
+                g.stroke(card.inset(-0.4), crad + 0.4, outer_c, 0.7);
             }
 
             // 精致顶栏

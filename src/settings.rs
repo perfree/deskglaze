@@ -1293,16 +1293,13 @@ impl App {
             let ch_card = (head_h + content_h + 10.0).clamp(112.0, b.h - 20.0);
             let card = R::new(b.x + (b.w - cw_card) / 2.0, b.y + (b.h - ch_card) / 2.0, cw_card, ch_card);
 
-            if ga > 0.04 {
-                for (d, dy, a) in [(7.0, 3.0, 0.025), (3.5, 2.0, 0.038), (1.2, 0.8, 0.05)] {
-                    g.fill(R::new(card.x - d, card.y - d + dy, card.w + 2.0 * d, card.h + 2.0 * d), crad + d, rgba(0, a * ga));
-                }
-            }
             if ga > 0.005 {
                 let fill_c = if g.dark { rgba(0x28282E, ga * 0.94) } else { rgba(0xFFFFFF, ga * 0.94) };
                 g.fill(card, crad, fill_c);
-                let bd_c = if g.dark { rgba(0xFFFFFF, 0.16 * ga.max(0.25)) } else { rgba(0x000000, 0.08 * ga.max(0.25)) };
-                g.stroke(card.inset(0.5), crad, bd_c, 0.8);
+                let inner_c = if g.dark { rgba(0xFFFFFF, 0.14 * ga.max(0.25)) } else { rgba(0xFFFFFF, 0.65 * ga.max(0.25)) };
+                let outer_c = if g.dark { rgba(0xFFFFFF, 0.10 * ga.max(0.25)) } else { rgba(0x000000, 0.06 * ga.max(0.25)) };
+                g.stroke(card.inset(0.5), (crad - 0.5).max(0.0), inner_c, 0.8);
+                g.stroke(card.inset(-0.4), crad + 0.4, outer_c, 0.7);
             }
 
             // 预览卡片顶栏
