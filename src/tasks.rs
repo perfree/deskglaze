@@ -356,9 +356,37 @@ pub fn activate(h: isize) {
         // Chrome 等窗口有时会停在所有显示器之外，点 Dock 只能把焦点给一个看不见的窗口。
         // 先搬回来再排队还原：还原不能改成同步的，窗口没响应时会把整个界面一起卡住
         bring_back(w);
+        let was = GetForegroundWindow();
         if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
-        if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
+        if SetForegroundWindow(w).as_bool() { return; }
+        if !IsIconic(w).as_bool() { SwitchToThisWindow(w, true); return; }
+        // 还原是异步的，窗口这时可能还最小化着。SwitchToThisWindow 会再还原它一次：第一次回到最大化，
+        // 第二次就把最大化取消了，窗口莫名变小。所以等它露面再切；等的时候主人切到了别处就算了
+        let (was, asked) = (was.0 as isize, windows::Win32::System::SystemInformation::GetTickCount());
+        std::thread::spawn(move || {
+            for _ in 0..100 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                if !IsIconic(hw(h)).as_bool() { break; }
+            }
+            if !IsIconic(hw(h)).as_bool() && left_behind(h, was, asked) { front(h); }
+        });
     }
+}
+/// 请求还原之后窗口没到前台，该再切一次。was、asked：请求那一刻的前台窗口和时间。
+/// 前台换成了别的窗口时，看主人动没动过键盘鼠标：动过，多半是自己切走的，不拉回来；
+/// 没动过，是收起、还原途中系统自己挑的下一个窗口，不能让要还原的窗口留在它后面
+pub fn left_behind(h: isize, was: isize, asked: u32) -> bool {
+    let now = unsafe { GetForegroundWindow() };
+    // 它自己弹出的对话框在前面，不算
+    let own = !now.0.is_null() && unsafe { GetAncestor(now, GA_ROOTOWNER) } == hw(h);
+    let (at, _) = crate::sys::last_input();
+    stuck(now.0 as isize, was, h, own, at.wrapping_sub(asked) as i32 > 0)
+}
+fn stuck(now: isize, was: isize, h: isize, own: bool, touched: bool) -> bool { now != h && !own && (now == 0 || now == was || !touched) }
+/// 把已经露面的窗口切到前台，不动它的位置和大小
+pub fn front(h: isize) {
+    let w = hw(h);
+    unsafe { if !IsIconic(w).as_bool() && !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); } }
 }
 
 /// 窗口用来判断所在位置的矩形：最小化时用还原后的普通位置
@@ -402,6 +430,15 @@ fn bring_back(h: HWND) {
     unsafe {
         // 下面几步都要等窗口自己处理，没响应的不碰
         if IsHungAppWindow(h).as_bool() { return; }
+        // 正在还原的窗口有一瞬间已经不算最小化、坐标却还停在屏幕外，大小也还是最小化时的一小条。
+        // 这时照着搬，窗口就被改成那么小。还原后的位置在屏幕里的，过一会儿再看一眼是不是真丢了
+        if !IsIconic(h).as_bool() {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(h, &mut p).is_ok() && !MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONULL).is_invalid() {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                if !lost(h) { return; }
+            }
+        }
         let Some(normal) = place_of(h) else { return };
         let mut mon = MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST);
         if mon.is_invalid() { mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY); }
@@ -1516,6 +1553,15 @@ pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn restore_keeps_the_window_you_moved_to() {
+        // 前台没变过，或者空着：再切一次
+        assert!(stuck(1, 1, 7, false, true) && stuck(0, 1, 7, false, true));
+        // 没人动过键鼠，前台却成了别的窗口：是系统挑的，也要切
+        assert!(stuck(2, 1, 7, false, false));
+        // 已经在前台，主人切到了别处，或者前面的是它自己的对话框
+        assert!(!stuck(7, 1, 7, false, false) && !stuck(2, 1, 7, false, true) && !stuck(3, 1, 7, true, false));
+    }
     #[test]
     fn system_entries() {
         for c in [":desktop", ":shot", ":record", ":cast"] { assert_eq!(entry(c).unwrap().1[0], VK_LWIN, "{c}"); }

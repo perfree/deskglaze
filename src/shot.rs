@@ -1341,6 +1341,125 @@ pub fn run() {
                 emit(Ev::Down(h, 0, 30, 30)); emit(Ev::Up(h, 0, 30, 30));
                 with(|a| say(format!("点面板别处: 面板={:?} 菜单={}", a.pop.as_ref().map(|p| p.kind.id()), a.sub.is_some())));
             }
+            // 用真的鼠标点指定窗口（DG_REAL，内容是一片红）自带的最小化按钮，逐帧看闪不闪。
+            // click:max,0,40 = 先最大化，移过去停 0 毫秒、按住 40 毫秒；不写 max 就是普通大小
+            "click" => {
+                use windows::Win32::UI::Input::KeyboardAndMouse::*;
+                let Some(id) = real() else { say("没有指定窗口".into()); continue };
+                let h = tasks::hw(id);
+                let (big, v2) = match v.strip_prefix("max,") { Some(x) => (true, x), None => (false, &v[..]) };
+                unsafe { let _ = ShowWindowAsync(h, if big { SW_MAXIMIZE } else { SW_RESTORE }); }
+                pump(1500);
+                let (hover, hold) = v2.split_once(',').map(|x| (x.0.parse().unwrap_or(0), x.1.parse().unwrap_or(40))).unwrap_or((0, 40));
+                // 等眼线程接手
+                { let t = Instant::now(); while t.elapsed().as_secs() < 6 && unsafe { GetPropW(h, windows::core::w!("DeskGlaze.Calm")).0.is_null() } { pump(100); } }
+                pump(400);
+                let Some(f) = crate::fx::frame(h) else { say("取不到位置".into()); continue };
+                let zoom = unsafe { IsZoomed(h) }.as_bool();
+                let k = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) } as f32 / 96.0;
+                let q = |x: f32, y: f32| ((f.l + (f.r - f.l) * x) as i32, (f.t + (f.b - f.t) * y) as i32);
+                // 正中、左边、右边、左上、下边
+                let p = [q(0.5, 0.5), q(0.02, 0.5), q(0.98, 0.5), q(0.02, 0.2), q(0.5, 0.88)];
+                let at = (( f.r - 46.0 * 2.5 * k) as i32, (f.t + 14.0 * k) as i32);
+                crate::fx::probe::EVERY.store(std::env::var("DG_SAVE").ok().and_then(|x| x.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                *crate::fx::probe::NAME.lock().unwrap() = format!("click-{}", v.replace(',', "-"));
+                crate::fx::probe::TIMES.lock().unwrap().clear();
+                let run = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let r2 = run.clone();
+                let t0 = Instant::now();
+                let eye = std::thread::spawn(move || unsafe { watch_red(&p, &r2) }.unwrap_or_else(|e| (vec![(format!("出错 {e}"), 0)], 0)));
+                pump(150);
+                let mut old = POINT::default();
+                let key = |f| unsafe { SendInput(&[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: f, ..Default::default() } } }], size_of::<INPUT>() as i32); };
+                unsafe { let _ = GetCursorPos(&mut old); let _ = SetCursorPos(at.0, at.1); }
+                key(MOUSEEVENTF_MOVE);
+                // 点之前确认按钮上确实是它，免得点到主人别的窗口
+                let mine = unsafe { GetAncestor(WindowFromPoint(POINT { x: at.0, y: at.1 }), GA_ROOT) == h };
+                if mine { pump(hover); key(MOUSEEVENTF_LEFTDOWN); pump(hold); key(MOUSEEVENTF_LEFTUP); }
+                let up = t0.elapsed().as_millis();
+                while t0.elapsed().as_millis() < up + 800 && !unsafe { IsIconic(h) }.as_bool() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                let gone = t0.elapsed().as_millis();
+                let first = crate::fx::probe::TIMES.lock().unwrap().first().map(|x| x.saturating_duration_since(t0).as_millis());
+                unsafe { let _ = SetCursorPos(old.x, old.y); }
+                pump(1200);
+                run.store(false, std::sync::atomic::Ordering::Relaxed);
+                let (seen, _) = eye.join().unwrap_or_default();
+                let n = crate::fx::probe::TIMES.lock().unwrap().len();
+                say(format!("{v}: 开始最大化={zoom} 点到={mine} 松手 {up} 收起 {gone} 首帧 {first:?} 动画 {n} 帧 最小化={} 画面 {seen:?}", unsafe { IsIconic(h) }.as_bool()));
+                unsafe { let _ = ShowWindowAsync(h, SW_RESTORE); }
+                pump(1300);
+            }
+            // 照 Dock 点击的真实步骤反复收起、还原一个指定的窗口（环境变量 DG_REAL = 窗口句柄），看大小变不变
+            "real" => {
+                let Some(id) = real() else { say("没有指定窗口".into()); continue };
+                let h = tasks::hw(id);
+                let size = || unsafe {
+                    let (mut r, mut w) = (RECT::default(), WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() });
+                    let _ = GetWindowRect(h, &mut r); let _ = GetWindowPlacement(h, &mut w);
+                    let n = w.rcNormalPosition;
+                    format!("{},{} {}x{} 最大化={} 普通={}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top, IsZoomed(h).as_bool(), n.right - n.left, n.bottom - n.top)
+                };
+                unsafe { let _ = ShowWindowAsync(h, if v == "max" { SW_MAXIMIZE } else { SW_RESTORE }); }
+                pump(2600);
+                let first = size();
+                say(format!("{v} 开始 {first}"));
+                let s = crate::fx::Spot { x: 1280.0, y: 1500.0, w: 80.0, side: 0, off: 0.0 };
+                for i in 0..6 {
+                    // 轮流：Dock 收起、外部收起；最后两轮不等动画播完就还原
+                    if i % 2 == 0 { let _ = crate::fx::send(crate::fx::Cmd::Min(id, s)); } else { unsafe { let _ = ShowWindowAsync(h, SW_MINIMIZE); } }
+                    pump(if i < 4 { 900 } else { 250 });
+                    let _ = crate::fx::send(crate::fx::Cmd::Restore(id, s));
+                    pump(1100);
+                    let now = size();
+                    let (fg, ex) = unsafe { (GetForegroundWindow(), GetWindowLongW(h, GWL_EXSTYLE) as u32) };
+                    // 屏幕上它正中间那一点，最上面是不是它
+                    let seen = unsafe { let mut r = RECT::default(); let _ = GetWindowRect(h, &mut r); GetAncestor(WindowFromPoint(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }), GA_ROOT) == h };
+                    if fg != h { say(format!("  前台是 [{}] 键鼠 {} 毫秒前动过", tasks::class_of(fg), crate::sys::last_input().1)); }
+                    say(format!("  第 {} 轮 前台={} 看得见={seen} 置顶={} 仍透明={} 大小{} {}", i + 1, fg == h, ex & WS_EX_TOPMOST.0 != 0, crate::fx::is_faded(h), if now == first { "不变" } else { "变了" }, if now == first { String::new() } else { now }));
+                }
+            }
+            // 不经过我们的操作，看每一帧闪不闪。窗口是红的，盯着它中间一点，只记「红 / 不红」的变化：
+            // eye:out 外部最小化 eye:back 外部还原 eye:f4 外部关闭（走 Alt+F4 那条路） eye:flip 收到一半又还原 eye:min / eye:restore 我们自己发起
+            "eye" => {
+                // 名字后加 ~：不采样，排除读屏的干扰
+                let (v, look) = match v.strip_suffix('~') { Some(x) => (x, false), None => (v, true) };
+                let mut all: Vec<isize> = vec![];
+                unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> windows::core::BOOL { if tasks::title_of(h) == "DeskGlazeProbe" { (*(l.0 as *mut Vec<isize>)).push(h.0 as isize); } true.into() }
+                unsafe { let _ = EnumWindows(Some(cb), LPARAM(&mut all as *mut _ as isize)); }
+                let Some(&id) = all.first() else { say("没有测试窗口".into()); continue };
+                let h = tasks::hw(id);
+                // 等眼线程接手
+                { let t = Instant::now(); while t.elapsed().as_secs() < 7 && !all.iter().all(|x| unsafe { IsIconic(tasks::hw(*x)).as_bool() && crate::fx::is_faded(tasks::hw(*x)) || !GetPropW(tasks::hw(*x), windows::core::w!("DeskGlaze.Calm")).0.is_null() }) { pump(100); } }
+                pump(300);
+                let zero = Instant::now();
+                crate::fx::probe::EVERY.store(0, std::sync::atomic::Ordering::Relaxed);
+                crate::fx::probe::TIMES.lock().unwrap().clear();
+                let at = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let run = at.clone();
+                let f = crate::fx::rest_box(h, None, { let mut w = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() }; unsafe { let _ = GetWindowPlacement(h, &mut w); } let r = w.rcNormalPosition; (r.right - r.left - 14, r.bottom - r.top - 7) });
+                let Some(f) = f else { say("取不到位置".into()); continue };
+                let p = (((f.l + f.r) / 2.0) as i32, ((f.t + f.b) / 2.0) as i32);
+                let eye = std::thread::spawn(move || if look { unsafe { watch_red(&[p], &run) }.unwrap_or_else(|e| (vec![(format!("出错 {e}"), 0)], 0)) } else { (vec![], 0) });
+                pump(100);
+                let s = crate::fx::Spot { x: 1280.0, y: 1500.0, w: 80.0, side: 0, off: 0.0 };
+                let show = |c| for x in &all { unsafe { let _ = ShowWindowAsync(tasks::hw(*x), c); } };
+                match v {
+                    "out" => show(SW_SHOWMINNOACTIVE),
+                    "back" => show(SW_SHOWNOACTIVATE),
+                    "flip" => { show(SW_SHOWMINNOACTIVE); pump(260); show(SW_SHOWNOACTIVATE); }
+                    "min" => { let _ = crate::fx::send(crate::fx::Cmd::Min(id, s)); }
+                    "restore" => { let _ = crate::fx::send(crate::fx::Cmd::Restore(id, s)); }
+                    _ => { let _ = crate::fx::send(crate::fx::Cmd::Warm(id)); pump(150); let _ = crate::fx::send(crate::fx::Cmd::Press(id, s)); pump(15); unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } }
+                }
+                pump(1500);
+                at.store(false, std::sync::atomic::Ordering::Relaxed);
+                let (seen, n) = eye.join().unwrap_or_default();
+                let t = crate::fx::probe::TIMES.lock().unwrap().clone();
+                let gaps: Vec<f32> = t.windows(2).map(|w| (w[1] - w[0]).as_secs_f32() * 1000.0).collect();
+                let slow: Vec<String> = t.windows(2).filter(|w| (w[1] - w[0]).as_millis() > 20).map(|w| format!("{}→{}", (w[0] - zero).as_millis(), (w[1] - zero).as_millis())).collect();
+                say(format!("  慢帧: {slow:?}"));
+                say(format!("{v} ×{}: {} 帧, 最长间隔 {:.1}ms, 采样 {n} 次, 红: {:?}, 仍透明={}", all.len(), t.len(), gaps.iter().fold(0.0f32, |a, b| a.max(*b)), seen, all.iter().filter(|x| crate::fx::is_faded(tasks::hw(**x))).count()));
+            }
             // 动画自检，只作用于标题为 DeskGlazeProbe 的测试窗口：fx:min fx:min2（连点两次） fx:restore fx:drag fx:close
             "fx" => {
                 let Ok(h) = (unsafe { FindWindowW(None, windows::core::w!("DeskGlazeProbe")) }) else { say("没有测试窗口".into()); continue };
@@ -1856,4 +1975,59 @@ fn storewait(secs: u64) {
         }
     }
     pump(100);
+}
+
+/// 自检「真实步骤」时指定的窗口
+pub fn real() -> Option<isize> { std::env::var("DG_REAL").ok()?.parse().ok() }
+
+/// 用桌面复制逐帧看屏幕上一点的颜色（只读这一个像素），记下变化：(颜色, 毫秒)。
+/// 拿到的是系统合成好的每一帧，不像 GetPixel 那样会拖慢合成器
+unsafe fn watch_red(ps: &[(i32, i32)], run: &std::sync::atomic::AtomicBool) -> windows::core::Result<(Vec<(String, u128)>, usize)> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*, Dxgi::*};
+    let p = ps[0];
+    let f: IDXGIFactory1 = CreateDXGIFactory1()?;
+    let mut hit = None;
+    let mut i = 0;
+    while let Ok(a) = f.EnumAdapters1(i) {
+        i += 1;
+        let mut k = 0;
+        while let Ok(o) = a.EnumOutputs(k) {
+            k += 1;
+            let r = o.GetDesc()?.DesktopCoordinates;
+            if p.0 >= r.left && p.0 < r.right && p.1 >= r.top && p.1 < r.bottom { hit = Some((a.clone(), o, r)); }
+        }
+    }
+    let (a, o, r) = hit.ok_or_else(windows::core::Error::empty)?;
+    let (mut dev, mut ctx) = (None, None);
+    D3D11CreateDevice(&a, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), Default::default(), None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+    let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+    let dup = o.cast::<IDXGIOutput1>()?.DuplicateOutput(&dev)?;
+    let d = D3D11_TEXTURE2D_DESC { Width: ps.len() as u32, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
+    let mut st = None;
+    dev.CreateTexture2D(&d, None, Some(&mut st))?;
+    let st = st.unwrap();
+    let (t, mut v, mut n) = (Instant::now(), Vec::<(String, u128)>::new(), 0);
+    while run.load(std::sync::atomic::Ordering::Relaxed) {
+        let (mut fi, mut res) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
+        match dup.AcquireNextFrame(50, &mut fi, &mut res) { Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue, x => x? }
+        // 只有鼠标动了的不算一帧
+        if fi.LastPresentTime != 0 {
+            let src: ID3D11Texture2D = res.unwrap().cast()?;
+            for (i, p) in ps.iter().enumerate() {
+                let (x, y) = ((p.0 - r.left) as u32, (p.1 - r.top) as u32);
+                ctx.CopySubresourceRegion(&st, 0, i as u32, 0, 0, &src, 0, Some(&D3D11_BOX { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 }));
+            }
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let px = std::slice::from_raw_parts(m.pData as *const [u8; 4], ps.len()).to_vec();
+            ctx.Unmap(&st, 0);
+            n += 1;
+            // 不是红色的只记「别的」，不留下主人桌面的内容
+            let c: String = px.iter().map(|b| if b[2] > 180 && b[1] < 70 && b[0] < 70 { "红" } else if b[0] > 180 && b[1] < 70 && b[2] < 70 { "蓝" } else if b[..3].iter().all(|x| *x > 235) { "白" } else if b[..3].iter().all(|x| *x < 20) { "黑" } else if ps.len() == 1 { "别的" } else { "?" }).collect();
+            if v.last().is_none_or(|l| l.0 != c) { v.push((c, t.elapsed().as_millis())); }
+        }
+        dup.ReleaseFrame()?;
+    }
+    Ok((v, n))
 }

@@ -1386,6 +1386,11 @@ impl App {
         r.flip(t!("set.taskbar"), "hide_taskbar");
         r.flip(t!("set.tray.host"), "tray_host");
         r.switch(t!("set.admin"), t!("set.admin.sub"), self.cfg.admin, Act::Toggle("admin"));
+        if self.cfg.admin && crate::admin::stale() {
+            r.note(t!("set.admin.old"));
+            let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
+            r.btns(vec![(t!("set.admin.update"), fg, Act::Launch(me, "--admin-update".into()))]);
+        }
         if !self.cfg.admin && crate::admin::installed() {
             let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
             r.btns(vec![(t!("set.admin.drop"), fg, Act::Launch(me, "--admin-remove".into()))]);

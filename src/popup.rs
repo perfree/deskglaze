@@ -1500,7 +1500,7 @@ impl App {
     pub fn on_move(&mut self, h: isize, x: i32, y: i32) {
         if self.layer_mouse(h, "move", 0) { return; }
         if !self.away() && self.tray_drag_move(h, x, y) { return; }
-        if h == self.dock.surf.hwnd.0 as isize { return self.dock_move(x, y); }
+        if h == self.dock.surf.hwnd.0 as isize { crate::fx::warm(); return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
         if h == self.dock.sensor.hwnd.0 as isize { let v = self.cfg.dock_pos != 0; self.dock.mouse = Some((if v { y } else { x } as f32 / self.scale, if v { self.dock.surf.w } else { self.dock.surf.h } as f32 / self.scale)); self.dock.dirty = true; self.timer(T_LEAVE, 400); return; }
         if h == self.bar.sensor.hwnd.0 as isize {
@@ -2259,7 +2259,7 @@ impl App {
                 }
             }
             Act::CloseAll(v) if v.len() == 1 => self.win_close(v[0]),
-            Act::CloseAll(v) => v.into_iter().for_each(tasks::close),
+            Act::CloseAll(v) => for h in v { self.win_close(h); },
             Act::Min(h) => self.win_min(h),
             Act::Zoom(h) => tasks::zoom(h),
             Act::MinAll(v) => {
