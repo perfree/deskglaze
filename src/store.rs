@@ -274,6 +274,7 @@ fn finish_transfers(files: &mut [Transfer], status: &str) {
     for (i, f) in files.iter_mut().enumerate() {
         let Some(url) = f.target.take() else { continue };
         let Some((_, result)) = status.lines().filter_map(|l| l.split_once(' ')).find(|(id, _)| id.parse::<usize>() == Ok(i)) else { continue };
+        let Some(result) = result.strip_prefix("0 ") else { continue };
         match result.trim().split_once(' ') {
             Some(("301" | "302" | "303" | "307" | "308", next)) if redirect(&url, next) => f.target = Some(next.to_owned().into()),
             _ => f.ok = result.trim() == "200",
@@ -281,11 +282,21 @@ fn finish_transfers(files: &mut [Transfer], status: &str) {
     }
 }
 
+// 并行 curl 的总退出码可能只反映其中一张图。只接收各自传输成功的状态行，
+// 已下载的图片仍由 pics 逐个核对大小和 SHA-256。单文件沿用原来的非零退出处理。
+fn run_transfers(files: &mut [Transfer], cmd: &str, dir: &Path, secs: u32) -> bool {
+    let Ok((code, status)) = crate::plugin::exec_output(cmd, dir, secs, 96, &[]) else { return false };
+    if files.len() == 1 && code != 0 { return false; }
+    finish_transfers(files, &status);
+    files.iter().any(|f| f.target.is_some())
+}
+
 fn download(proxy: &Proxy, dir: &Path, files: &mut [Transfer], max: usize, secs: u32, kind: &str) {
     let deadline = Instant::now() + Duration::from_secs(secs.into());
     for _ in 0..=8 {
         let mut cmd = String::from("curl.exe -q");
         if files.len() > 1 { cmd.push_str(" -Z --parallel-max 6"); }
+        let exit = if files.len() > 1 { "%{exitcode}" } else { "0" };
         let mut first = true;
         for (i, f) in files.iter_mut().enumerate() {
             let Some(url) = f.target.as_deref() else { continue };
@@ -295,14 +306,12 @@ fn download(proxy: &Proxy, dir: &Path, files: &mut [Transfer], max: usize, secs:
             first = false;
             let left = deadline.saturating_duration_since(Instant::now());
             if left.as_millis() == 0 { return; }
-            let _ = write!(cmd, " -gsf{route} --proto =https --connect-timeout 4 --max-time {}.{:03} --speed-limit 4096 --speed-time 12 --max-filesize {max} -H \"Accept: {kind}\" -o {} -w \"{i} %{{http_code}} %{{redirect_url}}\\n\" \"{url}\"", left.as_secs(), left.subsec_millis(), f.out);
+            let _ = write!(cmd, " -gsf{route} --proto =https --connect-timeout 4 --max-time {}.{:03} --speed-limit 4096 --speed-time 12 --max-filesize {max} -H \"Accept: {kind}\" -o {} -w \"{i} {exit} %{{http_code}} %{{redirect_url}}\\n\" \"{url}\"", left.as_secs(), left.subsec_millis(), f.out);
         }
         if first { return; }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() { return; }
-        let Ok(status) = crate::plugin::exec(&cmd, dir, left.as_millis().div_ceil(1000) as u32, 96) else { return };
-        finish_transfers(files, &status);
-        if files.iter().all(|f| f.target.is_none()) { return; }
+        if !run_transfers(files, &cmd, dir, left.as_millis().div_ceil(1000) as u32) { return; }
     }
 }
 
@@ -592,11 +601,22 @@ mod tests {
     #[test]
     fn parallel_redirect_keeps_completed_picture() {
         let mut batch = [Transfer::new("https://example.org/a", "a.part"), Transfer::new("https://example.org/b", "b.part")];
-        finish_transfers(&mut batch, "1 302 https://cdn.example.org/b\r\n0 200 \r\n");
+        finish_transfers(&mut batch, "1 0 302 https://cdn.example.org/b\r\n0 0 200 \r\n");
         assert!(batch[0].ok && batch[0].target.is_none());
         assert_eq!(batch[1].target.as_deref(), Some("https://cdn.example.org/b"));
-        finish_transfers(&mut batch, "1 301 http://example.org/b\n");
+        finish_transfers(&mut batch, "1 0 301 http://example.org/b\n");
         assert!(batch[0].ok && !batch[1].ok && batch[1].target.is_none());
+    }
+    #[test]
+    fn failed_picture_does_not_discard_sibling_redirect() {
+        // 复现 curl -Z：同批一项连接失败，进程返回 7，另一项已经收到了合法的跳转。
+        let mut batch = [Transfer::new("https://example.org/a", "a.part"), Transfer::new("https://example.org/b", "b.part")];
+        let cmd = "cmd /d /c \"echo 1 7 000&echo 0 0 302 https://cdn.example.org/a&exit /b 7\"";
+        assert!(run_transfers(&mut batch, cmd, &std::env::temp_dir(), 10));
+        assert_eq!(batch[0].target.as_deref(), Some("https://cdn.example.org/a"));
+        assert!(batch[1].target.is_none() && !batch[1].ok);
+        finish_transfers(&mut batch, "0 0 200\n");
+        assert!(batch[0].ok && !batch[1].ok);
     }
     #[test]
     fn download_redirect() {

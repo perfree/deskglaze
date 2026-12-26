@@ -850,6 +850,13 @@ impl Drop for Own { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); }
 /// 在受限作业中运行命令并取得输出
 pub fn exec(cmd: &str, dir: &Path, secs: u32, mb: u32) -> Result<String, String> { exec_env(cmd, dir, secs, mb, &[]) }
 fn exec_env(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) -> Result<String, String> {
+    let (code, s) = exec_output(cmd, dir, secs, mb, vars)?;
+    if code != 0 { return Err(t!("plugin.err.exit", code as i32, s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(t!("plugin.err.silent")).chars().take(80).collect::<String>())); }
+    Ok(s)
+}
+
+/// 正常结束时保留退出码和输出，启动失败或超时仍返回错误。
+pub(crate) fn exec_output(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) -> Result<(u32, String), String> {
     use std::os::windows::ffi::OsStrExt;
     let mut env: Vec<u16> = vec![];
     for (k, v) in std::env::vars_os().filter(|(k, _)| !vars.iter().any(|x| k.eq_ignore_ascii_case(x.0))) { env.extend(k.encode_wide().chain([61]).chain(v.encode_wide()).chain([0])); }
@@ -903,9 +910,7 @@ fn exec_env(cmd: &str, dir: &Path, secs: u32, mb: u32, vars: &[(&str, &str)]) ->
         // 残留的子进程一并结束，管道随之关闭，下面的读取不会卡住
         let _ = TerminateJobObject(job.0, 1);
         if late { return Err(t!("plugin.err.late", secs)); }
-        let s = decode(&ready(r.0));
-        if code != 0 { return Err(t!("plugin.err.exit", code as i32, s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(t!("plugin.err.silent")).chars().take(80).collect::<String>())); }
-        Ok(s)
+        Ok((code, decode(&ready(r.0))))
     }
 }
 
