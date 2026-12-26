@@ -173,6 +173,9 @@ pub struct Popup {
     pub apps_drag: Option<crate::launcher::AppsDrag>,
     /// Esc 取消拖拽后，吞掉对应的一次左键抬起，避免误触发点击
     pub apps_drag_cancel: bool,
+    /// Win11 文件夹分组模式下当前展开的分组浮层及其滚动偏移
+    pub folder: Option<String>,
+    pub folder_scroll: f32,
     /// 应用面板悬停提示气泡状态
     pub tip_key: String,
     pub tip_ready: bool,
@@ -217,7 +220,7 @@ impl Drop for Popup {
 }
 impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
-        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
+        Popup { kind, surf, at, hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, folder: None, folder_scroll: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0 }
     }
     /// 打开、关闭动画还没走完（含级联子菜单）
     pub fn fading(&self) -> bool { self.fade.moving() || self.child.as_deref().is_some_and(|c| c.fading()) }
@@ -1400,7 +1403,7 @@ impl App {
                 } else if b == 0 && matches!(p.kind, Kind::Apps) && !crate::launcher::naming(p) && crate::launcher::picking(p).is_none() && self.sub.is_none() {
                     let blocked = matches!(
                         a,
-                        Act::Group(crate::launcher::Do::AddMenu(_) | crate::launcher::Do::ManageMenu(_) | crate::launcher::Do::New(_) | crate::launcher::Do::NameOk | crate::launcher::Do::NameCancel | crate::launcher::Do::NameFocus)
+                        Act::Group(crate::launcher::Do::AddMenu(_) | crate::launcher::Do::ManageMenu(_) | crate::launcher::Do::New(_) | crate::launcher::Do::NameOk | crate::launcher::Do::NameCancel | crate::launcher::Do::NameFocus | crate::launcher::Do::CloseFolder | crate::launcher::Do::SetGroupView(_) | crate::launcher::Do::GroupStyleMenu)
                             | Act::AppsTab(_) | Act::AppsViews | Act::AppsSortMenu | Act::AppsFocus | Act::AppsClear | Act::AppsJump(_)
                     );
                     if !blocked {
@@ -1521,7 +1524,7 @@ impl App {
             (0, a) => self.run(a),
             (1, Act::Tray(hw, u)) => self.tray_pop_rclick(hw, u),
             (1, Act::Kid(k)) => self.kid_menu(&k, x, y),
-            (1, Act::Group(crate::launcher::Do::Menu(n) | crate::launcher::Do::AddMenu(n) | crate::launcher::Do::ManageMenu(n) | crate::launcher::Do::Fold(n))) => self.run(Act::Group(crate::launcher::Do::Menu(n))),
+            (1, Act::Group(crate::launcher::Do::Menu(n) | crate::launcher::Do::AddMenu(n) | crate::launcher::Do::ManageMenu(n) | crate::launcher::Do::Fold(n) | crate::launcher::Do::OpenFolder(n))) => self.run(Act::Group(crate::launcher::Do::Menu(n))),
             (1, Act::Tab(_)) if is_apps => {
                 let gname = self.apps_geo.borrow().groups.iter().find(|s| s.sidebar && s.header.has(m.0, m.1)).map(|s| s.name.clone());
                 if let Some(n) = gname { self.run(Act::Group(crate::launcher::Do::Menu(n))); }
@@ -1593,6 +1596,12 @@ impl App {
                 *x = (n * 100.0).round() / 100.0;
                 (self.g.alpha, self.g.blur) = (self.cfg.alpha, self.cfg.blur);
                 self.each(|a| { a.layout_dock(); a.draw_bar(); });
+                if k.starts_with("group_") || k.starts_with("apps_") {
+                    if matches!(self.prefs, Some(Popup { kind: Kind::Apps, .. })) {
+                        self.in_prefs(|a| a.draw_pop());
+                    }
+                    self.each(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.draw_pop(); });
+                }
             }
             Act::PlugSlide(k) => self.plug_slide(k, v),
             Act::CtlSlide(id) => if let Some(e) = self.plugins.list.iter_mut().find(|p| p.id == *id).and_then(|p| p.ctl.as_mut()) { e.value = format!("{:.0}", v * 100.0); },
@@ -1628,7 +1637,11 @@ impl App {
                 let to = self.glide.wheel.get().unwrap_or(p.scroll) - d as f32 / 120.0 * step;
                 return self.glide.wheel.set(Some(to.clamp(0.0, p.max)));
             }
-            p.scroll = (p.scroll - d as f32 / 120.0 * step).clamp(0.0, p.max);
+            if matches!(p.kind, Kind::Apps) && p.folder.is_some() && crate::launcher::picking(p).is_none() {
+                p.folder_scroll = (p.folder_scroll - d as f32 / 120.0 * step).clamp(0.0, p.max);
+            } else {
+                p.scroll = (p.scroll - d as f32 / 120.0 * step).clamp(0.0, p.max);
+            }
         }
         if clear_tip { self.untimer(T_APPS_TIP); }
         self.draw_pop();
@@ -1667,6 +1680,7 @@ impl App {
             // 正在给分组起名
             (VK_ESCAPE, Kind::Apps) if p.page.is_some() => { p.page = None; p.query.clear(); (p.sel, p.sel_all) = (0, false); self.draw_pop(); self.apps_focus(); }
             (VK_RETURN, Kind::Apps) if p.page.is_some() => self.group_named(),
+            (VK_ESCAPE, Kind::Apps) if p.folder.is_some() => { p.folder = None; p.folder_scroll = 0.0; p.sel = 0; self.draw_pop(); }
             (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); self.draw_pop(); }
             (VK_BACK, Kind::Panel(_)) => { p.query.pop(); self.draw_pop(); }
             (VK_RETURN, Kind::Panel(_)) => if !p.query.trim().is_empty() { if let Some(a) = self.panel_input() { self.panel_act(&a); } },
@@ -1750,7 +1764,10 @@ impl App {
                 let is_naming = crate::launcher::naming(p);
                 if p.sel_all { p.query.clear(); p.sel_all = false; }
                 if c == 22 { p.query += &tasks::clip_text(); } else if let Some(c) = char::from_u32(c as u32) { p.query.push(c); }
-                if !is_naming { p.scroll = 0.0; }
+                if !is_naming {
+                    p.scroll = 0.0;
+                    if crate::launcher::picking(p).is_none() { p.folder = None; p.folder_scroll = 0.0; }
+                }
                 p.sel = 0;
                 self.draw_pop();
                 self.apps_focus();
@@ -1810,7 +1827,7 @@ impl App {
             Act::AppsTab(i) => {
                 self.cfg.apps_tab = *i;
                 self.cfg.save();
-                if let Some(p) = &mut self.pop { p.page = None; p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); p.tip_key.clear(); p.tip_ready = false; }
+                if let Some(p) = &mut self.pop { p.page = None; p.folder = None; p.folder_scroll = 0.0; p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); p.tip_key.clear(); p.tip_ready = false; }
                 self.untimer(T_APPS_TIP);
                 return self.draw_pop();
             }
@@ -1976,7 +1993,7 @@ impl App {
                 self.cfg.apps_view = i;
                 self.cfg.save();
                 // 菜单执行时面板暂存在 sub 里
-                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() { if matches!(p.kind, Kind::Apps) { (p.scroll, p.tab, p.page) = (0.0, 0, None); } }
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() { if matches!(p.kind, Kind::Apps) { (p.scroll, p.tab, p.page) = (0.0, 0, None); p.folder = None; p.folder_scroll = 0.0; } }
                 self.draw_prefs();
             }
             Act::Isle(d) => self.isle_do(d),
@@ -2074,7 +2091,11 @@ impl App {
         let Some((k, name)) = self.pop.as_ref().and_then(|p| Some((p.page.clone()?, config::group_name(&p.query)))) else { return };
         if name.is_empty() { return; }
         let mut tab = None;
-        if let Some(old) = k.strip_prefix('=') { if !self.cfg.group_rename(old, &name) { return; } } else {
+        let mut renamed_from: Option<String> = None;
+        if let Some(old) = k.strip_prefix('=') {
+            if !self.cfg.group_rename(old, &name) { return; }
+            renamed_from = Some(old.to_string());
+        } else {
             self.cfg.group_new(&name);
             self.cfg.group_put(&name, &k[1..]);
             self.cfg.apps_tab = 4;
@@ -2082,7 +2103,12 @@ impl App {
             tab = Some(if self.cfg.apps_view == 4 { base + self.cfg.groups.iter().position(|g| g.name == name).unwrap_or(0) } else { 0 });
         }
         self.cfg.save();
-        if let Some(p) = &mut self.pop { p.page = None; p.query.clear(); (p.sel, p.sel_all) = (0, false); p.tab = tab.unwrap_or(p.tab); }
+        if let Some(p) = &mut self.pop {
+            if let Some(old) = renamed_from.as_deref() {
+                if p.folder.as_deref() == Some(old) { p.folder = Some(name.clone()); }
+            }
+            p.page = None; p.query.clear(); (p.sel, p.sel_all) = (0, false); p.tab = tab.unwrap_or(p.tab);
+        }
         self.draw_pop();
         self.apps_focus();
     }
@@ -2107,13 +2133,23 @@ impl App {
             Do::ManageMenu(n) => {
                 let pos = self.cfg.groups.iter().position(|g| g.name == n);
                 let len = self.cfg.groups.len();
+                let gv = self.cfg.apps_group_view;
                 let has_sort = pos.and_then(|i| self.cfg.groups.get(i)).is_some_and(|g| g.items.len() > 1);
                 let del = Act::Confirm(t!("group.ask", shorten(&n, 20)), Box::new(Act::Group(Do::Del(n.clone()))));
                 let mut m = vec![head(&n), go(t!("group.rename"), Do::Rename(n.clone()))];
                 if has_sort { m.push(go(t!("group.sort"), Do::SortMenu(n.clone())).hint("›")); }
                 if let Some(i) = pos.filter(|_| len > 1) {
-                    m.push(Mi { on: i > 0, ..go(t!("group.move.up"), Do::Shift(n.clone(), -1)) });
-                    m.push(Mi { on: i + 1 < len, ..go(t!("group.move.down"), Do::Shift(n.clone(), 1)) });
+                    let (prev_lbl, next_lbl) = if gv == 0 { (t!("group.move.prev"), t!("group.move.next")) } else { (t!("group.move.up"), t!("group.move.down")) };
+                    m.push(Mi { on: i > 0, ..go(prev_lbl, Do::Shift(n.clone(), -1)) });
+                    m.push(Mi { on: i + 1 < len, ..go(next_lbl, Do::Shift(n.clone(), 1)) });
+                }
+                m.extend([
+                    sep(),
+                    go(t!("group.view.folder"), Do::SetGroupView(0)).check(gv == 0),
+                    go(t!("group.view.list"), Do::SetGroupView(1)).check(gv == 1),
+                ]);
+                if len > 1 {
+                    m.extend([go(t!("group.sort.groups.name"), Do::SortGroups(false)), go(t!("group.sort.groups.count"), Do::SortGroups(true))]);
                 }
                 m.extend([sep(), go(t!("group.new"), Do::New(String::new())), sep(), mi(t!("group.del"), del).hint("›")]);
                 return open_menu(self, m);
@@ -2121,36 +2157,105 @@ impl App {
             Do::Menu(n) => {
                 let pos = self.cfg.groups.iter().position(|g| g.name == n);
                 let len = self.cfg.groups.len();
+                let gv = self.cfg.apps_group_view;
                 let has_sort = pos.and_then(|i| self.cfg.groups.get(i)).is_some_and(|g| g.items.len() > 1);
                 let del = Act::Confirm(t!("group.ask", shorten(&n, 20)), Box::new(Act::Group(Do::Del(n.clone()))));
-                let mut m = vec![
-                    head(&n),
+                let mut m = vec![head(&n)];
+                if gv == 0 { m.push(go(t!("group.open"), Do::OpenFolder(n.clone()))); }
+                m.extend([
                     go(t!("group.apps"), Do::Apps(n.clone())),
                     go(t!("group.files"), Do::Pick(n.clone(), false)),
                     go(t!("group.folders"), Do::Pick(n.clone(), true)),
                     go(t!("group.paste"), Do::Paste(n.clone())),
                     sep(),
                     go(t!("group.rename"), Do::Rename(n.clone())),
-                ];
+                ]);
                 if has_sort { m.push(go(t!("group.sort"), Do::SortMenu(n.clone())).hint("›")); }
                 if let Some(i) = pos.filter(|_| len > 1) {
-                    m.push(Mi { on: i > 0, ..go(t!("group.move.up"), Do::Shift(n.clone(), -1)) });
-                    m.push(Mi { on: i + 1 < len, ..go(t!("group.move.down"), Do::Shift(n.clone(), 1)) });
+                    let (prev_lbl, next_lbl) = if gv == 0 { (t!("group.move.prev"), t!("group.move.next")) } else { (t!("group.move.up"), t!("group.move.down")) };
+                    m.push(Mi { on: i > 0, ..go(prev_lbl, Do::Shift(n.clone(), -1)) });
+                    m.push(Mi { on: i + 1 < len, ..go(next_lbl, Do::Shift(n.clone(), 1)) });
                 }
-                m.extend([sep(), mi(t!("group.del"), del).hint("›")]);
+                m.extend([
+                    sep(),
+                    go(t!("group.view.folder"), Do::SetGroupView(0)).check(gv == 0),
+                    go(t!("group.view.list"), Do::SetGroupView(1)).check(gv == 1),
+                ]);
+                if len > 1 {
+                    m.extend([go(t!("group.sort.groups.name"), Do::SortGroups(false)), go(t!("group.sort.groups.count"), Do::SortGroups(true))]);
+                }
+                m.extend([sep(), go(t!("group.new"), Do::New(String::new())), sep(), mi(t!("group.del"), del).hint("›")]);
                 return open_menu(self, m);
             }
-            Do::BlankMenu => {
-                let mut m = vec![go(t!("group.new"), Do::New(String::new()))];
+            Do::BlankMenu | Do::GroupStyleMenu => {
+                let gv = self.cfg.apps_group_view;
+                let mut m = vec![
+                    head(t!("group.view.title")),
+                    go(t!("group.view.folder"), Do::SetGroupView(0)).check(gv == 0),
+                    go(t!("group.view.list"), Do::SetGroupView(1)).check(gv == 1),
+                ];
                 if self.cfg.groups.len() > 1 {
-                    m.extend([sep(), go(t!("group.sort.groups.name"), Do::SortGroups(false)), go(t!("group.sort.groups.count"), Do::SortGroups(true)), sep()]);
-                    if self.cfg.groups.iter().any(|g| !g.fold) { m.push(go(t!("group.fold.all"), Do::FoldAll(true))); }
-                    if self.cfg.groups.iter().any(|g| g.fold) { m.push(go(t!("group.unfold.all"), Do::FoldAll(false))); }
+                    m.extend([sep(), go(t!("group.sort.groups.name"), Do::SortGroups(false)), go(t!("group.sort.groups.count"), Do::SortGroups(true))]);
+                    if gv == 1 {
+                        m.push(sep());
+                        if self.cfg.groups.iter().any(|g| !g.fold) { m.push(go(t!("group.fold.all"), Do::FoldAll(true))); }
+                        if self.cfg.groups.iter().any(|g| g.fold) { m.push(go(t!("group.unfold.all"), Do::FoldAll(false))); }
+                    }
                 }
+                m.extend([sep(), go(t!("group.new"), Do::New(String::new()))]);
                 return open_menu(self, m);
+            }
+            Do::OpenFolder(n) => {
+                if !self.cfg.groups.iter().any(|g| g.name == n) { return; }
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
+                    if matches!(p.kind, Kind::Apps) {
+                        p.folder = Some(n.clone());
+                        p.folder_scroll = 0.0;
+                        p.sel = 0;
+                        p.tip_key.clear();
+                        p.tip_ready = false;
+                    }
+                }
+                self.untimer(T_APPS_TIP);
+                self.draw_pop();
+                return;
+            }
+            Do::CloseFolder => {
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
+                    if matches!(p.kind, Kind::Apps) {
+                        p.folder = None;
+                        p.folder_scroll = 0.0;
+                        p.sel = 0;
+                        p.tip_key.clear();
+                        p.tip_ready = false;
+                    }
+                }
+                self.untimer(T_APPS_TIP);
+                self.draw_pop();
+                return;
+            }
+            Do::SetGroupView(v) => {
+                let nv = v.min(1);
+                self.cfg.apps_group_view = nv;
+                if nv == 1 {
+                    for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
+                        if matches!(p.kind, Kind::Apps) { p.folder = None; p.folder_scroll = 0.0; p.sel = 0; }
+                    }
+                }
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
+                    if matches!(p.kind, Kind::Apps) { p.scroll = 0.0; p.sel = 0; }
+                }
+                self.cfg.save();
+                self.draw_prefs();
+                self.draw_pop();
+                return;
             }
             Do::SortMenu(n) => {
-                self.cascade_current(&Act::Group(Do::SortMenu(n)), false);
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) {
+                    self.cascade_current(&Act::Group(Do::SortMenu(n)), false);
+                } else if let Some(m) = self.menu_child_items(&Act::Group(Do::SortMenu(n)), false) {
+                    open_menu(self, m);
+                }
                 return;
             }
             Do::Sort(n, mode) => {
@@ -2198,7 +2303,12 @@ impl App {
             Do::Rename(n) => { self.group_ask(format!("={n}")); self.draw_pop(); self.apps_focus(); return; }
             Do::Put(n, t) => self.cfg.group_put(&n, &t),
             Do::Take(n, t) => self.cfg.group_take(&n, &t),
-            Do::Del(n) => self.cfg.groups.retain(|g| g.name != n),
+            Do::Del(n) => {
+                self.cfg.groups.retain(|g| g.name != n);
+                for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
+                    if p.folder.as_deref() == Some(n.as_str()) { p.folder = None; p.folder_scroll = 0.0; }
+                }
+            }
             Do::Paste(n) => for f in tasks::clip_files() { self.cfg.group_put(&n, &f); },
             Do::Pick(n, dir) => {
                 self.leave = self.sub.is_some();

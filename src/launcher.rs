@@ -41,6 +41,8 @@ pub enum Do {
     /** 分组上下移 */ Shift(String, i32),
     /** 分组内项目排序子菜单与执行 */ SortMenu(String), Sort(String, Sort),
     /** 全部分组排列（假：按名称，真：按项目数） */ SortGroups(bool),
+    /** Win11 文件夹模式：打开 / 关闭分组浮层 */ OpenFolder(String), CloseFolder,
+    /** 切换分组显示方式（0 文件夹卡片，1 折叠列表）与弹出样式菜单 */ SetGroupView(u8), GroupStyleMenu,
     /** 确认 / 取消 / 聚焦输入框起名 */ NameOk, NameCancel, NameFocus,
     To(String), Put(String, String), Take(String, String),
     /** 在面板里勾选应用 */ Apps(String), /** 勾选完了 */ Done,
@@ -92,6 +94,7 @@ pub struct GroupSecGeo {
     pub count: usize,
     pub fold: bool,
     pub sidebar: bool,
+    pub grid: bool,
 }
 
 /// 键盘方向键导航条目（坐标为相对滚动区顶部的虚拟坐标）
@@ -204,6 +207,36 @@ pub fn compute_apps_drop(kind: &AppsDragKind, pos: (f32, f32), geo: &AppsGeo, gr
             secs.sort_by_key(|s| s.group_idx);
             if secs.len() < 2 { return AppsDrop::None; }
             let sidebar = secs[0].sidebar;
+            let grid = secs.iter().all(|s| s.grid);
+            if grid {
+                if mx < geo.viewport.x - 32.0 || mx > geo.viewport.x + geo.viewport.w + 32.0 || my < geo.viewport.y - 32.0 || my > geo.viewport.y + geo.viewport.h + 32.0 {
+                    return AppsDrop::None;
+                }
+                let card = secs.iter().copied().find(|s| s.header.has(mx, my))
+                    .or_else(|| {
+                        secs.iter().copied()
+                            .filter(|s| {
+                                let cy = s.header.y + s.header.h * 0.5;
+                                (my - cy).abs() <= s.header.h * 0.65
+                            })
+                            .min_by(|a, b| (mx - (a.header.x + a.header.w * 0.5)).abs().total_cmp(&(mx - (b.header.x + b.header.w * 0.5)).abs()))
+                    })
+                    .or_else(|| {
+                        secs.iter().copied().min_by(|a, b| {
+                            let da = (mx - (a.header.x + a.header.w * 0.5)).hypot(my - (a.header.y + a.header.h * 0.5));
+                            let db = (mx - (b.header.x + b.header.w * 0.5)).hypot(my - (b.header.y + b.header.h * 0.5));
+                            da.total_cmp(&db)
+                        })
+                    });
+                let Some(card) = card else { return AppsDrop::None };
+                let after = mx >= card.header.x + card.header.w * 0.5;
+                let raw_idx = card.group_idx + usize::from(after);
+                if raw_idx == src_idx || raw_idx == src_idx + 1 { return AppsDrop::None; }
+                let to_idx = if raw_idx > src_idx { raw_idx - 1 } else { raw_idx };
+                let bx = if after { card.header.x + card.header.w - 1.5 } else { card.header.x - 1.5 };
+                let line = R::new(bx, card.header.y + 8.0, 3.0, (card.header.h - 16.0).max(20.0));
+                return AppsDrop::GroupAt { idx: to_idx, line, sidebar: false };
+            }
             let span_bot = |s: &GroupSecGeo| if s.sidebar || s.fold || s.body.h <= 0.0 { s.header.y + s.header.h } else { s.body.y + s.body.h };
             if sidebar {
                 let top = secs[0].header.y - 24.0;
@@ -1053,6 +1086,282 @@ impl App {
             geo.tip = Some((btn, t!("apps.sort.tip").into(), "btn:sort".into()));
         }
     }
+    /// 「分组」页顶部轻量标题栏：标题 + 分组总数 + 分割线 + 样式/排序胶囊按钮
+    #[allow(clippy::too_many_arguments)]
+    fn group_bar_header(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, count: usize, r: R, (top, bot): (f32, f32)) {
+        if g.dry.get() || r.y + r.h <= top || r.y >= bot { return; }
+        let (mx, my) = p.mouse;
+        let in_view = my >= top && my < bot;
+        let title = t!("apps.tab.group");
+        let cnt = count.to_string();
+        let gv = self.cfg.apps_group_view;
+        let lbl = if gv == 0 { t!("group.view.short.folder") } else { t!("group.view.short.list") };
+        let btn_w = (g.width(lbl, 11.5, false) + 42.0).min((r.w - 72.0).max(74.0));
+        let btn = R::new(r.x + r.w - btn_w, r.y + 3.0, btn_w, 24.0);
+        let hot = in_view && btn.has(mx, my);
+
+        let tw = g.width(title, 13.0, true);
+        let cnt_w = g.width(&cnt, 11.5, false);
+        g.text(title, R::new(r.x + 6.0, r.y, tw + 2.0, r.h), 13.0, true, Al::L, g.fg());
+        let cx = r.x + 6.0 + tw + 7.0;
+        g.text(&cnt, R::new(cx, r.y + 0.5, cnt_w + 2.0, r.h), 11.5, false, Al::L, g.fg2());
+        let lx = cx + cnt_w + 10.0;
+        let lw = btn.x - 10.0 - lx;
+        if lw > 8.0 { g.fill(R::new(lx, r.y + 15.0, lw, 0.8), 0.0, g.line()); }
+
+        g.fill(btn, 12.0, if hot { g.hover() } else { g.track() });
+        if hot { g.stroke(btn.inset(0.5), 12.0, g.line(), 0.8); }
+        let ink = if hot { g.fg() } else { g.fg2() };
+        g.glyph(if gv == 0 { 0xE8B7 } else { 0xE8FD }, R::new(btn.x + 7.0, btn.y, 14.0, btn.h), 10.5, ink);
+        g.text(lbl, R::new(btn.x + 23.0, btn.y, (btn.w - 39.0).max(20.0), btn.h), 11.5, false, Al::L, g.fg());
+        g.glyph(0xE70D, R::new(btn.x + btn.w - 17.0, btn.y + 0.5, 12.0, btn.h), 8.0, g.fg2());
+        if btn.y >= top && btn.y + btn.h <= bot {
+            hits.push((btn, Act::Group(Do::GroupStyleMenu)));
+        }
+        if hot && self.sub.is_none() {
+            geo.tip = Some((btn, t!("group.sort.menu").into(), "btn:gstyle".into()));
+        }
+    }
+    /// Win11 开始菜单风格的分组文件夹卡片网格：圆角方块内 2×2 缩略图预览 + 下方分组名
+    #[allow(clippy::too_many_arguments)]
+    fn draw_folder_grid(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, all: &[Item], v: &[(String, Vec<usize>)], x0: f32, gw: f32, y: &mut f32, (top, bot): (f32, f32), dragging: bool, start_mode: bool) {
+        let box_s = if start_mode { 52.0 } else { (self.cfg.apps_icon * 1.12).clamp(56.0, 84.0) };
+        let cols = if start_mode { 6 } else { (gw / (box_s + 46.0)).floor().max(2.0) as usize };
+        let cw = gw / cols as f32;
+        let ch = box_s + 42.0;
+        let (mx, my) = p.mouse;
+        let has = !dragging && my >= top && my < bot;
+        let drag_group = p.apps_drag.as_ref().filter(|d| d.on).and_then(|d| match &d.kind {
+            AppsDragKind::Group { name } => Some(name.as_str()),
+            _ => None,
+        });
+        for (gi, (title, ids)) in v.iter().enumerate() {
+            let r = R::new(x0 + (gi % cols) as f32 * cw, *y + (gi / cols) as f32 * ch, cw, ch);
+            let nav_idx = geo.nav.len();
+            if !g.dry.get() {
+                let yt = r.y + p.scroll - top;
+                geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: yt, y_bot: yt + ch, act: Act::Group(Do::OpenFolder(title.clone())) });
+                geo.groups.push(GroupSecGeo { group_idx: gi, name: title.clone(), header: r, body: r, count: ids.len(), fold: false, sidebar: false, grid: true });
+            }
+            if g.dry.get() || r.y + r.h < top || r.y > bot { continue; }
+            let hov = has && r.has(mx, my);
+            let kb = p.sel == nav_idx + 1;
+            let drag_src = drag_group == Some(title.as_str());
+            let op = if drag_src { 0.35 } else { 1.0 };
+            let q0 = R::new(r.x + (cw - box_s) / 2.0, r.y + 8.0, box_s, box_s);
+            let q = if drag_src {
+                g.stroke(r.inset(4.0), 12.0, g.line(), 1.0);
+                q0
+            } else {
+                self.app_lift(g, &format!("folder:{title}"), r, q0, 12.0, hov || kb)
+            };
+            if kb && !drag_src { g.stroke(r.inset(3.0), 12.0, g.accent, 1.5); }
+
+            // 文件夹圆角方块底板
+            let rad = q.w * 0.22;
+            let bg = if g.dark { rgba(0xFFFFFF, 0.14 * op) } else { rgba(0xFFFFFF, 0.62 * op) };
+            let bd = if g.dark { rgba(0xFFFFFF, 0.20 * op) } else { rgba(0x000000, 0.10 * op) };
+            g.fill(q, rad, bg);
+            g.stroke(q.inset(0.5), rad, bd, 0.8);
+
+            if ids.is_empty() {
+                g.glyph(0xE8B7, q, q.w * 0.42, rgba(if g.dark { 0xFFFFFF } else { 0x3A3A3C }, 0.38 * op));
+            } else {
+                let pad = q.w * 0.10;
+                let igap = q.w * 0.08;
+                let mini = (q.w - 2.0 * pad - igap) / 2.0;
+                for (mi, &k) in ids.iter().take(4).enumerate() {
+                    let mr = R::new(q.x + pad + (mi % 2) as f32 * (mini + igap), q.y + pad + (mi / 2) as f32 * (mini + igap), mini, mini);
+                    self.app_icon(g, &all[k], mr, op);
+                }
+            }
+
+            if renaming(p) == Some(title.as_str()) {
+                let ir = R::new(r.x + 2.0, r.y + box_s + 11.0, (cw - 4.0).max(60.0), 26.0);
+                self.draw_inline_name(g, p, hits, geo, ir, t!("group.rename"), Some(title), (top, bot), true);
+            } else {
+                let tw = cw - 8.0;
+                g.text(title, R::new(r.x + 4.0, r.y + box_s + 14.0, tw, 22.0), 12.0, false, Al::C, if drag_src { g.fg2() } else { g.fg() });
+                if hov && !drag_src && self.sub.is_none() && g.width(title, 12.0, false) > tw + 0.5 {
+                    geo.tip = Some((r, title.clone(), format!("folder:{title}:{gi}")));
+                }
+                let vt = r.y.max(top);
+                let vb = (r.y + r.h).min(bot);
+                if vb > vt {
+                    hits.push((R::new(r.x, vt, r.w, vb - vt), Act::Group(Do::OpenFolder(title.clone()))));
+                }
+            }
+        }
+        *y += v.len().div_ceil(cols) as f32 * ch;
+    }
+    /// Win11 文件夹展开浮层：在内容区居中呈现干净通透卡片，支持图标大小/间距/圆角/背景透明度实时调节
+    #[allow(clippy::too_many_arguments)]
+    fn draw_folder_overlay(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, all: &[Item], area: R, fname: &str) -> f32 {
+        let Some(gi) = self.cfg.groups.iter().position(|x| x.name == fname) else { return 0.0 };
+        let grp = &self.cfg.groups[gi];
+        let ids: Vec<usize> = grp.items.iter().filter_map(|t| all.iter().position(|i| i.target == *t)).collect();
+
+        let fic = self.cfg.group_icon;
+        let gap = self.cfg.group_gap;
+        let ga = self.cfg.group_alpha;
+        let crad = self.cfg.group_radius * 28.0;
+
+        let cell_w = (fic + if self.cfg.apps_names { 36.0 } else { 18.0 }).max(68.0);
+        let cell_h = if self.cfg.apps_names { fic + 44.0 } else { fic + 22.0 };
+        let max_cw = (area.w - 36.0).clamp(300.0, 660.0);
+        let max_cols = (((max_cw - 40.0) + gap) / (cell_w + gap)).floor().clamp(2.0, 6.0) as usize;
+        let fcols = if ids.is_empty() { 4.min(max_cols) } else { ids.len().clamp(3.min(max_cols), max_cols) };
+        let grid_w = fcols as f32 * cell_w + fcols.saturating_sub(1) as f32 * gap;
+        let cw_card = (grid_w + 44.0).clamp(320.0f32.min(max_cw), max_cw);
+
+        let rows_n = if ids.is_empty() { 0 } else { ids.len().div_ceil(fcols) };
+        let content_h = if ids.is_empty() {
+            108.0
+        } else {
+            rows_n as f32 * cell_h + rows_n.saturating_sub(1) as f32 * gap + 12.0
+        };
+        let head_h = 48.0;
+        let ch_card = (head_h + content_h + 20.0).clamp(184.0, (area.h - 20.0).max(200.0));
+        let card = R::new(area.x + (area.w - cw_card) / 2.0, area.y + (area.h - ch_card) / 2.0, cw_card, ch_card);
+        let fvp = R::new(card.x + 14.0, card.y + head_h + 6.0, card.w - 28.0, (card.h - head_h - 14.0).max(40.0));
+        let fmax = (content_h - fvp.h).max(0.0);
+
+        if !g.dry.get() {
+            geo.cells.clear();
+            geo.groups.clear();
+            geo.nav.clear();
+            geo.own_tab = true;
+            geo.viewport = fvp;
+
+            // 内容区中卡片四周的 4 条区域点击关闭浮层；卡片内空白不关闭；顶部搜索/分类栏保持可用
+            let close_act = Act::Group(Do::CloseFolder);
+            if card.y > area.y { hits.push((R::new(area.x, area.y, area.w, card.y - area.y), close_act.clone())); }
+            let card_bot = card.y + card.h;
+            let area_bot = area.y + area.h;
+            if area_bot > card_bot { hits.push((R::new(area.x, card_bot, area.w, area_bot - card_bot), close_act.clone())); }
+            if card.x > area.x { hits.push((R::new(area.x, card.y, card.x - area.x, card.h), close_act.clone())); }
+            let card_right = card.x + card.w;
+            let area_right = area.x + area.w;
+            if area_right > card_right { hits.push((R::new(card_right, card.y, area_right - card_right, card.h), close_act)); }
+            hits.push((card, Act::None));
+
+            // 柔和扩散微阴影（随背景透明度自适应，避免生硬灰框）
+            if ga > 0.04 {
+                for (d, dy, a) in [(9.0, 4.0, 0.024), (4.5, 2.5, 0.036), (1.5, 1.0, 0.048)] {
+                    g.fill(R::new(card.x - d, card.y - d + dy, card.w + 2.0 * d, card.h + 2.0 * d), crad + d, rgba(0, a * ga));
+                }
+            }
+            if ga > 0.005 {
+                let fill_c = if g.dark { rgba(0x28282E, ga * 0.94) } else { rgba(0xFFFFFF, ga * 0.94) };
+                g.fill(card, crad, fill_c);
+                let bd_c = if g.dark { rgba(0xFFFFFF, 0.14 * ga.max(0.25)) } else { rgba(0x000000, 0.07 * ga.max(0.25)) };
+                g.stroke(card.inset(0.5), crad, bd_c, 0.9);
+            }
+
+            // 精致顶栏
+            let (mx, my) = p.mouse;
+            let dragging = p.apps_drag.as_ref().is_some_and(|d| d.on);
+            let btn_y = card.y + 11.0;
+            let close_r = R::new(card.x + card.w - 40.0, btn_y, 26.0, 26.0);
+            let more_r = R::new(close_r.x - 28.0, btn_y, 26.0, 26.0);
+            let mut right_edge = more_r.x - 4.0;
+            let sort_r = if ids.len() > 1 {
+                let sw = g.width(t!("group.sort"), 11.5, false) + 26.0;
+                let sr = R::new(right_edge - sw, btn_y + 1.0, sw, 24.0);
+                right_edge = sr.x - 4.0;
+                Some(sr)
+            } else {
+                None
+            };
+            let add_r = R::new(right_edge - 26.0, btn_y, 26.0, 26.0);
+
+            if renaming(p) == Some(fname) {
+                let ir = R::new(card.x + 16.0, card.y + 10.0, (add_r.x - card.x - 24.0).max(120.0), 28.0);
+                let ph = t!("group.rename.hint", fname);
+                self.draw_inline_name(g, p, hits, geo, ir, &ph, Some(fname), (card.y, card.y + head_h), false);
+            } else {
+                let cnt = ids.len().to_string();
+                let cnt_w = g.width(&cnt, 12.0, false);
+                let max_tw = (add_r.x - card.x - 32.0 - cnt_w - 10.0).max(40.0);
+                let tw = g.width(fname, 15.5, true);
+                let shown_tw = tw.min(max_tw);
+                let title_r = R::new(card.x + 14.0, card.y + 9.0, shown_tw + 14.0, 30.0);
+                if !dragging && title_r.has(mx, my) { g.fill(title_r, 8.0, g.hover()); }
+                g.text(fname, R::new(card.x + 21.0, card.y + 9.0, shown_tw + 2.0, 30.0), 15.5, true, Al::L, g.fg());
+                g.text(&cnt, R::new(card.x + 21.0 + shown_tw + 8.0, card.y + 10.0, cnt_w + 2.0, 28.0), 12.0, false, Al::L, g.fg2());
+                hits.push((title_r, Act::Group(Do::Rename(fname.into()))));
+                if !dragging && self.sub.is_none() && title_r.has(mx, my) {
+                    let tip_txt = if tw > max_tw + 0.5 { fname } else { t!("group.rename") };
+                    geo.tip = Some((title_r, tip_txt.into(), format!("ftitle:{fname}")));
+                }
+            }
+
+            let add_hot = !dragging && add_r.has(mx, my);
+            if add_hot { g.fill(add_r, 13.0, g.hover()); }
+            g.glyph(0xE710, add_r, 12.0, if add_hot { g.fg() } else { g.fg2() });
+            hits.push((add_r, Act::Group(Do::AddMenu(fname.into()))));
+
+            if let Some(sr) = sort_r {
+                let hot = !dragging && sr.has(mx, my);
+                if hot { g.fill(sr, 12.0, g.hover()); }
+                g.glyph(0xE8CB, R::new(sr.x + 6.0, sr.y, 14.0, sr.h), 10.5, if hot { g.fg() } else { g.fg2() });
+                g.text(t!("group.sort"), R::new(sr.x + 21.0, sr.y, sr.w - 25.0, sr.h), 11.5, false, Al::L, if hot { g.fg() } else { g.fg2() });
+                hits.push((sr, Act::Group(Do::SortMenu(fname.into()))));
+                if hot && self.sub.is_none() {
+                    geo.tip = Some((sr, t!("apps.sort.tip").into(), format!("fsort:{fname}")));
+                }
+            }
+
+            let more_hot = !dragging && more_r.has(mx, my);
+            if more_hot { g.fill(more_r, 13.0, g.hover()); }
+            g.glyph(0xE712, more_r, 12.5, if more_hot { g.fg() } else { g.fg2() });
+            hits.push((more_r, Act::Group(Do::ManageMenu(fname.into()))));
+
+            let close_hot = !dragging && close_r.has(mx, my);
+            if close_hot { g.fill(close_r, 13.0, g.hover()); }
+            g.glyph(0xE711, close_r, 10.5, if close_hot { g.fg() } else { g.fg2() });
+            hits.push((close_r, Act::Group(Do::CloseFolder)));
+
+            g.fill(R::new(card.x + 18.0, card.y + head_h, card.w - 36.0, 0.6), 0.0, g.line());
+
+            // 内容区裁剪绘制
+            g.clip(Some(fvp));
+            if ids.is_empty() {
+                g.text(t!("group.empty"), R::new(fvp.x + 8.0, fvp.y + 18.0, fvp.w - 16.0, 28.0), 12.5, false, Al::C, g.fg2());
+                let br = R::new(fvp.x + (fvp.w - 136.0) / 2.0, fvp.y + 56.0, 136.0, 30.0);
+                let bh = !dragging && br.has(mx, my);
+                g.fill(br, 15.0, if bh { g.hover() } else { g.track() });
+                g.text(&format!("＋ {}", t!("group.apps")), br, 12.0, false, Al::C, g.fg());
+                hits.push((br, Act::Group(Do::Apps(fname.into()))));
+            } else {
+                let gx0 = fvp.x + ((fvp.w - grid_w) / 2.0).max(0.0);
+                let has = !dragging && fvp.has(mx, my);
+                let scroll = p.folder_scroll.clamp(0.0, fmax);
+                let fy0 = fvp.y + 6.0 - scroll;
+                let step_x = cell_w + gap;
+                let step_y = cell_h + gap;
+                let drag_item = p.apps_drag.as_ref().filter(|d| d.on).and_then(|d| match &d.kind {
+                    AppsDragKind::Item { group, item, .. } => Some((group.as_str(), item.target.as_str())),
+                    _ => None,
+                });
+                for (i, a) in ids.iter().map(|&k| &all[k]).enumerate() {
+                    let r = R::new(gx0 + (i % fcols) as f32 * step_x, fy0 + (i / fcols) as f32 * step_y, cell_w, cell_h);
+                    let nav_idx = geo.nav.len();
+                    let yt = r.y + scroll - fvp.y;
+                    geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: yt, y_bot: yt + cell_h, act: Act::App(a.target.clone()) });
+                    geo.cells.push(GroupCellGeo { group: fname.into(), idx: i, target: a.target.clone(), rect: r, rows: false, ic: fic });
+                    let dim = drag_item == Some((fname, a.target.as_str()));
+                    let kb = p.sel == nav_idx + 1;
+                    self.app_cell(g, hits, geo, a, r, false, fic, has && r.has(mx, my), kb, dim, (fvp.y, fvp.y + fvp.h));
+                }
+            }
+            geo.groups.push(GroupSecGeo { group_idx: gi, name: fname.into(), header: R::default(), body: fvp, count: ids.len(), fold: false, sidebar: false, grid: false });
+            self.draw_apps_drop_in_view(g, p, geo);
+            g.clip(None);
+            scrollbar(g, card.x + card.w - 8.0, fvp.y, fvp.y + fvp.h, p.folder_scroll.clamp(0.0, fmax), fmax);
+        }
+        fmax
+    }
     /// 「新建分组」按钮（原地新建时直接展开为行内输入框）
     #[allow(clippy::too_many_arguments)]
     fn group_add(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, r: R, (top, bot): (f32, f32), box_w: f32, box_x: f32, compact: bool) {
@@ -1135,9 +1444,14 @@ impl App {
                 }
             }
             AppsDrop::GroupAt { line, sidebar: false, .. } => {
-                g.fill(line, 1.5, g.accent);
-                g.circle(line.x + 2.0, line.y + line.h / 2.0, 3.5, g.accent);
-                g.circle(line.x + line.w - 2.0, line.y + line.h / 2.0, 3.5, g.accent);
+                g.fill(line, line.w.min(line.h) / 2.0, g.accent);
+                if line.h > line.w {
+                    g.circle(line.x + line.w / 2.0, line.y + 2.0, 3.5, g.accent);
+                    g.circle(line.x + line.w / 2.0, line.y + line.h - 2.0, 3.5, g.accent);
+                } else {
+                    g.circle(line.x + 2.0, line.y + line.h / 2.0, 3.5, g.accent);
+                    g.circle(line.x + line.w - 2.0, line.y + line.h / 2.0, 3.5, g.accent);
+                }
             }
             _ => {}
         }
@@ -1338,6 +1652,14 @@ impl App {
         let (top, bot) = (M + 68.0, foot.y - 4.0);
         geo.viewport = R::new(M, top, w, (bot - top).max(0.0));
         let all = self.apps_all();
+        if query(p).is_empty() && p.tab == 0 && self.cfg.apps_group_view == 0 {
+            if let Some(fname) = p.folder.as_deref() {
+                if self.cfg.groups.iter().any(|x| x.name == fname) {
+                    let fmax = self.draw_folder_overlay(g, p, hits, geo, &all, R::new(M, top, w, (bot - top).max(0.0)), fname);
+                    return (w, h, fmax);
+                }
+            }
+        }
         let has = !dragging && my >= top && my < bot;
         let mut y = top - p.scroll;
         let drag_item = p.apps_drag.as_ref().filter(|d| d.on).and_then(|d| match &d.kind {
@@ -1420,20 +1742,30 @@ impl App {
             y += pins.len().div_ceil(6) as f32 * 88.0;
             if pins.is_empty() { g.text(t!("apps.pin.hint"), R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
             y += 8.0;
-            for (gi, (t, ids)) in sections(&all, "", 4, &self.cfg, &self.used, now()).into_iter().enumerate() {
-                let fold = self.cfg.groups.get(gi).is_some_and(|g| g.fold);
-                let hr = R::new(x0, y, iw, 30.0);
-                self.group_header(g, p, hits, geo, &t, ids.len(), fold, hr, (top, bot), dragging);
-                y += 30.0;
-                let by = y;
-                if !fold {
-                    if ids.is_empty() { g.text(t!("group.empty"), R::new(x0 + 6.0, y, iw - 12.0, 30.0), 12.0, false, Al::L, g.fg2()); y += 34.0; }
-                    else { list(&ids, &mut y, 6, false, 88.0, false, Some(&t), hits, geo); }
-                }
-                if !g.dry.get() {
-                    geo.groups.push(GroupSecGeo { group_idx: gi, name: t, header: hr, body: R::new(x0, by, iw, (y - by).max(0.0)), count: ids.len(), fold, sidebar: false });
-                }
+            let gs = sections(&all, "", 4, &self.cfg, &self.used, now());
+            if !gs.is_empty() {
+                self.group_bar_header(g, p, hits, geo, gs.len(), R::new(x0, y, iw, 30.0), (top, bot));
+                y += 32.0;
+            }
+            if self.cfg.apps_group_view == 0 && !gs.is_empty() {
+                self.draw_folder_grid(g, p, hits, geo, &all, &gs, x0, iw, &mut y, (top, bot), dragging, true);
                 y += 6.0;
+            } else {
+                for (gi, (t, ids)) in gs.into_iter().enumerate() {
+                    let fold = self.cfg.groups.get(gi).is_some_and(|g| g.fold);
+                    let hr = R::new(x0, y, iw, 30.0);
+                    self.group_header(g, p, hits, geo, &t, ids.len(), fold, hr, (top, bot), dragging);
+                    y += 30.0;
+                    let by = y;
+                    if !fold {
+                        if ids.is_empty() { g.text(t!("group.empty"), R::new(x0 + 6.0, y, iw - 12.0, 30.0), 12.0, false, Al::L, g.fg2()); y += 34.0; }
+                        else { list(&ids, &mut y, 6, false, 88.0, false, Some(&t), hits, geo); }
+                    }
+                    if !g.dry.get() {
+                        geo.groups.push(GroupSecGeo { group_idx: gi, name: t, header: hr, body: R::new(x0, by, iw, (y - by).max(0.0)), count: ids.len(), fold, sidebar: false, grid: false });
+                    }
+                    y += 6.0;
+                }
             }
             let v = sections(&all, "", 0, &self.cfg, &self.used, now());
             for (s, n) in v.iter().zip([6, 8]) {
@@ -1490,7 +1822,7 @@ impl App {
                 let edit_r = R::new(r.x, r.y, r.w, r.h.max(26.0));
                 self.draw_inline_name(g, p, hits, geo, edit_r, t!("group.rename"), Some(&c.0), (M, foot.y), true);
                 if !g.dry.get() {
-                    geo.groups.push(GroupSecGeo { group_idx: i - own.start, name: c.0.clone(), header: r, body: r, count: c.3.len(), fold: false, sidebar: true });
+                    geo.groups.push(GroupSecGeo { group_idx: i - own.start, name: c.0.clone(), header: r, body: r, count: c.3.len(), fold: false, sidebar: true, grid: false });
                 }
                 continue;
             }
@@ -1507,7 +1839,7 @@ impl App {
             hits.push((r, Act::Tab(i)));
             if is_own {
                 if !g.dry.get() {
-                    geo.groups.push(GroupSecGeo { group_idx: i - own.start, name: c.0.clone(), header: r, body: r, count: c.3.len(), fold: false, sidebar: true });
+                    geo.groups.push(GroupSecGeo { group_idx: i - own.start, name: c.0.clone(), header: r, body: r, count: c.3.len(), fold: false, sidebar: true, grid: false });
                 }
                 if show_btns {
                     let add_b = R::new(r.x + r.w - 52.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0);
@@ -1556,7 +1888,7 @@ impl App {
         g.clip(Some(R::new(M + side + 4.0, top, w - side - 4.0, bot - top)));
         if let Some(gn) = &active_name {
             if !g.dry.get() {
-                geo.groups.push(GroupSecGeo { group_idx: sel - own.start, name: gn.clone(), header: R::default(), body: R::new(x0, top, iw, (bot - top).max(0.0)), count: ids.len(), fold: false, sidebar: false });
+                geo.groups.push(GroupSecGeo { group_idx: sel - own.start, name: gn.clone(), header: R::default(), body: R::new(x0, top, iw, (bot - top).max(0.0)), count: ids.len(), fold: false, sidebar: false, grid: false });
             }
         }
         let mut y = top - p.scroll;
@@ -1625,6 +1957,15 @@ impl App {
         let vh = M + h - top - if full { self.floor(false) } else { 8.0 };
         geo.viewport = R::new(M, top, w, vh.max(0.0));
         let all = self.apps_all();
+        let own = c.apps_tab == 4 && query(p).is_empty();
+        if own && self.cfg.apps_group_view == 0 {
+            if let Some(fname) = p.folder.as_deref() {
+                if self.cfg.groups.iter().any(|x| x.name == fname) {
+                    let fmax = self.draw_folder_overlay(g, p, hits, geo, &all, R::new(M, top, w, vh.max(0.0)), fname);
+                    return (w, h, fmax);
+                }
+            }
+        }
         let v = self.shelves(&all, query(p));
         if v.is_empty() && !self.seek_quiet() {
             let m = if c.apps_tab == 4 && query(p).is_empty() { t!("group.none") } else if all.is_empty() { t!("apps.loading") } else if !query(p).is_empty() { t!("apps.none") } else if c.apps_tab == 0 { t!("apps.unused") } else { t!("apps.empty") };
@@ -1640,58 +1981,66 @@ impl App {
         let has = !dragging && R::new(M, top, w, vh).has(mx, my);
         let mut y = top - p.scroll;
         let mut jump = vec![];
-        let own = c.apps_tab == 4 && query(p).is_empty();
         geo.own_tab = own;
         let drag_item = p.apps_drag.as_ref().filter(|d| d.on).and_then(|d| match &d.kind {
             AppsDragKind::Item { group, item, .. } => Some((group.as_str(), item.target.as_str())),
             _ => None,
         });
         g.clip(Some(R::new(M, top, w, vh)));
-        for (k, (title, ids)) in v.iter().enumerate() {
-            jump.push((title.clone(), y + p.scroll - top));
-            let fold = own && self.cfg.groups.get(k).is_some_and(|g| g.fold);
-            let hr = R::new(x0, y, gw, 30.0);
-            let all_head = c.apps_tab == 1 && query(p).is_empty() && k == 0;
-            if all_head {
-                self.all_header(g, p, hits, geo, ids.len(), hr, (top, top + vh));
-                y += 30.0;
-            } else if !title.is_empty() {
-                if own {
-                    self.group_header(g, p, hits, geo, title, ids.len(), fold, hr, (top, top + vh), dragging);
-                } else if y + 30.0 > top && y < top + vh {
-                    let max_tw = (gw - 20.0).max(40.0);
-                    let tw = g.width(title, 13.0, true).min(max_tw);
-                    g.text(title, R::new(x0 + 6.0, y, tw + 2.0, 30.0), 13.0, true, Al::L, g.fg());
-                    let tx = x0 + 16.0 + tw;
-                    let lw = x0 + gw - 6.0 - tx;
-                    if lw > 8.0 { g.fill(R::new(tx, y + 15.0, lw, 0.8), 0.0, g.line()); }
-                }
-                y += 30.0;
-            }
-            let by = y;
-            if !fold {
-                if own && ids.is_empty() { g.text(t!("group.empty"), R::new(x0 + 6.0, y, gw - 12.0, 30.0), 12.0, false, Al::L, g.fg2()); y += 34.0; }
-                for (i, a) in ids.iter().map(|i| &all[*i]).enumerate() {
-                    let r = R::new(x0 + (i % cols) as f32 * cw, y + (i / cols) as f32 * ch, cw, ch);
-                    let nav_idx = geo.nav.len();
-                    if !g.dry.get() {
-                        let yt = r.y + p.scroll - top;
-                        geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: yt, y_bot: yt + ch, act: Act::App(a.target.clone()) });
-                        if own {
-                            geo.cells.push(GroupCellGeo { group: title.clone(), idx: i, target: a.target.clone(), rect: r, rows, ic });
-                        }
+        if own {
+            self.group_bar_header(g, p, hits, geo, v.len(), R::new(x0, y, gw, 30.0), (top, top + vh));
+            y += 34.0;
+        }
+        if own && self.cfg.apps_group_view == 0 && !v.is_empty() {
+            self.draw_folder_grid(g, p, hits, geo, &all, &v, x0, gw, &mut y, (top, top + vh), dragging, false);
+            y += 6.0;
+        } else {
+            for (k, (title, ids)) in v.iter().enumerate() {
+                jump.push((title.clone(), y + p.scroll - top));
+                let fold = own && self.cfg.groups.get(k).is_some_and(|g| g.fold);
+                let hr = R::new(x0, y, gw, 30.0);
+                let all_head = c.apps_tab == 1 && query(p).is_empty() && k == 0;
+                if all_head {
+                    self.all_header(g, p, hits, geo, ids.len(), hr, (top, top + vh));
+                    y += 30.0;
+                } else if !title.is_empty() {
+                    if own {
+                        self.group_header(g, p, hits, geo, title, ids.len(), fold, hr, (top, top + vh), dragging);
+                    } else if y + 30.0 > top && y < top + vh {
+                        let max_tw = (gw - 20.0).max(40.0);
+                        let tw = g.width(title, 13.0, true).min(max_tw);
+                        g.text(title, R::new(x0 + 6.0, y, tw + 2.0, 30.0), 13.0, true, Al::L, g.fg());
+                        let tx = x0 + 16.0 + tw;
+                        let lw = x0 + gw - 6.0 - tx;
+                        if lw > 8.0 { g.fill(R::new(tx, y + 15.0, lw, 0.8), 0.0, g.line()); }
                     }
-                    let dim = own && drag_item == Some((title.as_str(), a.target.as_str()));
-                    // 搜索时默认高亮第一个，方向键选中时高亮选中项
-                    let kb = p.sel == nav_idx + 1 || (p.sel == 0 && k == 0 && i == 0 && !query(p).is_empty());
-                    self.app_cell(g, hits, geo, a, r, rows, ic, has && r.has(mx, my), kb, dim, (top, top + vh));
+                    y += 30.0;
                 }
-                y += ids.len().div_ceil(cols) as f32 * ch;
+                let by = y;
+                if !fold {
+                    if own && ids.is_empty() { g.text(t!("group.empty"), R::new(x0 + 6.0, y, gw - 12.0, 30.0), 12.0, false, Al::L, g.fg2()); y += 34.0; }
+                    for (i, a) in ids.iter().map(|i| &all[*i]).enumerate() {
+                        let r = R::new(x0 + (i % cols) as f32 * cw, y + (i / cols) as f32 * ch, cw, ch);
+                        let nav_idx = geo.nav.len();
+                        if !g.dry.get() {
+                            let yt = r.y + p.scroll - top;
+                            geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: yt, y_bot: yt + ch, act: Act::App(a.target.clone()) });
+                            if own {
+                                geo.cells.push(GroupCellGeo { group: title.clone(), idx: i, target: a.target.clone(), rect: r, rows, ic });
+                            }
+                        }
+                        let dim = own && drag_item == Some((title.as_str(), a.target.as_str()));
+                        // 搜索时默认高亮第一个，方向键选中时高亮选中项
+                        let kb = p.sel == nav_idx + 1 || (p.sel == 0 && k == 0 && i == 0 && !query(p).is_empty());
+                        self.app_cell(g, hits, geo, a, r, rows, ic, has && r.has(mx, my), kb, dim, (top, top + vh));
+                    }
+                    y += ids.len().div_ceil(cols) as f32 * ch;
+                }
+                if own && !g.dry.get() {
+                    geo.groups.push(GroupSecGeo { group_idx: k, name: title.clone(), header: hr, body: R::new(x0, by, gw, (y - by).max(0.0)), count: ids.len(), fold, sidebar: false, grid: false });
+                }
+                if !title.is_empty() || all_head { y += 6.0; }
             }
-            if own && !g.dry.get() {
-                geo.groups.push(GroupSecGeo { group_idx: k, name: title.clone(), header: hr, body: R::new(x0, by, gw, (y - by).max(0.0)), count: ids.len(), fold, sidebar: false });
-            }
-            if !title.is_empty() || all_head { y += 6.0; }
         }
         self.seek_rows(g, p, hits, geo, (x0, gw), &mut y, (top, top + vh));
         if own {
@@ -1903,9 +2252,9 @@ mod tests {
         let geo = AppsGeo {
             viewport: R::new(0.0, 50.0, 400.0, 400.0),
             groups: vec![
-                GroupSecGeo { group_idx: 0, name: "G1".into(), header: R::new(10.0, 60.0, 380.0, 30.0), body: R::new(10.0, 90.0, 380.0, 90.0), count: 2, fold: false, sidebar: false },
-                GroupSecGeo { group_idx: 1, name: "G2".into(), header: R::new(10.0, 186.0, 380.0, 30.0), body: R::new(10.0, 216.0, 380.0, 90.0), count: 1, fold: false, sidebar: false },
-                GroupSecGeo { group_idx: 2, name: "G3".into(), header: R::new(10.0, 312.0, 380.0, 30.0), body: R::new(10.0, 342.0, 380.0, 34.0), count: 0, fold: false, sidebar: false },
+                GroupSecGeo { group_idx: 0, name: "G1".into(), header: R::new(10.0, 60.0, 380.0, 30.0), body: R::new(10.0, 90.0, 380.0, 90.0), count: 2, fold: false, sidebar: false, grid: false },
+                GroupSecGeo { group_idx: 1, name: "G2".into(), header: R::new(10.0, 186.0, 380.0, 30.0), body: R::new(10.0, 216.0, 380.0, 90.0), count: 1, fold: false, sidebar: false, grid: false },
+                GroupSecGeo { group_idx: 2, name: "G3".into(), header: R::new(10.0, 312.0, 380.0, 30.0), body: R::new(10.0, 342.0, 380.0, 34.0), count: 0, fold: false, sidebar: false, grid: false },
             ],
             cells: vec![
                 GroupCellGeo { group: "G1".into(), idx: 0, target: a.target.clone(), rect: R::new(10.0, 90.0, 100.0, 90.0), rows: false, ic: 48.0 },
@@ -1942,9 +2291,9 @@ mod tests {
         let side_geo = AppsGeo {
             viewport: R::new(170.0, 50.0, 400.0, 400.0),
             groups: vec![
-                GroupSecGeo { group_idx: 0, name: "G1".into(), header: R::new(12.0, 120.0, 140.0, 30.0), body: R::new(0.0, 0.0, 0.0, 0.0), count: 2, fold: false, sidebar: true },
-                GroupSecGeo { group_idx: 1, name: "G2".into(), header: R::new(12.0, 154.0, 140.0, 30.0), body: R::new(0.0, 0.0, 0.0, 0.0), count: 1, fold: false, sidebar: true },
-                GroupSecGeo { group_idx: 2, name: "G3".into(), header: R::new(12.0, 188.0, 140.0, 30.0), body: R::new(0.0, 0.0, 0.0, 0.0), count: 0, fold: false, sidebar: true },
+                GroupSecGeo { group_idx: 0, name: "G1".into(), header: R::new(12.0, 120.0, 140.0, 30.0), body: R::new(0.0, 0.0, 0.0, 0.0), count: 2, fold: false, sidebar: true, grid: false },
+                GroupSecGeo { group_idx: 1, name: "G2".into(), header: R::new(12.0, 154.0, 140.0, 30.0), body: R::new(0.0, 0.0, 0.0, 0.0), count: 1, fold: false, sidebar: true, grid: false },
+                GroupSecGeo { group_idx: 2, name: "G3".into(), header: R::new(12.0, 188.0, 140.0, 30.0), body: R::new(0.0, 0.0, 0.0, 0.0), count: 0, fold: false, sidebar: true, grid: false },
             ],
             cells: vec![],
             nav: vec![],
@@ -1956,6 +2305,24 @@ mod tests {
         assert!(matches!(compute_apps_drop(&drag_g1, (60.0, 228.0), &side_geo, &groups), AppsDrop::GroupAt { idx: 2, sidebar: true, .. }));
         assert_eq!(compute_apps_drop(&drag_g1, (60.0, 450.0), &side_geo, &groups), AppsDrop::None);
         assert_eq!(compute_apps_drop(&drag_g3, (60.0, 40.0), &side_geo, &groups), AppsDrop::None);
+
+        // Win11 文件夹卡片网格拖拽重排：横排 G1 | G2 | G3
+        let grid_geo = AppsGeo {
+            viewport: R::new(0.0, 50.0, 400.0, 300.0),
+            groups: vec![
+                GroupSecGeo { group_idx: 0, name: "G1".into(), header: R::new(20.0, 80.0, 100.0, 100.0), body: R::new(20.0, 80.0, 100.0, 100.0), count: 2, fold: false, sidebar: false, grid: true },
+                GroupSecGeo { group_idx: 1, name: "G2".into(), header: R::new(130.0, 80.0, 100.0, 100.0), body: R::new(130.0, 80.0, 100.0, 100.0), count: 1, fold: false, sidebar: false, grid: true },
+                GroupSecGeo { group_idx: 2, name: "G3".into(), header: R::new(240.0, 80.0, 100.0, 100.0), body: R::new(240.0, 80.0, 100.0, 100.0), count: 0, fold: false, sidebar: false, grid: true },
+            ],
+            cells: vec![],
+            nav: vec![],
+            tip: None,
+            own_tab: true,
+        };
+        assert!(matches!(compute_apps_drop(&drag_g1, (320.0, 130.0), &grid_geo, &groups), AppsDrop::GroupAt { idx: 2, sidebar: false, .. }));
+        assert!(matches!(compute_apps_drop(&drag_g3, (40.0, 130.0), &grid_geo, &groups), AppsDrop::GroupAt { idx: 0, sidebar: false, .. }));
+        assert_eq!(compute_apps_drop(&drag_g1, (140.0, 130.0), &grid_geo, &groups), AppsDrop::None);
+        assert_eq!(compute_apps_drop(&drag_g1, (500.0, 130.0), &grid_geo, &groups), AppsDrop::None);
 
         // 方向键导航：第一行第 1 个 → 右到第 2 个 → 下到第二行最近的 C → 上回到 A
         assert_eq!(nav_step(&geo.nav, 0, VK_DOWN.0, false), Some(1));

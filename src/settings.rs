@@ -1224,10 +1224,119 @@ impl App {
         }
         r.pick(t!("set.apps.fx"), "apps_fx", &[t!("set.fx.zoom"), t!("set.fx.lift"), t!("set.fx.bounce"), t!("set.fx.light")]);
         r.pick(t!("set.apps.tab"), "apps_tab", &[t!("apps.tab.often"), t!("apps.tab.all"), t!("apps.tab.letter"), t!("apps.tab.kind"), t!("apps.tab.group")]);
+        r.pick(t!("set.apps.group_view"), "apps_group_view", &[t!("group.view.short.folder"), t!("group.view.short.list")]);
+        if self.cfg.apps_group_view == 0 {
+            r.slide(t!("set.icon.size"), "group_icon", px);
+            r.slide(t!("set.icon.gap"), "group_gap", px);
+            r.slide(t!("set.radius"), "group_radius", pc);
+            r.slide(t!("set.group.alpha"), "group_alpha", pc);
+            self.folder_preview(r);
+        }
         r.flip(t!("set.apps.tools"), "apps_tools");
         r.flip(t!("set.apps.junk"), "apps_junk");
         if !self.cfg.hidden.is_empty() { let fg = r.g.fg(); r.btns(vec![(&t!("set.apps.unhide", self.cfg.hidden.len()), fg, Act::AppsUnhide)]); }
         r.note(t!("set.apps.note"));
+    }
+
+    /// 文件夹展开面板的实时效果预览：拖动图标大小、间距、圆角、背景透明度滑块时逐帧同步展示
+    fn folder_preview(&self, r: &mut Rows) {
+        r.row();
+        r.seen(t!("set.group.preview"), "");
+        let g = r.g;
+        let top_y = r.y;
+        let left = r.x();
+        let width = r.e() - left;
+        let box_h = 204.0;
+        let total_h = box_h + 44.0;
+        if !g.dry.get() && top_y < r.bot && top_y + total_h > r.top {
+            let meta = format!("{:.0}px · {:.0}px · {:.0}% · {:.0}%", self.cfg.group_icon, self.cfg.group_gap, self.cfg.group_radius * 100.0, self.cfg.group_alpha * 100.0);
+            g.text(t!("set.group.preview"), R::new(left, top_y + 6.0, 200.0, 22.0), 12.5, false, Al::L, g.fg2());
+            g.text(&meta, R::new(left + 120.0, top_y + 6.0, width - 120.0, 22.0), 11.5, false, Al::R, g.fg2());
+
+            let b = R::new(left, top_y + 32.0, width, box_h);
+            // 柔和桌面背景底纹，方便直观看清背景透明度变化
+            if g.dark {
+                g.wash(b, 12.0, &[0x182548, 0x243A73, 0x3B4C86, 0x263159].map(|c| rgba(c, 1.0)));
+            } else {
+                g.wash(b, 12.0, &[0x7AAAF4, 0x9AC5F8, 0xC6DEF9, 0xE7C9EC].map(|c| rgba(c, 1.0)));
+            }
+            g.clip(Some(b));
+            g.circle(b.x + b.w * 0.20, b.y + b.h * 0.28, 52.0, rgba(0xFF9EC4, if g.dark { 0.28 } else { 0.48 }));
+            g.circle(b.x + b.w * 0.80, b.y + b.h * 0.72, 58.0, rgba(0x7FE3D6, if g.dark { 0.24 } else { 0.50 }));
+            g.circle(b.x + b.w * 0.52, b.y + b.h * 0.88, 44.0, rgba(0xFFD68A, if g.dark { 0.22 } else { 0.44 }));
+
+            // 按比例模拟 draw_folder_overlay 的真实展开面板效果
+            let scale = 0.68f32;
+            let fic = self.cfg.group_icon * scale;
+            let gap = self.cfg.group_gap * scale;
+            let ga = self.cfg.group_alpha;
+            let crad = self.cfg.group_radius * 28.0 * scale;
+
+            let samples: [(&str, u32, u32); 5] = [
+                ("AI", 0xE99A, 0x7A5AF8),
+                ("Chat", 0xE8BD, 0x30B94D),
+                ("Web", 0xE774, 0x0A84FF),
+                ("Code", 0xE943, 0x5E5CE6),
+                ("Media", 0xE8B2, 0xFF375F),
+            ];
+            let show_names = self.cfg.apps_names;
+            let cell_w = (fic + if show_names { 24.0 } else { 12.0 }).max(46.0);
+            let cell_h = if show_names { fic + 28.0 } else { fic + 14.0 };
+            let max_cw = (b.w - 32.0).max(200.0);
+            let max_cols = (((max_cw - 28.0) + gap) / (cell_w + gap)).floor().clamp(2.0, 5.0) as usize;
+            let fcols = samples.len().min(max_cols);
+            let grid_w = fcols as f32 * cell_w + fcols.saturating_sub(1) as f32 * gap;
+            let cw_card = (grid_w + 30.0).clamp(220.0f32.min(max_cw), max_cw);
+            let rows_n = samples.len().div_ceil(fcols).min(2);
+            let head_h = 34.0;
+            let content_h = rows_n as f32 * cell_h + rows_n.saturating_sub(1) as f32 * gap + 14.0;
+            let ch_card = (head_h + content_h + 10.0).clamp(112.0, b.h - 20.0);
+            let card = R::new(b.x + (b.w - cw_card) / 2.0, b.y + (b.h - ch_card) / 2.0, cw_card, ch_card);
+
+            if ga > 0.04 {
+                for (d, dy, a) in [(7.0, 3.0, 0.025), (3.5, 2.0, 0.038), (1.2, 0.8, 0.05)] {
+                    g.fill(R::new(card.x - d, card.y - d + dy, card.w + 2.0 * d, card.h + 2.0 * d), crad + d, rgba(0, a * ga));
+                }
+            }
+            if ga > 0.005 {
+                let fill_c = if g.dark { rgba(0x28282E, ga * 0.94) } else { rgba(0xFFFFFF, ga * 0.94) };
+                g.fill(card, crad, fill_c);
+                let bd_c = if g.dark { rgba(0xFFFFFF, 0.16 * ga.max(0.25)) } else { rgba(0x000000, 0.08 * ga.max(0.25)) };
+                g.stroke(card.inset(0.5), crad, bd_c, 0.8);
+            }
+
+            // 预览卡片顶栏
+            let gname = self.cfg.groups.first().map(|x| x.name.as_str()).unwrap_or("AI");
+            let tw = g.width(gname, 12.0, true).min(card.w * 0.45);
+            g.text(gname, R::new(card.x + 14.0, card.y + 6.0, tw + 2.0, 22.0), 12.0, true, Al::L, g.fg());
+            g.text("5", R::new(card.x + 14.0 + tw + 6.0, card.y + 7.0, 18.0, 20.0), 10.0, false, Al::L, g.fg2());
+            for (idx, glyph) in [(0, 0xE711), (1, 0xE712), (2, 0xE8CB), (3, 0xE710)] {
+                g.glyph(glyph, R::new(card.x + card.w - 28.0 - idx as f32 * 20.0, card.y + 8.0, 18.0, 18.0), 9.0, g.fg2());
+            }
+            g.fill(R::new(card.x + 12.0, card.y + head_h, card.w - 24.0, 0.6), 0.0, g.line());
+
+            // 预览卡片内图标网格
+            let body = R::new(card.x + 8.0, card.y + head_h + 4.0, card.w - 16.0, (card.h - head_h - 10.0).max(20.0));
+            g.clip(Some(body));
+            let gx0 = body.x + ((body.w - grid_w) / 2.0).max(0.0);
+            let gy0 = body.y + 4.0;
+            for (i, (label, glyph, tint)) in samples.iter().enumerate() {
+                let rx = gx0 + (i % fcols) as f32 * (cell_w + gap);
+                let ry = gy0 + (i / fcols) as f32 * (cell_h + gap);
+                let iq = R::new(rx + (cell_w - fic) / 2.0, ry + 4.0, fic, fic);
+                let irad = (fic * 0.24).min(14.0);
+                g.fill(iq, irad, rgba(*tint, 1.0));
+                g.fill(R::new(iq.x, iq.y, iq.w, iq.h * 0.48), irad, rgba(0xFFFFFF, 0.14));
+                g.glyph(*glyph, iq, (fic * 0.46).max(11.0), rgba(0xFFFFFF, 1.0));
+                if show_names {
+                    g.text(label, R::new(rx + 2.0, ry + fic + 8.0, cell_w - 4.0, 16.0), 9.5, false, Al::C, g.fg());
+                }
+            }
+            g.clip(None);
+            g.clip(None);
+            g.stroke(b.inset(0.5), 12.0, g.line(), 0.8);
+        }
+        r.y += total_h;
     }
 
     fn tab_note(&self, r: &mut Rows) {

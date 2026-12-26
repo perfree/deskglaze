@@ -136,11 +136,12 @@ opts! {
         bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
         panel_alpha = 0.80, 0.0, 1.0; panel_radius = 0.0, 0.0, 32.0;
         apps_alpha = 0.80, 0.0, 1.0; apps_radius = 0.0, 0.0, 40.0; apps_w = 760.0, 480.0, 1600.0; apps_h = 540.0, 360.0, 1200.0; apps_icon = 52.0, 32.0, 80.0;
+        group_icon = 48.0, 32.0, 80.0; group_gap = 12.0, 0.0, 36.0; group_radius = 0.45, 0.0, 1.0; group_alpha = 0.82, 0.0, 1.0;
         edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0;
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
@@ -874,6 +875,17 @@ mod tests {
         assert!(c.groups[0].items.is_empty());
         assert_eq!(c.groups[1].items, ["only"]);
         assert_eq!(Config::parse(&c.text()).groups, c.groups);
+
+        // 分组显示样式与文件夹外观参数往返
+        assert_eq!(c.apps_group_view, 0);
+        c.apps_group_view = 1;
+        c.group_icon = 56.0;
+        c.group_gap = 16.0;
+        c.group_radius = 0.6;
+        c.group_alpha = 0.5;
+        let parsed = Config::parse(&c.text());
+        assert_eq!((parsed.apps_group_view, parsed.group_icon, parsed.group_gap, parsed.group_radius, parsed.group_alpha), (1, 56.0, 16.0, 0.6, 0.5));
+        assert_eq!(Config::parse("apps_group_view=9").apps_group_view, 0);
     }
 
     #[test]
