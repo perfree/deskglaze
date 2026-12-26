@@ -33,6 +33,12 @@ const ARCH: (&str, [u8; 2]) = if cfg!(target_arch = "aarch64") { ("arm64", [0x64
 /// 自己横幅的编号：点了就下载 / 只打开设置。系统通知的编号从小往上排，不会撞上
 pub const NOTE_GET: u32 = u32::MAX;
 pub const NOTE_SEE: u32 = u32::MAX - 1;
+/// 管理员助手是旧版本。MAX - 2 是插件的提醒（notify::PLUG）
+pub const NOTE_HELP: u32 = u32::MAX - 3;
+/// 是不是我们自己的横幅
+pub fn own_note(id: u32) -> bool { matches!(id, NOTE_GET | NOTE_SEE | NOTE_HELP) }
+/// 助手的提醒：每天最多一次，同一个助手版本一共提醒几天
+const HELP_DAYS: u32 = 3;
 /// 这个版本自带的其他文件。磁盘上的与它一字不差（主人没改过）才会随更新替换
 const KNOWN: [(&str, &[u8]); 2] = [("LICENSE", include_bytes!("../LICENSE")), ("恢复系统任务栏.cmd", include_bytes!("../dist/恢复系统任务栏.cmd"))];
 
@@ -128,6 +134,16 @@ fn last() -> u64 { recall("last").and_then(|v| v.parse().ok()).unwrap_or(0) }
 /// 提醒过的记号：版本加当地日期。换了版本或过了零点就对不上，会再提醒
 fn mark(tag: &str, t: &SYSTEMTIME) -> String { format!("{tag} {:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay) }
 fn today(tag: &str) -> String { mark(tag, &unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }) }
+
+/// 要不要提醒更新助手。old 是上次的记录「助手版本 已提醒天数 日期」，要提醒时返回新的记录
+fn nudge(old: Option<&str>, ver: &str, day: &str) -> Option<String> {
+    let v: Vec<&str> = old.unwrap_or("").split(' ').collect();
+    let n = match v[..] {
+        [o, n, d] if o == ver => { if d == day { return None; } n.parse().unwrap_or(0) }
+        _ => 0,
+    };
+    (n < HELP_DAYS).then(|| format!("{ver} {} {day}", n + 1))
+}
 
 /// 后台执行，结束后通知界面；线程起不来就回到 back
 fn go(ui: isize, back: Stage, f: impl FnOnce() + Send + 'static) {
@@ -551,25 +567,37 @@ impl App {
     pub fn update_note(&mut self) {
         self.draw_prefs();
         let open = self.prefs.as_ref().is_some_and(|p| !p.min);
-        let n = {
+        let found = {
             let mut u = UP.lock().unwrap();
             if open { u.say = None; }
             if !self.cfg.own_toasts || self.cfg.dnd || self.full { return; }
-            if let Some((t, b)) = u.say.take() { (NOTE_SEE, t, b) } else {
+            if let Some((t, b)) = u.say.take() { Some((NOTE_SEE, t, b)) } else {
                 // 关了自动检查就不主动提醒，手动查到的在设置页里看
-                let Some(r) = u.rel.as_ref().filter(|r| self.cfg.update && u.stage == Stage::Idle && recall("seen") != Some(today(&r.tag))) else { return };
-                // 同一个版本一天只提醒一次
-                keep("seen", &today(&r.tag));
-                let ok = r.file.is_some();
-                (if ok { NOTE_GET } else { NOTE_SEE }, t!("update.found", show(r.ver)), if ok { t!("update.found.go") } else { t!("update.view") }.into())
+                u.rel.as_ref().filter(|r| self.cfg.update && u.stage == Stage::Idle && recall("seen") != Some(today(&r.tag))).map(|r| {
+                    // 同一个版本一天只提醒一次
+                    keep("seen", &today(&r.tag));
+                    let ok = r.file.is_some();
+                    (if ok { NOTE_GET } else { NOTE_SEE }, t!("update.found", show(r.ver)), if ok { t!("update.found.go") } else { t!("update.view") }.into())
+                })
             }
         };
+        let Some(n) = found.or_else(|| self.helper_note()) else { return };
         crate::notify::FRESH.lock().unwrap().push(crate::notify::Note { id: n.0, app: "DeskGlaze".into(), aumid: String::new(), title: n.1, body: n.2, time: 0 });
         self.next_toast();
     }
-    /// 点了自己的横幅：打开设置里的「更新」，需要时开始下载
+    /// 主程序更新后管理员助手还是旧的，替换它要过一次 UAC，不能悄悄做，只能提醒
+    fn helper_note(&self) -> Option<(u32, String, String)> {
+        if !self.cfg.admin || !crate::admin::stale() { return None; }
+        keep("helper", &nudge(recall("helper").as_deref(), &crate::admin::ver(), today("").trim())?);
+        Some((NOTE_HELP, t!("update.helper").into(), t!("update.helper.go").into()))
+    }
+    /// 点了自己的横幅：打开设置里的「更新」，需要时开始下载；助手的直接去更新
     pub fn update_open(&mut self, id: u32) {
         self.close_pop();
+        if id == NOTE_HELP {
+            if let Ok(me) = std::env::current_exe() { crate::tasks::launch(&me.to_string_lossy(), "--admin-update"); }
+            return;
+        }
         self.open_prefs();
         self.in_prefs(|a| a.setting(Act::Tab(crate::settings::UPDATE)));
         if id == NOTE_GET { self.update_do(1, true); }
@@ -600,6 +628,19 @@ mod tests {
         assert!(ver("0.10.0") > ver("0.9.9") && ver("1.0.0") > ver("0.99.99") && ver("0.1.0") == Some((0, 1, 0)));
         for s in ["", "1", "1.2", "1.2.3.4", "1.2.x", "1.2.-3", "1.2.3-beta", "+1.2.3", "1..3", "1.2.9999999"] { assert_eq!(ver(s), None, "{s}"); }
         assert!(mine() < (1000, 0, 0), "Cargo.toml 的版本号要能解析");
+    }
+    #[test]
+    fn helper_nudge() {
+        assert!(own_note(NOTE_HELP) && !own_note(crate::notify::PLUG), "不能和插件的提醒撞编号");
+        let a = nudge(None, "3", "2026-12-27").unwrap();
+        assert_eq!(a, "3 1 2026-12-27");
+        assert_eq!(nudge(Some(&a), "3", "2026-12-27"), None, "同一天不再提醒");
+        let b = nudge(Some(&a), "3", "2026-12-28").unwrap();
+        let c = nudge(Some(&b), "3", "2026-12-30").unwrap();
+        assert_eq!(c, "3 3 2026-12-30");
+        assert_eq!(nudge(Some(&c), "3", "2026-12-31"), None, "提醒够了就不再打扰");
+        assert_eq!(nudge(Some(&c), "4", "2026-12-30").as_deref(), Some("4 1 2026-12-30"), "助手又有新版本，重新提醒");
+        assert!(nudge(Some("乱写的"), "3", "2026-12-27").is_some());
     }
     #[test]
     fn once_a_day() {

@@ -1893,7 +1893,7 @@ impl App {
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
             NOTE_ADMIN => if self.cfg.admin { self.flip("admin"); },
-            NOTE_HELPER => { admin::keys_again(); fx::helper_back(); }
+            NOTE_HELPER => { admin::keys_again(); fx::helper_back(); self.draw_prefs(); }
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
                 for (k, f) in v { if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }

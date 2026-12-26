@@ -2078,8 +2078,8 @@ impl App {
             Act::Bug(k) => { crate::feedback::act(*k, &self.cfg); return self.draw_pop(); }
             Act::Update(k) => return self.update_do(*k, true),
             // 自己的更新横幅，不在系统的通知列表里
-            Act::NoteOpen(i, _) if *i >= crate::update::NOTE_SEE => return self.update_open(*i),
-            Act::NoteDel(i) if *i >= crate::update::NOTE_SEE => return,
+            Act::NoteOpen(i, _) if crate::update::own_note(*i) => return self.update_open(*i),
+            Act::NoteDel(i) if crate::update::own_note(*i) => return,
             Act::PlugPage(_) if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { self.close_pop(); self.open_prefs(); return self.in_prefs(|s| s.setting(a)); }
             Act::Ui(x) => { let x = x.clone(); return self.panel_act(&x); }
             Act::PlugCtl(id) => {

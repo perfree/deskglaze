@@ -25,7 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 原有消息的含义变了就改这个类名，避免和已安装的旧助手混用
 const CLASS: PCWSTR = w!("DeskGlazeAdmin1");
-/// 只是多了操作时改这个（窗口标题）：旧助手照常用，不认识的操作它会忽略，界面上提示更新
+/// 只是多了操作、或助手一侧的行为有变化时改这个（窗口标题）：旧助手照常用，不认识的操作它会忽略。
+/// 助手不会自己更新，改了这里，老用户升级后才会收到提醒
 const VER: PCWSTR = w!("3");
 const WM_DO: u32 = WM_APP + 1;
 const EXE: &str = "deskglaze-admin.exe";
@@ -66,6 +67,7 @@ pub fn calm(h: isize, on: bool) -> bool {
 pub fn keys(on: bool) { if KEYS.swap(on, SeqCst) || on { keys_again(); } }
 /// 助手刚启动，把要不要接管告诉它
 pub fn keys_again() { send(if KEYS.load(SeqCst) { Op::Keys } else { Op::NoKeys }, 0); }
+pub fn ver() -> String { unsafe { VER.to_string() }.unwrap_or_default() }
 /// 正在运行的助手是旧版本，有些操作它不会
 pub fn stale() -> bool { find().is_some() && unsafe { FindWindowW(CLASS, VER) }.is_err() }
 
@@ -298,7 +300,8 @@ mod tests {
     #[test]
     fn ops() {
         for o in [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close, Op::Keys, Op::NoKeys, Op::Calm, Op::Uncalm] { assert_eq!(Op::from(o as usize), Some(o)); }
-        assert_eq!(Op::from(9), None);
+        // 加了操作就要改 VER，再改这里：不改的话老用户的助手一直是旧的，也没有提醒
+        assert_eq!((Op::from(9), ver().as_str()), (None, "3"));
         assert_eq!(Op::from(usize::MAX), None);
     }
     #[test]
