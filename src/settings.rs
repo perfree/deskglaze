@@ -1484,7 +1484,7 @@ impl App {
         let (state, btns, news) = u.view();
         let (fg, hot) = (r.g.fg(), r.g.accent);
         r.switch(t!("set.update.auto"), t!("set.update.sub"), self.cfg.update, Act::Toggle("update"));
-        r.end();
+        r.note(t!("set.proxy.where"));
         for t in &state { r.note(t); }
         r.btns(btns.iter().map(|b| (b.0.as_str(), if b.1 { hot } else { fg }, b.2.clone())).collect());
         for t in news { r.note(&format!("· {t}")); }
@@ -1876,6 +1876,14 @@ impl App {
             2 => t!("set.source.cdn"),
             _ => t!("set.source.auto"),
         });
+        let mode = match self.cfg.val(store::PAGE, "proxy") { Some("1") => 1, Some("2") => 2, _ => 0 };
+        r.seg(t!("set.proxy"), r.l(), &[t!("set.proxy.system"), t!("set.proxy.direct"), t!("source.custom")], Some(mode), |i| Act::PlugSet("proxy".into(), i.to_string()));
+        if mode == 2 {
+            let addr = self.cfg.val(store::PAGE, "proxy_url").unwrap_or("");
+            r.field(t!("set.proxy.url"), addr, p.focus.as_deref() == Some("proxy_url"), Act::PlugFocus("proxy_url".into()));
+            if !store::valid_proxy(addr.trim()) { r.note(t!("set.proxy.invalid")); }
+        }
+        r.note(t!("set.proxy.scope"));
         if !s.err.is_empty() { r.note(&s.err); }
         if s.late && !s.loading && s.err.is_empty() { r.note(t!("set.store.late")); }
         if s.list.is_empty() { r.note(if s.loading { t!("set.store.loading") } else if s.err.is_empty() { t!("set.store.empty") } else { "" }); }
@@ -2206,6 +2214,7 @@ impl App {
                 .and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.as_str())).unwrap_or_default().into()
         });
         f(&mut v);
+        if id == crate::store::PAGE && k == "proxy_url" && v.contains('@') { return; }
         let v = v.chars().filter(|c| !c.is_control()).take(300).collect();
         if id == crate::store::PAGE { self.cfg.put(&id, &k, v); }
         else if let Some(p) = self.prefs_mut() { p.draft = Some(v); }

@@ -87,6 +87,8 @@ menu=Task Manager | open=taskmgr.exe
 
 The program itself ships without plugins. The dynamic island, weather, lunar calendar, to-do list, network speed, system monitor, now playing, lyrics, quick links, Dock clock and more are available under Settings → Plugins → Plugin store, with one-click install and update. Any plugin that shows network speed lets you pick the network adapter on its settings page; by default it follows the one you are online with. The list comes live from the [plugin repository](https://github.com/perfree/deskglaze-plugins). If GitHub is slow, switch to jsDelivr, a proxy or your own proxy address; every file is checked against its SHA-256 and rejected if it does not match.
 
+**Plugin store → Download proxy** follows Windows proxy settings (including PAC) by default. Choose Direct or enter an HTTP or HTTPS proxy such as `http://127.0.0.1:8080` without credentials. This only affects DeskGlaze update checks and downloads, the store catalog and images, and plugin installation and updates. It does not change system settings or requests made by running plugins.
+
 Plugins can also have their own panels: a script prints a few lines describing titles, lists, charts, buttons and a text box, and the app lays them out in the current theme.
 
 Plugins can also show up in the dynamic island while something is going on, such as a running pomodoro timer. Expand it to use the buttons right there; you choose which plugins may appear and which comes first. This needs the “Dynamic island” plugin turned on.

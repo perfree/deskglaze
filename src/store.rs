@@ -178,12 +178,61 @@ pub fn mirrors(src: usize, own: &str) -> Vec<String> {
         _ => FAST.map(String::from).to_vec(),
     }
 }
+// 只给更新和商店的 curl 指定代理，不修改进程环境或插件的网络请求。
+#[derive(Clone)]
+enum Proxy { System, Direct, Custom(String) }
+static PROXY: Mutex<Proxy> = Mutex::new(Proxy::System);
+
+pub(crate) fn configure_proxy(cfg: &crate::config::Config) {
+    *PROXY.lock().unwrap() = match cfg.val(PAGE, "proxy") {
+        Some("1") => Proxy::Direct,
+        Some("2") => Proxy::Custom(cfg.val(PAGE, "proxy_url").unwrap_or_default().trim().into()),
+        _ => Proxy::System,
+    };
+}
+
+// 地址要拼进命令行，拒绝凭据、路径、引号和其他额外参数。
+pub(crate) fn valid_proxy(url: &str) -> bool {
+    let Some(addr) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) else { return false };
+    let Some((host, port)) = addr.trim_end_matches('/').rsplit_once(':') else { return false };
+    port.parse::<u16>().is_ok_and(|p| p != 0) && !host.is_empty() &&
+        (host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) ||
+        host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok()))
+}
+
+// Windows 根据目标 URL 处理 PAC 和绕过规则。仅在下载线程等待，不阻塞界面。
+fn system_proxy(url: &str) -> windows::core::Result<Option<String>> {
+    use windows::{Foundation::Uri, Networking::Connectivity::NetworkInformation};
+    let uri = Uri::CreateUri(&url.into())?;
+    let config = NetworkInformation::GetProxyConfigurationAsync(&uri)?.join()?;
+    let proxies = config.ProxyUris()?;
+    if proxies.Size()? == 0 { return Ok(None); }
+    let proxy = proxies.GetAt(0)?;
+    Ok(Some(format!("{}://{}:{}", proxy.SchemeName()?, proxy.Host()?, proxy.Port()?)))
+}
+
+impl Proxy {
+    fn args(&self, url: &str) -> Option<String> {
+        let via = |addr: &str| valid_proxy(addr).then(|| format!(" --noproxy \"\" --proxy \"{addr}\""));
+        match self {
+            Self::Direct => Some(" --noproxy *".into()),
+            Self::Custom(addr) => via(addr),
+            Self::System => match system_proxy(url) {
+                Ok(Some(addr)) => via(&addr),
+                // 没设置系统代理或系统查询失败时，仍支持 curl 原有的环境变量。
+                _ => Some(String::new()),
+            },
+        }
+    }
+}
+
 /// 返回内容和它来自第几个地址
 fn fetch(v: &[String], dir: &Path, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { load(v, dir, 0, good) }
 /// size 是文件多大：大的多给些时间，按每秒 32 KB 算；连不上、卡住不动的仍然很快换下一个地址
 fn load(v: &[String], dir: &Path, size: usize, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { grab(v, dir, BIG, 7 + (size >> 15) as u32, "application/vnd.github.raw", good) }
 /// max 是大小上限，secs 是每个地址最多用的秒数，kind 是想要的内容类型
 pub fn grab(v: &[String], dir: &Path, max: usize, secs: u32, kind: &str, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> {
+    let proxy = PROXY.lock().unwrap().clone();
     let mut bad = false;
     for (i, u) in v.iter().enumerate() {
         // 自检：模拟连不上某些地址
@@ -191,7 +240,8 @@ pub fn grab(v: &[String], dir: &Path, max: usize, secs: u32, kind: &str, good: i
         if std::env::var("DESKGLAZE_BLOCK").is_ok_and(|b| u.contains(&b)) { continue; }
         let _ = std::fs::remove_file(dir.join("download"));
         // 只允许 https，跳转后也一样
-        let r = crate::plugin::exec(&format!("curl.exe -sfL --proto =https --proto-redir =https --connect-timeout 4 --max-time {secs} --speed-limit 4096 --speed-time 12 --max-filesize {max} -H \"Accept: {kind}\" -o download \"{u}\""), dir, secs + 13, 64);
+        let Some(route) = proxy.args(u) else { return Err(t!("set.proxy.invalid").into()) };
+        let r = crate::plugin::exec(&format!("curl.exe -sfL{route} --proto =https --proto-redir =https --connect-timeout 4 --max-time {secs} --speed-limit 4096 --speed-time 12 --max-filesize {max} -H \"Accept: {kind}\" -o download \"{u}\""), dir, secs + 13, 64);
         if r.is_err() { continue; }
         match std::fs::read(dir.join("download")) { Ok(b) if good(&b) => { let _ = std::fs::remove_file(dir.join("download")); return Ok((b, i)); } _ => bad = true }
     }
@@ -252,8 +302,19 @@ fn pics(mut left: Vec<Want>) {
         if v.is_empty() { break; }
         #[cfg(feature = "shot")]
         if let Ok(b) = std::env::var("DESKGLAZE_BLOCK") { if v.iter().any(|x| x.0.contains(&b)) { std::thread::sleep(Duration::from_millis(400)); continue; } }
-        let to: String = v.iter().map(|(u, f)| format!(" -o {}.part \"{u}\"", f.sha)).collect();
-        let _ = crate::plugin::exec(&format!("curl.exe -sfL -Z --parallel-max 6 --proto =https --proto-redir =https --connect-timeout 4 --max-time 12 --max-filesize {BIG}{to}"), &d, 20, 96);
+        // 同一批图片也可能命中不同的 PAC 规则。--next 会重置每个传输的局部参数。
+        let proxy = PROXY.lock().unwrap().clone();
+        let mut cmd = String::from("curl.exe -Z --parallel-max 6");
+        let mut first = true;
+        for (u, f) in &v {
+            use std::fmt::Write;
+            let Some(route) = proxy.args(u) else { continue };
+            if !first { cmd.push_str(" --next"); }
+            first = false;
+            let _ = write!(cmd, " -sfL{route} --proto =https --proto-redir =https --connect-timeout 4 --max-time 12 --max-filesize {BIG} -o {}.part \"{u}\"", f.sha);
+        }
+        if first { break; }
+        let _ = crate::plugin::exec(&cmd, &d, 20, 96);
         for (_, f) in v {
             let p = d.join(format!("{}.part", f.sha));
             if std::fs::read(&p).is_ok_and(|b| b.len() == f.size && sha(&b) == f.sha) { let _ = std::fs::rename(&p, pic(f)); } else { let _ = std::fs::remove_file(&p); }
@@ -432,6 +493,17 @@ mod tests {
         assert!(custom("http://a.example.com").is_none() && custom("https://a.com/\" -o x").is_none() && custom("").is_none());
         assert_eq!(custom(" https://a.example.com/gh ").as_deref(), Some("https://a.example.com/gh/"));
         assert!(!remove("..") && !remove("") && !remove("a/b") && !remove("c:"));
+    }
+    #[test]
+    fn download_proxy() {
+        let url = "https://example.org/index.txt";
+        assert_eq!(Proxy::Direct.args(url).unwrap(), " --noproxy *");
+        for addr in ["http://localhost:3128", "https://10.1.2.3:8443", "http://[::1]:8080"] {
+            assert_eq!(Proxy::Custom(addr.into()).args(url).unwrap(), format!(" --noproxy \"\" --proxy \"{addr}\""));
+        }
+        for addr in ["", "http://:80", "http://user:pass@localhost:80", "http://host:0", "http://host:65536", "http://host:80/path", "http://host:80\" -k \"x:80", "file:///a:80"] {
+            assert!(Proxy::Custom(addr.into()).args(url).is_none());
+        }
     }
     #[test]
     fn sources() {

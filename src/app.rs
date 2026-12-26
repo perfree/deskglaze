@@ -512,6 +512,7 @@ impl App {
         cfg.dress(plugins.looks(&cfg.plugins));
         let mut g = Gfx::new()?;
         look(&mut g, &cfg, ctl);
+        crate::store::configure_proxy(&cfg);
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
@@ -781,6 +782,7 @@ impl App {
         let glass = (self.g.has_glass(), crate::lens::on());
         let (tone, ui) = (crate::tile::LOOK.load(SeqCst), view::ui());
         look(&mut self.g, &self.cfg, self.ctl);
+        crate::store::configure_proxy(&self.cfg);
         if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
         self.corner_arm();
         let n = self.cfg.clone();
