@@ -1877,7 +1877,8 @@ impl App {
             _ => t!("set.source.auto"),
         });
         let mode = match self.cfg.val(store::PAGE, "proxy") { Some("1") => 1, Some("2") => 2, _ => 0 };
-        r.seg(t!("set.proxy"), r.l(), &[t!("set.proxy.system"), t!("set.proxy.direct"), t!("source.custom")], Some(mode), |i| Act::PlugSet("proxy".into(), i.to_string()));
+        r.seg(t!("set.proxy"), r.l(), &[t!("source.auto"), t!("set.proxy.direct"), t!("source.custom")], Some(mode), |i| Act::PlugSet("proxy".into(), i.to_string()));
+        if mode == 0 { r.note(t!("set.proxy.auto")); }
         if mode == 2 {
             let addr = self.cfg.val(store::PAGE, "proxy_url").unwrap_or("");
             r.field(t!("set.proxy.url"), addr, p.focus.as_deref() == Some("proxy_url"), Act::PlugFocus("proxy_url".into()));
