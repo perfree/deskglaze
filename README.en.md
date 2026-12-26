@@ -89,6 +89,8 @@ The program itself ships without plugins. The dynamic island, weather, lunar cal
 
 **Plugin store → Download proxy** follows Windows proxy settings (including PAC) by default. Choose Direct or enter an HTTP or HTTPS proxy such as `http://127.0.0.1:8080` without credentials. This only affects DeskGlaze update checks and downloads, the store catalog and images, and plugin installation and updates. It does not change system settings or requests made by running plugins.
 
+Use only trusted proxies. Update checksums come from `api.github.com` over verified HTTPS, never from mirrors. A TLS inspection proxy trusted by Windows can also change the checksum. File integrity checks are not publisher signatures.
+
 Plugins can also have their own panels: a script prints a few lines describing titles, lists, charts, buttons and a text box, and the app lays them out in the current theme.
 
 Plugins can also show up in the dynamic island while something is going on, such as a running pomodoro timer. Expand it to use the buttons right there; you choose which plugins may appear and which comes first. This needs the “Dynamic island” plugin turned on.

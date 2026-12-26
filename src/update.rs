@@ -1,8 +1,8 @@
 //! 在线更新：每小时向 GitHub 问一次最新发布，有新版本时弹横幅，同一个版本一天只弹一次；下载、安装都要主人点了才做。
 //!
 //! 安全约束，修改时务必保持：
-//! - exe 没有代码签名，唯一的凭据是 GitHub 接口给出的 SHA-256。它只认直连 api.github.com 取到的，
-//!   经加速站或别处得知的新版本只能打开发布页，不能自动安装
+//! - exe 没有代码签名，唯一的凭据是 api.github.com 经 HTTPS 提供的 SHA-256。允许使用正向代理，
+//!   信任系统证书链；加速站或别处得知的新版本只能打开发布页，不能自动安装
 //! - 压缩包可以走任意加速源，大小和校验值对不上就丢弃；安装前从同一份内存再核对一次
 //! - 只接受名字、地址都符合约定的文件，只装比当前更新的版本
 //!
@@ -62,7 +62,7 @@ fn link(tag: &str) -> String { format!("https://github.com/{REPO}/releases/downl
 fn page(tag: Option<&str>) -> String { format!("https://github.com/{REPO}/releases{}", tag.map(|t| format!("/tag/{t}")).unwrap_or_default()) }
 fn hex64(s: &str) -> bool { s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) }
 
-/// 解析发布信息。sure：直连 api.github.com 取得的，只有这时才采用其中的校验值
+/// 只有通过 HTTPS 从 api.github.com 取得的发布信息才提供安装校验值，信任系统证书链。
 fn parse(s: &str, sure: bool) -> Option<Rel> {
     let j = JsonObject::Parse(&HSTRING::from(s)).ok()?;
     let text = |o: &JsonObject, k: &str| o.GetNamedString(&HSTRING::from(k)).ok().map(|s| s.to_string());
@@ -85,7 +85,7 @@ fn parse(s: &str, sure: bool) -> Option<Rel> {
     Some(Rel { ver, tag, file, news })
 }
 
-/// 压缩包依次尝试的地址：默认先直连再走加速站；主人选了加速源就先用它
+/// 压缩包依次尝试的地址：默认先用官方源再走加速站；主人选了加速源就先用它
 fn urls(tag: &str, src: usize, own: &str) -> Vec<String> {
     let g = link(tag);
     let mut v: Vec<String> = store::mirrors(src, own).iter().map(|m| format!("{m}{g}")).collect();
@@ -93,7 +93,7 @@ fn urls(tag: &str, src: usize, own: &str) -> Vec<String> {
     v
 }
 
-/// 问最新版本：直连接口，不行再问 github.com 网页，最后经加速站。返回 (发布, 是否来自加速站)
+/// 问最新版本：先问官方接口，不行再问 github.com 网页，最后经加速站。返回 (发布, 是否来自加速站)
 fn latest(src: usize, own: &str) -> Result<(Rel, bool), String> {
     let d = tmp_dir();
     let _ = std::fs::create_dir_all(&d);
