@@ -589,9 +589,7 @@ impl App {
         if !matches!(kind, Kind::Toast(_)) {
             if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.icons.apps_close(); }
             if matches!(self.pop, Some(Popup { kind: Kind::Panel(_), .. })) {
-                self.untimer(T_PANEL_IN);
-                self.panel_in = None;
-                self.panel_nav.borrow_mut().clear();
+                self.panel_forget();
             }
             self.cancel_menu_sub();
             self.pop = None;
@@ -637,7 +635,7 @@ impl App {
         self.timer(T_TRIM, 5000);
         if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); }
         let (apps, front) = (matches!(p.kind, Kind::Apps), unsafe { GetForegroundWindow() } == p.surf.hwnd);
-        if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); self.untimer(T_PANEL_IN); self.panel_in = None; self.panel_nav.borrow_mut().clear(); let isle = self.live_pics(); self.icons.drop_pics(self.prefs.is_some(), &isle); }
+        if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); self.panel_forget(); let isle = self.live_pics(); self.icons.drop_pics(self.prefs.is_some(), &isle); }
         // 焦点还给原来的应用
         // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
         let to = if matches!(p.kind, Kind::Menu(_)) && self.front() != 0 { self.front() } else if self.is_prefs(p.from) && unsafe { IsWindowVisible(tasks::hw(p.from)) }.as_bool() { p.from } else { self.fg };
@@ -1942,7 +1940,7 @@ impl App {
     }
 
     pub fn pop_key(&mut self, k: u16) {
-        let panel_live = self.panel_input_live().is_some();
+        let (panel_live, stale) = (self.panel_input_live().is_some(), self.panel_stale());
         let Some(p) = &mut self.pop else { return };
         match (VIRTUAL_KEY(k), &p.kind) {
             (VK_RETURN, Kind::Settings) if p.focus.as_deref() == Some(crate::settings::FIND) => { if !p.found.is_empty() { let i = p.sel; self.commit(); self.setting(Act::Jump(i)); } }
@@ -2013,9 +2011,8 @@ impl App {
             }
             (VK_RETURN, Kind::Panel(_)) => {
                 if panel_live {
-                    if p.sel == 0 && self.panel_in.is_some() {
-                        self.panel_input_send_now();
-                        self.draw_pop();
+                    if p.sel == 0 && stale {
+                        if self.panel_in.is_some() { self.panel_input_send_now(); self.draw_pop(); }
                         return;
                     }
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
@@ -2108,6 +2105,7 @@ impl App {
         if matches!(self.pop, Some(Popup { kind: Kind::Wifi, .. })) { return self.wifi_type(c); }
         let typing = self.panel_input().is_some();
         let live_panel = typing && self.panel_input_live().is_some();
+        let stale = live_panel && self.panel_stale();
         if let Some(p) = &mut self.pop {
             if matches!(p.kind, Kind::Apps) {
                 if c == 3 { return; }
@@ -2135,7 +2133,7 @@ impl App {
                     if live_panel {
                         if p.sel_all && !p.query.is_empty() {
                             tasks::copy_text(&p.query);
-                        } else {
+                        } else if p.sel > 0 || !stale {
                             let idx = if p.sel > 0 { p.sel - 1 } else { 0 };
                             let copy = self.panel_nav.borrow().get(idx).map(|n| n.copy.clone()).unwrap_or_default();
                             if !copy.is_empty() { tasks::copy_text(&copy); }

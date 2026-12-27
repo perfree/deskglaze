@@ -346,6 +346,8 @@ pub struct Plugin {
     ui_t: Vec<El>,
     live: Vec<El>,
     ui: Vec<El>,
+    /// 脚本每给一次面板就加一
+    pub ui_rev: u32,
     /// 排队等着执行的面板动作：(动作, 输入框文字)
     acts: VecDeque<(String, String)>,
     acting: bool,
@@ -555,7 +557,7 @@ impl Plugin {
     /// JS 插件改设置时不重新载入：清单重新读，正在显示的东西接着用
     fn keep(&mut self, o: &mut Plugin) {
         macro_rules! same { ($($k:ident)*) => { $(std::mem::swap(&mut self.$k, &mut o.$k);)* } }
-        same!(on bar bar_icon_from_manifest sub menu ctl ui raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next);
+        same!(on bar bar_icon_from_manifest sub menu ctl ui ui_rev raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next);
         if self.bar_icon_from_manifest { self.bar.icon = self.icon; }
     }
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
@@ -656,6 +658,7 @@ impl Plugin {
     fn put_ui(&mut self, u: Vec<El>, now: u64) {
         self.raw_ui = if u.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| t.contains("{left:"))) { u.clone() } else { vec![] };
         self.ui = u;
+        self.ui_rev = self.ui_rev.wrapping_add(1);
         self.count_ui(now);
     }
     /// 上岛或下岛，返回要不要弹一下；isle 是有没有启用灵动岛

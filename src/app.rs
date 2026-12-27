@@ -404,6 +404,9 @@ pub struct App {
     /// 自定义实时面板最近一帧的可导航行与防抖输入
     pub panel_nav: RefCell<Vec<crate::panel::PanelNav>>,
     pub panel_in: Option<(String, String, String)>,
+    /// 最近告诉插件的文字；以及当时面板是第几版，插件给出新的一版之前，列表还是上一次搜索的
+    pub panel_sent: String,
+    pub panel_wait: Option<u32>,
     wheel: i32,
     /// 音乐条：该不该跳、是否还在动、上一帧的时刻，以及灵动岛上的小图层
     dance: bool,
@@ -614,7 +617,7 @@ impl App {
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
-            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
@@ -712,7 +715,7 @@ impl App {
                     let mut hs = std::collections::hash_map::DefaultHasher::new();
                     (i + 1, &h.target, &h.args).hash(&mut hs);
                     let vk = crate::winkey::double_vk(m).0 as u32;
-                    let via_hk = unsafe { RegisterHotKey(Some(self.ctl), i as i32 + 1, MOD_NOREPEAT, vk) }.is_ok();
+                    let via_hk = unsafe { RegisterHotKey(Some(self.ctl), i as i32 + 1, crate::winkey::double_mod(m) | MOD_NOREPEAT, vk) }.is_ok();
                     if !via_hk { log(&format!("双击快捷键未能注册原生热键（将回退为消息投递）: {}", h.keys)); }
                     doubles.push((m, i + 1, via_hk, hs.finish()));
                 }

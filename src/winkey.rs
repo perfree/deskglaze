@@ -15,6 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// 补发的键：0xE8 在 Windows 里未分配；0xE9..=0xEC 属 OEM 保留段，用作双击修饰键触发真实 WM_HOTKEY 以获得前台焦点许可（失败时回退 PostMessageW）
 pub const TAP: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 pub fn double_vk(m: u8) -> VIRTUAL_KEY { VIRTUAL_KEY(0xE9 + m as u16) }
+/// 注册时要带的修饰键：双击 Win 的键是在 Win 还按着时补发的，不写上就对不上；其他的都在松开之后才补发
+pub fn double_mod(m: u8) -> HOT_KEY_MODIFIERS { if m == 3 { MOD_WIN } else { HOT_KEY_MODIFIERS(0) } }
 /// 自己补发的按键带上这个记号，钩子见到就放行
 const MARK: usize = 0x4447_574B;
 /// 双击修饰键的单次按下上限和两次松开最大间隔（毫秒）
@@ -301,6 +303,7 @@ mod tests {
             sync_gen(&mut st, &mut seen, [1, 0, 0, 0]);
             assert!(st[0].up_at.is_none() && st[1].up_at == Some(90) && seen == [1, 0, 0, 0]);
         }
+        assert_eq!([0, 1, 2, 3].map(double_mod), [HOT_KEY_MODIFIERS(0), HOT_KEY_MODIFIERS(0), HOT_KEY_MODIFIERS(0), MOD_WIN]);
         // 正常双击 Ctrl
         assert_eq!(run(&[(Some(0), true, false, 100), (Some(0), false, false, 150), (Some(0), true, false, 260), (Some(0), false, false, 310)], 1), [0]);
         // 间隔过久 / 长按 / 中间按了别的键 / 自动重复 / 未启用

@@ -63,6 +63,7 @@ const TIMERS: usize = 200;
 const SAYS: usize = 100;
 const SETS: usize = 64;
 const KEYS: [&str; 6] = ["bar", "sub", "menu", "ui", "island", "control"];
+const UI: usize = 3;
 
 fn tr(zh: &str, en: &str) -> String { if crate::lang::zh() { zh } else { en }.into() }
 fn cut(s: &str, n: usize) -> String { s.chars().take(n).collect() }
@@ -617,6 +618,8 @@ impl Plug {
     }
     fn event(&mut self, name: &str, data: &str) {
         if name == "window" && !self.s.borrow().may("window") { return; }
+        // 换了搜索词，结果碰巧一样也要再发一次：主程序靠它知道列表已经是新的
+        if name == "input" { self.s.borrow_mut().last[UI] = None; }
         self.turn(|c, p| p.event.clone().restore(c)?.call((name, data)));
     }
     fn answer(&mut self, call: u32, r: Answer) {
@@ -1355,6 +1358,14 @@ mod tests {
         assert!(!o.contains("\"error\"") && t.act("a", "start").contains("\"act\":\"stop\"") && t.act("a", "note").contains("del:0"));
         let o = t.act("a", "del:0") + &t.act("a", "stop");
         assert!(!o.contains("\"error\"") && o.contains("\"act\":\"start\"") && t.h.due().is_none(), "{o}");
+    }
+    #[test]
+    fn same_results_are_sent_again_after_input() {
+        let mut t = T::new("input");
+        t.load("a", "const draw = () => desk.panel([{ tag: 'row', text: 'x' }]); draw(); desk.on('input', draw); desk.on('act', draw);", "");
+        assert_eq!((t.act("a", "n"), KEYS[UI]), (String::new(), "ui"));
+        let o = t.send(r#"{"t":"event","id":"a","name":"input","data":{"act":"q","text":"字"}}"#);
+        assert_eq!(o, r#"{"t":"out","id":"a","ui":[{"tag":"row","text":"x"}]}"#);
     }
     #[test]
     fn ipc_b64_and_validation() {

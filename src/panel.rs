@@ -24,6 +24,9 @@ pub struct El {
     /** 行内次要动作（右侧小按钮或 Shift+Enter）与 Ctrl+C 复制内容 */ pub aux_icon: u32, pub aux_act: String, pub aux_open: String, pub aux_args: String, pub copy: String,
 }
 
+/// 等插件更新面板最多多久（毫秒）
+const PANEL_WAIT: u32 = 3000;
+
 /// 实时面板中可被键盘上下键选中的行
 #[derive(Clone, Debug)]
 pub struct PanelNav { pub act: Act, pub aux: Option<Act>, pub copy: String, pub y_top: f32, pub y_bot: f32 }
@@ -296,15 +299,37 @@ impl App {
     }
     pub fn panel_input_flush(&mut self) {
         self.untimer(T_PANEL_IN);
-        let Some((id, act, q)) = self.panel_in.take() else { return };
-        if self.panel_id().as_deref() == Some(id.as_str()) { self.plugins.live_input(&id, &act, &q); }
+        // 等得太久：插件可能不打算更新面板，不再拦着回车
+        let Some((id, act, q)) = self.panel_in.take() else { if self.panel_wait.take().is_some() { self.draw_pop(); } return };
+        if self.panel_id().as_deref() == Some(id.as_str()) { self.panel_send(&id, &act, &q); }
     }
     pub fn panel_input_send_now(&mut self) {
         self.untimer(T_PANEL_IN);
         self.panel_in = None;
         let (Some(id), Some(act), Some(p)) = (self.panel_id(), self.panel_input_live(), self.pop.as_ref()) else { return };
         let q = p.query.clone();
-        self.plugins.live_input(&id, &act, &q);
+        self.panel_send(&id, &act, &q);
+    }
+    fn panel_send(&mut self, id: &str, act: &str, q: &str) {
+        // 只多了空格不算换了搜索词，插件多半不会更新面板
+        if q.trim() != self.panel_sent {
+            self.panel_sent = q.trim().into();
+            self.panel_wait = self.panel_rev(id);
+        }
+        if self.panel_wait.is_some() { self.timer(T_PANEL_IN, PANEL_WAIT); }
+        self.plugins.live_input(id, act, q);
+    }
+    fn panel_rev(&self, id: &str) -> Option<u32> { self.plugins.list.iter().find(|p| p.id == id).map(|p| p.ui_rev) }
+    /// 列表还是上一次搜索的：没有特意选中哪一行时，回车和复制不能用它
+    pub fn panel_stale(&self) -> bool {
+        self.panel_in.is_some() || self.panel_wait.is_some() && self.panel_id().is_some_and(|id| self.panel_rev(&id) == self.panel_wait)
+    }
+    /// 面板关掉或换成别的：没发的输入不要了
+    pub fn panel_forget(&mut self) {
+        self.untimer(T_PANEL_IN);
+        (self.panel_in, self.panel_wait) = (None, None);
+        self.panel_sent.clear();
+        self.panel_nav.borrow_mut().clear();
     }
     pub fn panel_act(&mut self, act: &str) {
         let Some(id) = self.panel_id() else { return };
@@ -379,7 +404,7 @@ impl App {
         // 滚出去的部分点不到
         let inside = |hits: &mut Vec<(R, Act)>, r: R, a: Act| { let (a0, a1) = (r.y.max(view.y), (r.y + r.h).min(view.y + view.h)); if a1 > a0 { hits.push((R { y: a0, h: a1 - a0, ..r }, a)); } };
         let live_panel = v.iter().find(|e| e.tag == Tag::Input).is_some_and(|e| e.live);
-        let pending = self.panel_in.is_some();
+        let pending = self.panel_stale();
         let mut nav = self.panel_nav.borrow_mut();
         nav.clear();
         let mut typed = false;
