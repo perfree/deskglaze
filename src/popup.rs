@@ -2013,6 +2013,11 @@ impl App {
             }
             (VK_RETURN, Kind::Panel(_)) => {
                 if panel_live {
+                    if p.sel == 0 && self.panel_in.is_some() {
+                        self.panel_input_send_now();
+                        self.draw_pop();
+                        return;
+                    }
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
                     let idx = if p.sel > 0 { p.sel - 1 } else { 0 };
                     let (has_row, picked) = {

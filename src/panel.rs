@@ -353,7 +353,7 @@ impl App {
         let v = q.els();
         let [el, _, er, _] = self.edges();
         let sw = (self.screen.right - self.screen.left - el - er) as f32 / self.scale;
-        let w = q.width.min((sw - 2.0 * M - 16.0).max(220.0));
+        let w = q.width.min((sw - 2.0 * M - 16.0).max(40.0));
         let (x0, cw) = (M + 10.0, w - 20.0);
         let (fg, fg2) = (g.fg(), g.fg2());
         if v.is_empty() {
@@ -379,6 +379,7 @@ impl App {
         // 滚出去的部分点不到
         let inside = |hits: &mut Vec<(R, Act)>, r: R, a: Act| { let (a0, a1) = (r.y.max(view.y), (r.y + r.h).min(view.y + view.h)); if a1 > a0 { hits.push((R { y: a0, h: a1 - a0, ..r }, a)); } };
         let live_panel = v.iter().find(|e| e.tag == Tag::Input).is_some_and(|e| e.live);
+        let pending = self.panel_in.is_some();
         let mut nav = self.panel_nav.borrow_mut();
         nav.clear();
         let mut typed = false;
@@ -393,7 +394,7 @@ impl App {
                 })
             } else { None };
             if !seen(r) { continue; }
-            let kb = row_nav.is_some_and(|idx| p.sel == idx + 1 || p.sel == 0 && idx == 0);
+            let kb = row_nav.is_some_and(|idx| p.sel == idx + 1 || !pending && p.sel == 0 && idx == 0);
             let ink = e.color.map(|c| rgba(c, 1.0)).unwrap_or(if e.dim { fg2 } else { fg });
             let tone = e.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
             let icon = |q: R, size: f32, c: C| match e.wx { Some((code, day)) => crate::weather::icon(g, q, &crate::weather::Now { temp: 0, code, day }, if g.lit() { rgba(0xF2F4F8, 1.0) } else { rgba(0x8E98A8, 1.0) }), None if e.icon != 0 => g.glyph(e.icon, q, size, c), _ => {} };
