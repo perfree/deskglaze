@@ -680,7 +680,7 @@ impl Plug {
             let call = j.call;
             let ok = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &j.work {
-                    Work::Run { cmd, secs } => crate::plugin::exec(cmd, &dir, *secs, 256).map(|o| (0, o)),
+                    Work::Run { cmd, secs } => crate::plugin::exec(cmd, &dir, *secs, 512).map(|o| (0, o)),
                     Work::Fetch { cfg, body, head } => fetch(cfg, body.as_deref(), *head, &format!("DeskGlaze-{}-{gen}-{call}", std::process::id())),
                     Work::CopyData { class, title, dw_data, data, reply_at, reply_dw, timeout_ms, want_bytes, expect_reply } => {
                         copy_data(class, title.as_deref(), *dw_data, data.clone(), *reply_at, *reply_dw, *timeout_ms, *want_bytes, *expect_reply)

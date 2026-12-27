@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum K { Apps, App, Sep, Bin, Plug, Prefs, /** 几个图标叠成的一组，成员在 kids 里 */ Group }
+pub enum K { Apps, App, Sep, Bin, Plug, Prefs, /** 几个图标叠成的一组，成员在 kids 里 */ Group, Tray, Mon }
 
 #[derive(Clone, Debug)]
 pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String, pub tray: bool, /** 属于哪个分组，空的是单独一个 */ pub group: String, pub kids: Vec<Item> }
@@ -252,6 +252,7 @@ pub struct Dock {
     pub plate: R,
     last: Instant,
     pub bin_full: bool,
+    pub tray_count: usize,
     /// 实际显示的图标大小（条目过多时小于设置值）
     icon: f32,
     gap: f32,
@@ -321,7 +322,7 @@ impl Dock {
         Ok(Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
+            bounce: HashMap::new(), drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, tray_count: 0, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, duck: false, peek: false, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -532,7 +533,7 @@ impl App {
         let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE) || matches!(p.tab, crate::settings::PLUG | crate::settings::ABOUT)));
         let isle = self.live_pics();
         let cards = self.home(|a| a.prefs_mut().is_some());
-        self.icons.retain(|k| k.starts_with("bin:") || cards && k.starts_with(crate::app::CARD) || self.icons.pic_used(k, &isle) || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
+        self.icons.retain(|k| k.starts_with("bin:") || k.starts_with(crate::shelf::ICON_PREFIX) || cards && k.starts_with(crate::app::CARD) || self.icons.pic_used(k, &isle) || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
     }
     /// 托盘图标增减时只同步固定项的后台托盘态，避免闪烁/提示更新引起整栏重排
     pub fn sync_tray_dock(&mut self) {
@@ -552,6 +553,11 @@ impl App {
                     if on { a.dock.bounce.remove(&i.key); }
                     hit = true;
                 }
+            }
+            let count = tray::snap(|_| true).iter().filter(|i| crate::bar::shown(i)).count();
+            if a.dock.tray_count != count {
+                a.dock.tray_count = count;
+                a.dock.dirty = true;
             }
             if hit {
                 a.dock.dirty = true;
@@ -609,10 +615,25 @@ impl App {
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
         if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
-        let plugs: Vec<Item> = self.plugins.lineup(&self.cfg.plugins, plugin::Place::Dock).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.on).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
+        let mut plugs: Vec<Item> = self.plugins.lineup(&self.cfg.plugins, plugin::Place::Dock).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.on).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
+        if !self.cfg.bar_on() {
+            for i in self.plugins.lineup(&self.cfg.plugins, plugin::Place::Bar) {
+                let p = &self.plugins.list[i];
+                if p.dock_fallback() {
+                    plugs.push(Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) });
+                }
+            }
+        }
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
-        if self.cfg.show_bin {
+        if !self.cfg.bar_on() || self.cfg.show_bin {
             if !v.is_empty() { v.push(mk(K::Sep, "", "#sep2")); }
+        }
+        self.dock.tray_count = tray::snap(|_| true).iter().filter(|i| crate::bar::shown(i)).count();
+        if !self.cfg.bar_on() {
+            v.push(mk(K::Tray, "系统托盘 (^)", "#tray"));
+            v.push(mk(K::Mon, "资源与后台监视", "#mon"));
+        }
+        if self.cfg.show_bin {
             self.dock.bin_full = tasks::bin_cached();
             v.push(mk(K::Bin, t!("dock.bin"), "#bin"));
         }
@@ -798,7 +819,8 @@ impl App {
         let waking = c.autohide && self.dock.mouse.is_some() && !self.dock.risen() && !self.dock.duck;
         let plugins = &self.plugins.list;
         let (ox, oy) = (self.dock.surf.x - self.screen.left, self.dock.surf.y - self.screen.top);
-        let Dock { surf, items, bounce, drag, cover, .. } = &mut self.dock;
+        let Dock { surf, items, bounce, drag, cover, tray_count, .. } = &mut self.dock;
+        let tray_count = *tray_count;
         let (wins, flash, fg_win) = (&self.wins, &self.flash, self.fg);
         // 正在滑动、拖动时反正每帧都重画，直接画在 Dock 上
         let still = slide == 0.0 && held.is_none() && drag.as_ref().is_none_or(|d| !d.on);
@@ -864,6 +886,8 @@ impl App {
                 if let (K::Apps | K::Prefs, Some(b)) = (it.k, &imgs[i]) { g.image(b, r, op); }
                 else if it.k == K::Apps { apps_icon(g, r); }
                 else if it.k == K::Prefs { prefs_icon(g, r); }
+                else if it.k == K::Tray { tray_icon(g, r, tray_count); }
+                else if it.k == K::Mon { mon_icon(g, r); }
                 else if let Some(v) = minis.get(&i) { tile(g, r, v, op); }
                 else if it.k == K::Plug { if let Some(p) = plugins.iter().find(|p| p.id == it.target) { widget(g, r, p, cover.as_ref().and_then(|c| c.1.as_ref())); } }
                 else if let Some(b) = &imgs[i] { g.image(b, r, op); }
@@ -1344,11 +1368,14 @@ impl App {
     pub fn dock_click(&mut self, i: usize) {
         let it = self.dock.items[i].clone();
         match it.k {
-            K::Apps | K::Plug if self.pressed == it.key => {}
+            K::Apps | K::Plug | K::Tray | K::Mon if self.pressed == it.key => {}
             K::Apps => { let at = self.above(i); self.toggle(Kind::Apps, at); }
+            K::Tray => { let at = self.above(i); self.toggle(Kind::Tray, at); self.pop_from = it.key; }
+            K::Mon => { let at = self.above(i); self.open_monitor(at); self.pop_from = it.key; }
             K::Bin => { self.close_pop(); tasks::launch("shell:RecycleBinFolder", ""); }
             K::Sep => {}
             K::Prefs => { self.close_pop(); self.prefs_click(); }
+            K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.cover) => { self.close_pop(); self.music_toggle(); }
             K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "monitor") => { let at = self.above(i); self.open_monitor(at); self.pop_from = it.key; }
             K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "custom") => {
                 let float = self.plugins.list.iter().any(|p| p.id == it.target && p.panel_float);
@@ -1592,6 +1619,14 @@ fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Grap
     } else {
         let ic = if p.bar.icon != 0 { p.bar.icon } else if p.cover { 0xE8D6 } else { 0xEA86 };
         if t.is_empty() { return g.glyph(ic, q, q.h * 0.44, white); }
+        if let Some((a, b)) = t.split_once("  ") {
+            let (a, b) = (a.trim(), b.trim());
+            if !a.is_empty() && !b.is_empty() {
+                g.text(a, R::new(q.x, q.y + q.h * 0.14, q.w, q.h * 0.34), fit(a, q.h * 0.24, q.w * 0.88), true, Al::C, c);
+                g.text(b, R::new(q.x, q.y + q.h * 0.50, q.w, q.h * 0.34), fit(b, q.h * 0.24, q.w * 0.88), true, Al::C, white);
+                return;
+            }
+        }
         g.glyph(ic, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.42), q.h * 0.30, c);
         g.text(t, R::new(q.x, q.y + q.h * 0.52, q.w, q.h * 0.36), fit(t, q.h * 0.23, q.w * 0.86), true, Al::C, white);
     }
@@ -1627,6 +1662,42 @@ pub fn apps_icon(g: &Gfx, r: R) {
     for (i, c) in c.iter().enumerate() {
         let (a, b) = ((i % 3) as f32, (i / 3) as f32);
         g.fill(R::new(q.x + u * (2.0 + a * 3.25), q.y + u * (2.0 + b * 3.25), u * 2.5, u * 2.5), u * 0.7, rgba(*c, 1.0));
+    }
+}
+
+/// 系统托盘图标：浅/深毛玻璃方块 + 向上展开箭头 + 实时数量角标
+pub fn tray_icon(g: &Gfx, r: R, count: usize) {
+    let q = r.inset(r.w * 0.06);
+    let rad = q.w * 0.23;
+    let base = if g.dark { rgba(0x3A3D45, 0.94) } else { rgba(0xEAEFF6, 0.96) };
+    g.fill(q, rad, base);
+    g.fill(R::new(q.x, q.y, q.w, q.h * 0.48), rad, if g.dark { rgba(0xFFFFFF, 0.08) } else { rgba(0xFFFFFF, 0.65) });
+    g.stroke(q.inset(0.4), rad, if g.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0x000000, 0.10) }, 0.8);
+    g.glyph(0xE70E, q, q.h * 0.42, if g.dark { rgba(0xF5F5F7, 1.0) } else { rgba(0x1D1D1F, 0.90) });
+    if count > 0 {
+        let t = if count > 99 { "99+".to_string() } else { count.to_string() };
+        let bh = (r.h * 0.34).clamp(13.0, 21.0);
+        let bw = (g.width(&t, bh * 0.62, true) + bh * 0.55).max(bh);
+        let b = R::new(r.x + r.w - bw * 0.78, r.y - bh * 0.08, bw, bh);
+        g.fill(b, bh / 2.0, g.accent);
+        g.text(&t, b, bh * 0.62, true, Al::C, rgba(0xFFFFFF, 1.0));
+    }
+}
+
+/// 资源与后台监视图标
+pub fn mon_icon(g: &Gfx, r: R) {
+    let q = r.inset(r.w * 0.06);
+    let rad = q.w * 0.23;
+    g.fill(q, rad, rgba(0x1C1F26, 0.96));
+    g.stroke(q.inset(0.4), rad, rgba(0xFFFFFF, 0.18), 0.8);
+    let u = q.w / 100.0;
+    for row in [30.0, 50.0, 70.0] {
+        g.fill(R::new(q.x + 14.0 * u, q.y + row * u, 72.0 * u, (1.2 * u).max(0.6)), 0.0, rgba(0xFFFFFF, 0.08));
+    }
+    let bars = [(18.0, 26.0, 0x30D158), (31.0, 44.0, 0x30D158), (44.0, 62.0, 0x32ADE6), (57.0, 38.0, 0x0A84FF), (70.0, 52.0, 0x30D158)];
+    for (x, h, col) in bars {
+        let bh = h * u;
+        g.fill(R::new(q.x + x * u, q.y + 80.0 * u - bh, 9.0 * u, bh), 3.0 * u, rgba(col, 0.95));
     }
 }
 

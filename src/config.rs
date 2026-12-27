@@ -114,9 +114,9 @@ pub const FINISHES: [&str; 9] = ["finish.none", "finish.bold", "finish.neon", "f
 macro_rules! opts {
     (flag { $($b:ident = $bd:expr,)* } num { $($n:ident = $nd:expr, $lo:expr, $hi:expr;)* } pick { $($p:ident = $pd:expr, $pm:expr;)* }) => {
         #[derive(Clone, Copy, Debug, PartialEq)]
-        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32, /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool }
+        pub struct Opts { $(pub $b: bool,)* $(pub $n: f32,)* $(pub $p: u8,)* pub accent: u32, pub shelf_ink: u32, pub glass_tint: u32, /** 正在处理的这块屏不显示顶栏 / Dock，不存盘（见 view.rs） */ pub no_bar: bool, pub no_dock: bool }
         impl Default for Opts {
-            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, no_bar: false, no_dock: false } }
+            fn default() -> Opts { Opts { $($b: $bd,)* $($n: $nd,)* $($p: $pd,)* accent: 0x0A84FF, shelf_ink: 0x111116, glass_tint: 0x182238, no_bar: false, no_dock: false } }
         }
         impl Opts {
             pub fn flag(&mut self, k: &str) -> Option<&mut bool> { match k { $(stringify!($b) => Some(&mut self.$b),)* _ => None } }
@@ -129,6 +129,8 @@ macro_rules! opts {
                 $(*s += &format!("{}={}\n", stringify!($n), self.$n);)*
                 $(*s += &format!("{}={}\n", stringify!($p), self.$p);)*
                 *s += &format!("accent={:06X}\n", self.accent);
+                *s += &format!("shelf_ink={:06X}\n", self.shelf_ink);
+                *s += &format!("glass_tint={:06X}\n", self.glass_tint);
             }
         }
     };
@@ -141,17 +143,18 @@ opts! {
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true,
+        shelf = false, shelf_ink_auto = true, glass_tint_auto = true, desk_bin = false, desk_note = false, explorer_glass = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
         hide_wait = 0.4, 0.0, 3.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
-        alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
+        alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0; shelf_alpha = 0.45, 0.05, 1.0; shelf_icon = 38.0, 24.0, 72.0; bin_alpha = 0.32, 0.05, 0.95; bin_size = 136.0, 88.0, 220.0; explorer_alpha = 0.90, 0.55, 1.0;
         bar_h = 30.0, 24.0, 48.0; bar_w = 100.0, 40.0, 100.0; bar_gap = 0.0, 0.0, 20.0; bar_radius = 0.0, 0.0, 24.0;
         bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
         panel_alpha = 0.80, 0.0, 1.0; panel_radius = 0.0, 0.0, 32.0;
         apps_alpha = 0.80, 0.0, 1.0; apps_radius = 0.0, 0.0, 40.0; apps_w = 760.0, 480.0, 1600.0; apps_h = 540.0, 360.0, 1200.0; apps_icon = 52.0, 32.0, 80.0;
         group_icon = 48.0, 32.0, 80.0; group_gap = 12.0, 0.0, 36.0; group_radius = 0.45, 0.0, 1.0; group_alpha = 0.82, 0.0, 1.0;
-        edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0; ui_scale = 1.0, 0.75, 1.5;
+        edge = 1.0, 0.0, 1.6; shadow = 1.0, 0.0, 2.0; shadow_dist = 4.0, 0.0, 20.0; shadow_angle = 90.0, 0.0, 360.0; lens_power = 1.0, 0.0, 2.0; speed = 1.0, 0.5, 2.0; ui_scale = 1.0, 0.75, 1.5;
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
@@ -185,6 +188,8 @@ impl Opts {
     /// 一个选项的值写成文字
     fn text_of(&mut self, k: &str) -> Option<String> {
         if k == "accent" { return Some(format!("{:06X}", self.accent)); }
+        if k == "shelf_ink" { return Some(format!("{:06X}", self.shelf_ink)); }
+        if k == "glass_tint" { return Some(format!("{:06X}", self.glass_tint)); }
         if let Some(b) = self.flag(k) { return Some((*b as u8).to_string()); }
         if let Some(n) = self.num(k) { return Some(n.0.to_string()); }
         self.pick(k).map(|p| p.0.to_string())
@@ -193,6 +198,8 @@ impl Opts {
     fn put_str(&mut self, k: &str, v: &str) -> bool {
         let v = v.trim();
         if k == "accent" { let Some(x) = u32::from_str_radix(v.trim_start_matches('#'), 16).ok().filter(|x| *x <= 0xFFFFFF) else { return false }; self.accent = x; return true; }
+        if k == "shelf_ink" { let Some(x) = u32::from_str_radix(v.trim_start_matches('#'), 16).ok().filter(|x| *x <= 0xFFFFFF) else { return false }; self.shelf_ink = x; return true; }
+        if k == "glass_tint" { let Some(x) = u32::from_str_radix(v.trim_start_matches('#'), 16).ok().filter(|x| *x <= 0xFFFFFF) else { return false }; self.glass_tint = x; return true; }
         if let Some(b) = self.flag(k) { if !matches!(v, "0" | "1") { return false; } *b = v == "1"; return true; }
         if let Some((x, lo, hi)) = self.num(k) { let Some(n) = v.parse::<f32>().ok().filter(|n| n.is_finite()) else { return false }; *x = n.clamp(lo, hi); return true; }
         if let Some((x, n)) = self.pick(k) { let Some(i) = v.parse::<u8>().ok().filter(|i| *i < n) else { return false }; *x = i; return true; }
@@ -378,6 +385,8 @@ impl Config {
             }
             match k {
                 "accent" => if let Ok(x) = u32::from_str_radix(v.trim_start_matches('#'), 16) { c.accent = x & 0xFFFFFF; },
+                "shelf_ink" => if let Ok(x) = u32::from_str_radix(v.trim_start_matches('#'), 16) { c.shelf_ink = x & 0xFFFFFF; },
+                "glass_tint" => if let Ok(x) = u32::from_str_radix(v.trim_start_matches('#'), 16) { c.glass_tint = x & 0xFFFFFF; },
                 "clock" if !v.is_empty() => { clock = true; c.clock = v.into(); }
                 "bar_left" => c.zones[0] = zone(v),
                 "bar_center" => c.zones[1] = zone(v),

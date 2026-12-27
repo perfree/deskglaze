@@ -4,6 +4,13 @@
 #[macro_use]
 mod lang;
 mod layer;
+mod shelf;
+mod binwidget;
+mod explorerglass;
+mod musicwidget;
+mod notewidget;
+mod folderwidget;
+mod vault;
 mod admin;
 mod app;
 mod autostart;
@@ -145,6 +152,9 @@ pub const NOTE_NICS: usize = 26;
 /// 角标的动画换了一帧
 pub const NOTE_BADGE: usize = 27;
 pub const NOTE_SLOT: usize = 31;
+pub const NOTE_NOTE: usize = 32;
+pub const NOTE_FOLDER: usize = 33;
+pub const NOTE_VAULT: usize = 34;
 pub const NOTE_UPDATE: usize = 40;
 /// 管理员助手启动好了，可以给它派活
 pub const NOTE_HELPER: usize = 42;
@@ -323,6 +333,7 @@ fn shutdown_clean(keep_shots: bool) {
     fx::stop();
     tray::stop();
     notify::quit();
+    explorerglass::restore_all();
     taskbar::restore(false);
     if let Some(cfg) = unsaved { let _ = cfg.save(); }
 }
@@ -385,6 +396,7 @@ fn main() {
             migrate::close_old();
             if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } std::thread::sleep(std::time::Duration::from_millis(1500)); }
             taskbar::restore(true);
+            explorerglass::restore_all();
             fx::rescue();
             notify::quit();
             return;

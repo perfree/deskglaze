@@ -440,6 +440,33 @@ impl Rows<'_> {
         }
         self.y += 38.0;
     }
+    /// 多色色板（支持自动折行、深浅色边框对比与当前颜色预览）
+    fn palette_dots(&mut self, t: &str, cs: &[Option<u32>], cur: Option<u32>, a: impl Fn(Option<u32>) -> Act) {
+        self.row();
+        self.seen(t, "字体颜色 色板 颜色");
+        let g = self.g;
+        let left = self.x();
+        let right = self.e();
+        g.text(t, R::new(left, self.y + 6.0, right - left - 86.0, 22.0), 13.0, false, Al::L, g.fg());
+        let badge = cur.map(|c| format!("#{c:06X}")).unwrap_or_else(|| "自动".into());
+        g.text(&badge, R::new(right - 82.0, self.y + 6.0, 82.0, 22.0), 11.5, false, Al::R, g.fg2());
+        let step = 30.0;
+        let mut x = left;
+        let mut y = self.y + 32.0;
+        for c in cs {
+            if x + 26.0 > right + 1.0 && x > left { x = left; y += 32.0; }
+            let q = R::new(x, y, 26.0, 26.0);
+            let fill = c.map(|c| rgba(c, 1.0)).unwrap_or(g.track());
+            g.circle(q.x + 13.0, q.y + 13.0, 9.5, fill);
+            g.stroke(R::new(q.x + 3.5, q.y + 3.5, 19.0, 19.0), 9.5, rgba(0x888888, 0.48), 0.9);
+            if c.is_none() { g.text("A", q, 11.0, true, Al::C, g.fg()); }
+            if *c == cur { g.stroke(q.inset(0.5), 12.5, g.accent, 2.0); }
+            else if self.over(q) { g.stroke(q.inset(1.0), 12.0, g.fg2(), 1.2); }
+            self.hit(q, a(*c));
+            x += step;
+        }
+        self.y = y + 34.0;
+    }
     /// 图标预览 + 更换 / 恢复
     fn icon(&mut self, name: &str, key: &str, set: bool, draw: impl Fn(&Gfx, R)) {
         self.row();
@@ -966,6 +993,18 @@ impl App {
             let cs: Vec<_> = std::iter::once(None).chain(ACCENTS.map(Some)).collect();
             r.dots(t!("set.accent"), &cs, (!self.cfg.accent_auto).then_some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(u32::MAX)));
             r.note(t!("set.accent.note"));
+            const GLASS_SWATCHES: [u32; 16] = [
+                0x121318, 0x182238, 0x2C2E36, 0xF5F7FA, 0x2A7FFF, 0x1CC8E0, 0x1ED6A8, 0x24A858,
+                0xF5C836, 0xF28C28, 0xEC4E4E, 0xF46B9C, 0x9D6BFF, 0x5E4CE6, 0x8C6B54, 0x7E8694,
+            ];
+            let glass_cs: Vec<_> = std::iter::once(None).chain(GLASS_SWATCHES.map(Some)).collect();
+            r.palette_dots("液态玻璃 / 玻璃底色", &glass_cs, (!self.cfg.glass_tint_auto).then_some(self.cfg.glass_tint), |c| Act::GlassTint(c.unwrap_or(u32::MAX)));
+            const INK_SWATCHES_TOP: [u32; 16] = [
+                0x111116, 0x3A3A44, 0x6E6E78, 0xFFFFFF, 0x0A84FF, 0x00B8D9, 0x00D4AA, 0x28CD41,
+                0xA8E030, 0xFFD60A, 0xFF9500, 0xFF453A, 0xFF375F, 0xFF66B3, 0xAF52DE, 0x5E5CE6,
+            ];
+            let ink_cs_top: Vec<_> = std::iter::once(None).chain(INK_SWATCHES_TOP.map(Some)).collect();
+            r.palette_dots("桌面卡片字体颜色", &ink_cs_top, (!self.cfg.shelf_ink_auto).then_some(self.cfg.shelf_ink), |c| Act::ShelfInk(c.unwrap_or(u32::MAX)));
             r.pick(t!("set.font"), "font", &[t!("set.font.system"), t!("set.font.yahei"), t!("set.font.dengxian"), t!("set.font.song"), t!("set.font.kai")]);
             r.head(t!("set.ui"));
             r.slide(t!("set.ui.scale"), "ui_scale", pc);
@@ -986,12 +1025,27 @@ impl App {
         r.slide(t!("set.tint"), "alpha", pc);
         r.switch(t!("set.lens"), t!("set.lens.sub"), self.cfg.lens, Act::Toggle("lens"));
         if self.cfg.lens && !crate::lens::on() { r.note(if sys::win10() { t!("set.lens.old") } else { t!("set.lens.off") }); }
-        if self.cfg.needs_glass() { r.slide(t!("set.blur"), "blur", pc); }
+        if self.cfg.needs_glass() {
+            r.slide(t!("set.blur"), "blur", pc);
+            r.slide("液态高光强度", "lens_power", pc);
+        }
         if !sys::transparency() { r.note(t!("set.transparency")); }
+        r.head("桌面组件与玻璃化");
+        r.flip("显示桌面分组卡片", "shelf");
+        r.slide("桌面分组透明度", "shelf_alpha", pc);
+        r.slide("桌面分组图标大小", "shelf_icon", |v| format!("{v:.0} px"));
+        r.flip("显示桌面大垃圾桶", "desk_bin");
+        r.slide("大垃圾桶透明度", "bin_alpha", pc);
+        r.slide("大垃圾桶大小", "bin_size", |v| format!("{v:.0} px"));
+        r.flip("显示桌面便利贴（文字 / 图片 / GIF / 手写）", "desk_note");
+        r.flip("开启资源管理器毛玻璃效果（Win11 DWM，零注入）", "explorer_glass");
+        r.slide("资源管理器不透明度", "explorer_alpha", pc);
         r.head(t!("set.edge"));
         r.dropdown(t!("set.finish"), "finish", &crate::config::FINISHES);
         r.slide(t!("set.border"), "edge", pc);
         r.slide(t!("set.shadow"), "shadow", pc);
+        r.slide("阴影距离", "shadow_dist", |v| format!("{v:.0} px"));
+        r.slide("阴影方向", "shadow_angle", |v| format!("{v:.0}°"));
         r.pick(t!("set.pills"), "bar_pill", &[t!("set.pills.off"), t!("set.pills.zone"), t!("set.pills.module")]);
     }
 
@@ -2780,11 +2834,24 @@ impl App {
             Act::Home(id) => self.cfg.home = id,
             Act::CtlReset => self.cfg.ctl_reset(),
             Act::Layout(usize::MAX) => if let Some(u) = self.undo.take() { self.cfg = u; self.cfg.win = old.win; },
-            Act::Layout(i) => { self.undo_look = None; if self.undo.is_none() { self.undo = Some(old.clone()); } crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg); }
+            Act::Layout(i) => {
+                self.undo_look = None;
+                if self.undo.is_none() { self.undo = Some(old.clone()); }
+                let keep_no_bar = !old.bar;
+                crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg);
+                if keep_no_bar && self.cfg.dock && self.cfg.bar_pos == 0 {
+                    self.cfg.bar = false;
+                    self.cfg.apps_button = true;
+                }
+            }
             Act::IconReset => { self.cfg.icons.clear(); self.cfg.pins.iter_mut().for_each(|p| p.icon.clear()); }
             Act::AppsUnhide => self.cfg.hidden.clear(),
             Act::Accent(u32::MAX) => self.cfg.accent_auto = true,
             Act::Accent(c) => (self.cfg.accent, self.cfg.accent_auto) = (c, false),
+            Act::ShelfInk(u32::MAX) => self.cfg.shelf_ink_auto = true,
+            Act::ShelfInk(c) => (self.cfg.shelf_ink, self.cfg.shelf_ink_auto) = (c, false),
+            Act::GlassTint(u32::MAX) => self.cfg.glass_tint_auto = true,
+            Act::GlassTint(c) => (self.cfg.glass_tint, self.cfg.glass_tint_auto) = (c, false),
             Act::Slot(i, true) => { let _ = std::fs::write(slot(i), self.cfg.text()); slot_touch(); return self.draw_pop(); }
             Act::Slot(i, false) => {
                 let Ok(s) = std::fs::read_to_string(slot(i)) else { return };

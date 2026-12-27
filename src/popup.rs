@@ -59,12 +59,12 @@ pub enum Act {
     Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
-    Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
+    Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), ShelfInk(u32), GlassTint(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
     Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
-    Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
+    Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, OpenTray, KillProc(String), SetNum(&'static str, f32), ShelfRemove(String, String), ShelfMove(String, String, String), ShelfAlign(u8, String), ShelfAutoClassify(bool), NoteNew, NoteEdit(u32), NoteQuote(u32), NotePickMedia(u32), NoteClearMedia(u32), NoteFrameless(u32), NoteResetRot(u32), NoteResetScale(u32), NoteTop(u32, bool), NoteDelete(u32), NoteTint(u32, u32), NoteResetAlpha(u32), NoteDraw(u32), NoteClearStrokes(u32), FolderNew, FolderMount, FolderSetRoot, FolderRename(u32), FolderColor(u32, u32), FolderRemove(u32), FolderFold(u32), FolderRefresh(u32), FolderNewSub(u32), FolderRelink(u32), FolderTrash(u32, String), ShelfGroupNew, VaultOpen, VaultAdd, ToggleMusicWin, MusicTop(bool), MusicAlpha(f32), MusicClose, MusicPlayer, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
     /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 紧凑下拉选项菜单：(动作, 选项, 当前值) */ UiDrop(String, Vec<String>, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 这个应用的播放 / 进度不上灵动岛，再点一次恢复：(是进度, 应用, 显示名) */ IsleHush(bool, String, String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(String), /** 插件页只看哪一类 */ PlugKind(String), StoreClear, PlugDrop(String),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
 }
@@ -77,6 +77,7 @@ fn head(t: &str) -> Mi { Mi { kind: 2, on: false, ..mi(t, Act::None) } }
 impl Mi {
     pub fn hint(mut self, h: &str) -> Mi { self.hint = h.into(); self }
     pub fn check(mut self, c: bool) -> Mi { self.check = c; self }
+    pub fn enabled(mut self, on: bool) -> Mi { self.on = on; self }
 }
 
 #[derive(Clone, Debug)]
@@ -483,6 +484,8 @@ impl App {
                 v
             }
             K::Bin => vec![mi(t!("menu.open"), l("shell:RecycleBinFolder")), sep(), Mi { on: self.dock.bin_full, ..mi(t!("menu.bin.empty"), Act::EmptyBin) }],
+            K::Tray => vec![mi("打开系统托盘 (^)", Act::OpenTray), mi("资源与后台监视", Act::Monitor), sep(), mi(t!("menu.settings"), Act::Settings)],
+            K::Mon => vec![mi("打开资源与后台监视", Act::Monitor), mi(t!("monitor.taskmgr"), l("taskmgr.exe")), sep(), mi(t!("menu.settings"), Act::Settings)],
             K::Apps | K::Sep | K::Prefs => self.dock_self_menu(),
             K::Plug => self.plugins.list.iter().position(|p| p.id == it.target).map(|i| self.plugin_menu(i)).unwrap_or_default(),
             K::App => {
@@ -1152,11 +1155,18 @@ impl App {
             Kind::Apps => self.apps(g, p, hits),
             Kind::Settings => self.settings(g, p, hits),
             Kind::Tray => {
-                // 平时只放收起来的图标；编辑时列出全部，点一下切换是否常驻
-                let ic = tray::snap(|_| true);
+                let ic = tray::snap(|rev| self.bar.tray.borrow().contains_key(&rev));
+                {
+                    let mut m = self.bar.tray.borrow_mut();
+                    m.retain(|r, _| ic.iter().any(|i| i.rev == *r));
+                    for i in ic.iter() {
+                        if let Some((n, px)) = &i.px { m.entry(i.rev).or_insert_with(|| g.bitmap(*n, px)); }
+                    }
+                }
+                let all_mode = !self.cfg.bar_on();
                 let (show, rest) = self.cfg.tray_view(&ic);
-                let edit = p.tab == 1;
-                let v: Vec<usize> = if edit { let mut v = [show.clone(), rest].concat(); v.sort(); v } else { rest };
+                let edit = !all_mode && p.tab == 1;
+                let v: Vec<usize> = if edit || all_mode { let mut v = [show.clone(), rest].concat(); v.sort(); v } else { rest };
                 let drag = (!edit).then(|| self.tray_drag.as_ref().filter(|d| d.on)).flatten();
                 let cell = |k: usize| R::new(M + 10.0 + (k % 6) as f32 * 42.0, M + 10.0 + (k / 6) as f32 * 42.0, 40.0, 40.0);
                 let mut tip = if edit {
@@ -1169,7 +1179,9 @@ impl App {
                         _ => t!("tray.drop.hint"),
                     }.into()
                 } else if v.is_empty() {
-                    t!("tray.none").into()
+                    if all_mode { "当前无托盘图标".into() } else { t!("tray.none").into() }
+                } else if all_mode {
+                    format!("系统托盘 ({}) · 左键唤起/右键菜单", v.len())
                 } else if self.cfg.tray_drag {
                     t!("tray.hint").into()
                 } else {
@@ -1217,8 +1229,13 @@ impl App {
                 g.text(&tip, R::new(M + 14.0, M + h, w - 100.0, 26.0), 11.5, false, Al::L, fg2);
                 let b = R::new(M + w - 82.0, M + h, 72.0, 26.0);
                 g.fill(b, 13.0, if b.has(mx, my) { g.hover() } else { g.track() });
-                g.text(if edit { t!("tray.done") } else { t!("tray.edit") }, b, 11.5, false, Al::C, g.fg());
-                hits.push((b, Act::TrayEdit));
+                if all_mode {
+                    g.text("后台监视", b, 11.5, false, Al::C, g.fg());
+                    hits.push((b, Act::Monitor));
+                } else {
+                    g.text(if edit { t!("tray.done") } else { t!("tray.edit") }, b, 11.5, false, Al::C, g.fg());
+                    hits.push((b, Act::TrayEdit));
+                }
                 (w, h + 36.0, 0.0)
             }
             Kind::Preview(key) => {
@@ -1518,6 +1535,11 @@ impl App {
 
     pub fn on_move(&mut self, h: isize, x: i32, y: i32) {
         if self.layer_mouse(h, "move", 0) { return; }
+        if self.shelf_mouse(h, "move", 0, x, y) { return; }
+        if self.bin_mouse(h, "move", 0, x, y) { return; }
+        if self.note_mouse(h, "move", 0, x, y) { return; }
+        if self.folder_mouse(h, "move", 0, x, y) { return; }
+        if self.music_mouse(h, "move", 0, x, y) { return; }
         if !self.away() && self.tray_drag_move(h, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { crate::fx::warm(); return self.dock_move(x, y); }
         if self.is_isle(h) { return self.island_move(x, y); }
@@ -1660,6 +1682,11 @@ impl App {
 
     pub fn on_leave(&mut self, h: isize) {
         if self.layer_mouse(h, "leave", 0) { return; }
+        if self.shelf_mouse(h, "leave", 0, 0, 0) { return; }
+        if self.bin_mouse(h, "leave", 0, 0, 0) { return; }
+        if self.note_mouse(h, "leave", 0, 0, 0) { return; }
+        if self.folder_mouse(h, "leave", 0, 0, 0) { return; }
+        if self.music_mouse(h, "leave", 0, 0, 0) { return; }
         if self.is_isle(h) { return self.island_leave(); }
         if h == self.dock.surf.hwnd.0 as isize {
             // 撤掉承接条、提顶或跨窗口切换也会产生离开消息。贴边时由 T_LEAVE 继续跟踪。
@@ -1701,6 +1728,11 @@ impl App {
 
     pub fn on_down(&mut self, h: isize, b: u8, x: i32, y: i32) {
         if self.layer_mouse(h, "down", b) { return; }
+        if self.shelf_mouse(h, "down", b, x, y) { return; }
+        if self.bin_mouse(h, "down", b, x, y) { return; }
+        if self.note_mouse(h, "down", b, x, y) { return; }
+        if self.folder_mouse(h, "down", b, x, y) { return; }
+        if self.music_mouse(h, "down", b, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_down(b, x, y); }
         if h == self.dock.sensor.hwnd.0 as isize { self.wake_dock_from_sensor(x, y); return; }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_down(b, x, y, false); }
@@ -1796,6 +1828,11 @@ impl App {
 
     pub fn on_up(&mut self, h: isize, b: u8, x: i32, y: i32) {
         if self.layer_mouse(h, "up", b) { return; }
+        if self.shelf_mouse(h, "up", b, x, y) { return; }
+        if self.bin_mouse(h, "up", b, x, y) { return; }
+        if self.note_mouse(h, "up", b, x, y) { return; }
+        if self.folder_mouse(h, "up", b, x, y) { return; }
+        if self.music_mouse(h, "up", b, x, y) { return; }
         if !self.away() && self.tray_drag_up(h, b, x, y) { return; }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_up(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_up(b, x, y); }
@@ -1944,6 +1981,20 @@ impl App {
                         self.in_prefs(|a| a.draw_pop());
                     }
                     self.each(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.draw_pop(); });
+                }
+                if *k == "explorer_alpha" { self.sync_explorer_glass(); }
+                if *k == "lens_power" {
+                    self.g.lens_power = self.cfg.lens_power;
+                    crate::lens::set_power(self.cfg.lens_power);
+                    self.each(|a| { a.draw_bar(); a.layout_dock(); a.draw_pop(); });
+                }
+                if *k == "shelf_icon" {
+                    self.home(|a| { a.shelf_sync(); a.folder_draw_all(); });
+                } else if matches!(*k, "shelf_alpha" | "alpha" | "blur" | "edge" | "shadow" | "shadow_dist" | "shadow_angle" | "lens_power") {
+                    self.home(|a| { a.layer_redraw(); a.shelf_redraw(); a.note_draw_all(); a.folder_draw_all(); a.music_draw(); });
+                }
+                if matches!(*k, "bin_alpha" | "bin_size" | "alpha" | "blur" | "edge" | "shadow" | "shadow_dist" | "shadow_angle" | "lens_power") {
+                    self.home(|a| a.bin_redraw());
                 }
             }
             Act::PlugSlide(k) => self.plug_slide(k, v),
@@ -2385,9 +2436,142 @@ impl App {
             Act::Goto(i) => { let i = *i; self.sub = None; if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.leave = true; self.close_pop(); } self.open_prefs(); return self.in_prefs(|s| s.setting(Act::Tab(i))); }
             Act::Monitor => {
                 let w = (self.screen.right - self.screen.left) as f32 / self.scale;
-                let at = match &self.pop { Some(Popup { kind: Kind::Control, at, .. }) => *at, _ => At::BelowRight(w - 8.0) };
+                let at = match &self.pop {
+                    Some(Popup { kind: Kind::Control, at, .. }) => *at,
+                    Some(Popup { kind: Kind::Tray, at, .. }) => *at,
+                    _ if !self.cfg.bar_on() && self.cfg.dock_on() => {
+                        self.dock.items.iter().position(|i| i.k == K::Mon)
+                            .map(|i| self.above(i))
+                            .unwrap_or_else(|| At::Above(w / 2.0, self.floor(false) + 6.0))
+                    }
+                    _ => At::BelowRight(w - 8.0),
+                };
                 self.close_pop();
                 return self.open_monitor(at);
+            }
+            Act::OpenTray => {
+                let w = (self.screen.right - self.screen.left) as f32 / self.scale;
+                let at = if self.cfg.dock_on() {
+                    self.dock.items.iter().position(|i| i.k == K::Tray)
+                        .map(|i| self.above(i))
+                        .unwrap_or_else(|| At::Above(w / 2.0, self.floor(false) + 6.0))
+                } else {
+                    At::BelowRight(w - 8.0)
+                };
+                self.close_pop();
+                return self.toggle(Kind::Tray, at);
+            }
+            Act::SetNum(k, val) => {
+                let (k, val) = (*k, *val);
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
+                let old = self.cfg.clone();
+                if let Some((x, lo, hi)) = self.cfg.num(k) { *x = val.clamp(lo, hi); }
+                self.apply(&old);
+                self.home(|a| {
+                    if k == "shelf_icon" { a.shelf_sync(); } else { a.shelf_redraw(); }
+                    a.layer_redraw();
+                    a.bin_redraw();
+                    a.note_draw_all();
+                    a.folder_draw_all();
+                    a.music_draw();
+                });
+                return;
+            }
+            Act::GlassTint(c) => {
+                let c = *c;
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
+                let old = self.cfg.clone();
+                if c == u32::MAX { self.cfg.glass_tint_auto = true; } else { self.cfg.glass_tint = c & 0xFFFFFF; self.cfg.glass_tint_auto = false; }
+                self.apply(&old);
+                return;
+            }
+            Act::ShelfInk(c) => {
+                let c = *c;
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
+                let old = self.cfg.clone();
+                if c == u32::MAX { self.cfg.shelf_ink_auto = true; crate::wall::sample_screen_lum(self.screen); }
+                else { self.cfg.shelf_ink = c & 0xFFFFFF; self.cfg.shelf_ink_auto = false; }
+                self.apply(&old);
+                self.home(|a| { a.layer_redraw(); a.shelf_redraw(); a.note_draw_all(); a.folder_draw_all(); a.music_draw(); });
+                return;
+            }
+            Act::ShelfRemove(gname, target) => {
+                let (gname, target) = (gname.clone(), target.clone());
+                self.close_pop();
+                self.cfg.group_take(&gname, &target);
+                self.cfg.save();
+                self.home(|a| a.shelf_sync());
+                return;
+            }
+            Act::ShelfAlign(mode, gname) => {
+                let (mode, gname) = (*mode, gname.clone());
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
+                self.home(|a| a.shelf_align(mode, &gname));
+                return;
+            }
+            Act::ShelfAutoClassify(rebuild) => {
+                let rebuild = *rebuild;
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
+                self.home(|a| a.shelf_auto_classify(rebuild));
+                return;
+            }
+            Act::NoteNew | Act::NoteEdit(_) | Act::NoteQuote(_) | Act::NotePickMedia(_) | Act::NoteClearMedia(_) | Act::NoteFrameless(_) | Act::NoteResetRot(_) | Act::NoteResetScale(_) | Act::NoteTop(_, _) | Act::NoteDelete(_) | Act::NoteTint(_, _) | Act::NoteResetAlpha(_) | Act::NoteDraw(_) | Act::NoteClearStrokes(_) => {
+                let act_c = a.clone();
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
+                self.home(|app| { app.note_action(&act_c); });
+                return;
+            }
+            Act::FolderNew | Act::FolderMount | Act::FolderSetRoot | Act::FolderRename(_) | Act::FolderColor(_, _) | Act::FolderRemove(_) | Act::FolderFold(_) | Act::FolderRefresh(_) | Act::FolderNewSub(_) | Act::FolderRelink(_) | Act::FolderTrash(_, _) | Act::ShelfGroupNew => {
+                let act_c = a.clone();
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
+                self.home(|app| { app.folder_action(&act_c); });
+                return;
+            }
+            Act::VaultOpen => {
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
+                self.home(|app| { app.island_open_vault(); });
+                return;
+            }
+            Act::VaultAdd => {
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
+                crate::vault::open_add_dialog(self.ctl, None, None);
+                return;
+            }
+            Act::ToggleMusicWin => { if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.music_toggle(); return; }
+            Act::MusicTop(top) => { let top = *top; if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.music_set_top(top); return; }
+            Act::MusicAlpha(a) => { let a = *a; if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.music_set_alpha(a); return; }
+            Act::MusicClose => { if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.music_close(); return; }
+            Act::MusicPlayer => { if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.isle_player(); return; }
+            Act::ShelfMove(from, to, target) => {
+                let (from, to, target) = (from.clone(), to.clone(), target.clone());
+                self.close_pop();
+                let peers: Vec<String> = self.cfg.groups.iter().find(|g| g.name == to).map(|g| g.items.clone()).unwrap_or_default();
+                if self.cfg.group_transfer_item(&from, &to, &target, &peers, None) {
+                    self.cfg.save();
+                    self.home(|a| a.shelf_sync());
+                }
+                return;
+            }
+            Act::KillProc(name) => {
+                let name = name.clone();
+                if !crate::monitor::is_protected_proc(&name) {
+                    let stem = name.trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
+                    let exe = format!("{stem}.exe");
+                    let ui = self.ctl.0 as isize;
+                    if let Ok(mut s) = crate::monitor::SNAP.lock() {
+                        if let Some(snap) = s.as_mut() {
+                            snap.procs.retain(|p| !p.name.eq_ignore_ascii_case(&name) && !p.name.eq_ignore_ascii_case(&stem));
+                        }
+                    }
+                    let _ = std::thread::spawn(move || {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("taskkill.exe").args(["/F", "/IM", &exe]).creation_flags(0x0800_0000).status();
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_MON), LPARAM(0)); }
+                    });
+                    return self.draw_pop();
+                }
+                return;
             }
             Act::NoteClear => { notify::send(notify::Cmd::Clear); return; }
             Act::Month(d) => { if let Some(p) = &mut self.pop { p.month += d; } return self.draw_pop(); }
@@ -3253,7 +3437,25 @@ pub fn dock_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Ve
         if !multi { mi(t!("menu.bar.show"), Act::Toggle("bar")).check(cfg.bar) } else { mi(t!("menu.bar.here"), Act::Screen(id.into(), false)).check(cfg.bar_on()) },
     ];
     if multi { v.push(mi(t!("menu.dock.here"), Act::Screen(id.into(), true)).check(cfg.dock_on())); }
-    v.extend([sep(), mi(t!("menu.settings"), Act::Settings), sep(), mi(t!("menu.quit"), Act::Quit)]);
+    v.extend([
+        sep(),
+        mi("显示桌面分组卡片", Act::Toggle("shelf")).check(cfg.shelf),
+        mi("显示桌面大垃圾桶", Act::Toggle("desk_bin")).check(cfg.desk_bin),
+        mi("显示桌面便利贴", Act::Toggle("desk_note")).check(cfg.desk_note),
+        mi("新建桌面便利贴", Act::NoteNew),
+        mi("新建桌面项目文件夹...", Act::FolderNew),
+        mi("挂载任意盘文件夹到桌面...", Act::FolderMount),
+        mi("新建桌面图标分类框...", Act::ShelfGroupNew),
+        mi("打开常用 / API 存档", Act::VaultOpen),
+        mi("一键智能分类桌面", Act::ShelfAutoClassify(false)),
+        mi("打开 / 关闭独立音乐与歌词浮窗", Act::ToggleMusicWin),
+        mi("系统托盘 (^)", Act::OpenTray),
+        mi("资源与后台监视", Act::Monitor),
+        sep(),
+        mi(t!("menu.settings"), Act::Settings),
+        sep(),
+        mi(t!("menu.quit"), Act::Quit),
+    ]);
     v
 }
 
@@ -3262,7 +3464,25 @@ pub fn bar_menu_items(cfg: &crate::config::Config, id: &str, multi: bool) -> Vec
     if cfg.dock_on() { v.push(mi(t!("menu.dock.hide"), Act::Toggle("autohide")).check(cfg.autohide)); }
     v.push(if !multi { mi(t!("menu.dock.show"), Act::Toggle("dock")).check(cfg.dock) } else { mi(t!("menu.dock.here"), Act::Screen(id.into(), true)).check(cfg.dock_on()) });
     if multi { v.push(mi(t!("menu.bar.here"), Act::Screen(id.into(), false)).check(cfg.bar_on())); }
-    v.extend([sep(), mi(t!("menu.settings"), Act::Settings), sep(), mi(t!("menu.quit"), Act::Quit)]);
+    v.extend([
+        sep(),
+        mi("显示桌面分组卡片", Act::Toggle("shelf")).check(cfg.shelf),
+        mi("显示桌面大垃圾桶", Act::Toggle("desk_bin")).check(cfg.desk_bin),
+        mi("显示桌面便利贴", Act::Toggle("desk_note")).check(cfg.desk_note),
+        mi("新建桌面便利贴", Act::NoteNew),
+        mi("新建桌面项目文件夹...", Act::FolderNew),
+        mi("挂载任意盘文件夹到桌面...", Act::FolderMount),
+        mi("新建桌面图标分类框...", Act::ShelfGroupNew),
+        mi("打开常用 / API 存档", Act::VaultOpen),
+        mi("一键智能分类桌面", Act::ShelfAutoClassify(false)),
+        mi("打开 / 关闭独立音乐与歌词浮窗", Act::ToggleMusicWin),
+        mi("系统托盘 (^)", Act::OpenTray),
+        mi("资源与后台监视", Act::Monitor),
+        sep(),
+        mi(t!("menu.settings"), Act::Settings),
+        sep(),
+        mi(t!("menu.quit"), Act::Quit),
+    ]);
     v
 }
 

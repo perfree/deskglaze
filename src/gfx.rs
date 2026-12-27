@@ -122,21 +122,27 @@ pub struct Gfx {
     /// 主题插件的配色，盖过 pal
     pub tones: Option<[(u32, u32); 2]>,
     pub accent: C,
-    /// 边框、阴影强弱（1 为默认），字体序号
+    /// 边框、阴影强弱（1 为默认）、阴影距离(px)与方向(度)、液态高光强度
     pub edge: f32,
     pub shadow: f32,
+    pub shadow_dist: f32,
+    pub shadow_angle: f32,
+    pub lens_power: f32,
     /// 底板的画法，见 config::FINISHES
     pub finish: std::cell::Cell<u8>,
     font: u8,
     /// (正文, 图标) 字体；Windows 10 没有 Win11 的新字体，用旧的
     fams: (PCWSTR, PCWSTR),
     old_icons: bool,
-    /// 当前材质：风格、底色不透明度、模糊强度
+    /// 当前材质：风格、底色不透明度、模糊强度、自定义玻璃染色
     pub style: u8,
     pub alpha: f32,
     pub blur: f32,
+    pub glass_tint: Option<u32>,
     /// 文字颜色覆盖：0 跟随主题 1 浅色 2 深色
     pub ink: std::cell::Cell<u8>,
+    /// 桌面卡片与桌面小组件统一文字色覆盖（RGB；为 Some 时覆盖 fg/fg2）
+    pub desktop_ink: std::cell::Cell<Option<u32>>,
     /// 液态玻璃的渐变画刷（表面、边缘），首次使用时创建
     grads: std::cell::OnceCell<Option<(ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>>,
     /// 当前表面左上角（相对主屏的物理像素）；有值时液态玻璃边缘折射壁纸
@@ -188,7 +194,7 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, shadow_dist: 4.0, shadow_angle: 90.0, lens_power: 1.0, finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, glass_tint: None, ink: Default::default(), desktop_ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -240,12 +246,25 @@ impl Gfx {
     pub fn can_lens(&self) -> bool { self.comp.is_some() }
 
     // 主题色
-    pub fn lit(&self) -> bool { match self.ink.get() { 1 => true, 2 => false, _ => self.dark } }
+    pub fn lit(&self) -> bool {
+        if let Some(c) = self.desktop_ink.get() {
+            return crate::wall::lum((c & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, ((c >> 16) & 0xFF) as f32 / 255.0) > 0.52;
+        }
+        match self.ink.get() { 1 => true, 2 => false, _ => self.dark }
+    }
     /// 当前配色的 (底色, 文字)
     fn duo(&self) -> (u32, u32) { if let Some([d, l]) = self.tones { return if self.dark { d } else { l }; } let p = &crate::config::PALS[self.pal as usize]; if self.dark { p.dark } else { p.light } }
     pub fn base(&self, a: f32) -> C { rgba(self.duo().0, a) }
-    pub fn fg(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.97); } if self.lit() { rgba(0xFFFFFF, 0.95) } else { rgba(0x101012, 0.92) } }
-    pub fn fg2(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.64); } if self.lit() { rgba(0xFFFFFF, 0.60) } else { rgba(0x000000, 0.64) } }
+    pub fn fg(&self) -> C {
+        if let Some(c) = self.desktop_ink.get() { return rgba(c, 0.96); }
+        if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.97); }
+        if self.lit() { rgba(0xFFFFFF, 0.95) } else { rgba(0x101012, 0.92) }
+    }
+    pub fn fg2(&self) -> C {
+        if let Some(c) = self.desktop_ink.get() { return rgba(c, 0.68); }
+        if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.64); }
+        if self.lit() { rgba(0xFFFFFF, 0.60) } else { rgba(0x000000, 0.64) }
+    }
     pub fn tint(&self, style: u8, alpha: f32) -> C {
         use crate::config::*;
         let a = match style {
@@ -254,6 +273,7 @@ impl Gfx {
             SOLID => alpha.max(0.9),
             _ => alpha,
         };
+        if let Some(c) = self.glass_tint { return rgba(c, a); }
         if self.pal > 0 { return self.base(a); }
         rgba(match (self.dark, style == SOLID) { (true, false) => 0x1E1E20, (true, true) => 0x242426, (false, false) => 0xF6F6F8, _ => 0xF2F2F4 }, a)
     }
@@ -627,24 +647,98 @@ impl Gfx {
             Some((body, rim))
         }).as_ref()
     }
-    /// 液态玻璃的表面光泽：顶部高光、极细的亮边、外侧加深的轮廓
+    /// 液态玻璃的表面高光与立体倒角（纯 GPU 零卡顿：保留左上→右下对角玻璃高光与柔润内倒角，由 `lens_power` 控制强度）
     pub fn liquid(&self, r: R, rad: f32) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 4.0) { return; }
         let Some((body, rim)) = self.grads() else { return };
-        let k = if self.dark { 0.62 } else { 1.0 };
-        unsafe {
-            body.SetStartPoint(Vector2 { X: r.x, Y: r.y });
-            body.SetEndPoint(Vector2 { X: r.x, Y: r.y + r.h });
-            body.SetOpacity(k);
-            self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, body);
-            for (d, a) in [(1.5, 0.13), (2.6, 0.06)] { self.stroke(r.inset(d), (rad - d).max(0.0), rgba(0xFFFFFF, a * k * self.edge), 1.2); }
-            let q = r.inset(0.5);
-            rim.SetStartPoint(Vector2 { X: r.x, Y: r.y });
-            rim.SetEndPoint(Vector2 { X: r.x, Y: r.y + r.h });
-            rim.SetOpacity((if self.dark { 0.75 } else { 1.0 } * self.edge).min(1.0));
-            self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2(), radiusX: (rad - 0.5).max(0.0), radiusY: (rad - 0.5).max(0.0) }, rim, 1.0, None);
+        let hi = self.lens_power.clamp(0.0, 2.0);
+        if let Some(c) = self.glass_tint {
+            self.wash(r, rad, &[rgba(c, 0.24), rgba(c, 0.08), rgba(c, 0.16)]);
         }
-        self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, if self.dark { 0.50 } else { 0.20 }), 0.8);
+        if hi > 0.01 {
+            self.wash(r, rad, &[
+                rgba(0xFFFFFF, (if self.dark { 0.18 } else { 0.34 } * hi).min(0.65)),
+                rgba(0xFFFFFF, 0.0),
+                rgba(0xFFFFFF, (if self.dark { 0.07 } else { 0.16 } * hi).min(0.32)),
+            ]);
+            let k = (if self.dark { 0.84 } else { 1.0 } * hi).min(1.35);
+            unsafe {
+                body.SetStartPoint(Vector2 { X: r.x, Y: r.y });
+                body.SetEndPoint(Vector2 { X: r.x + r.w * 0.45, Y: r.y + r.h });
+                body.SetOpacity(k.min(1.0));
+                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, body);
+                for (d, a, w) in [(1.5, 0.26, 1.5), (3.1, 0.11, 1.4)] {
+                    self.stroke(r.inset(d), (rad - d).max(0.0), rgba(0xFFFFFF, (a * k).min(0.55)), w);
+                }
+                let q = r.inset(0.75);
+                rim.SetStartPoint(Vector2 { X: r.x, Y: r.y });
+                rim.SetEndPoint(Vector2 { X: r.x + r.w * 0.82, Y: r.y + r.h });
+                rim.SetOpacity((if self.dark { 0.90 } else { 1.0 } * hi).min(1.0));
+                self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2(), radiusX: (rad - 0.75).max(0.0), radiusY: (rad - 0.75).max(0.0) }, rim, 1.35, None);
+            }
+        }
+        if let Some(c) = self.glass_tint {
+            self.stroke(r.inset(1.2), (rad - 1.2).max(0.0), rgba(c, (0.38 * self.edge.max(0.5)).min(0.65)), 1.2);
+        }
+        if self.edge > 0.01 {
+            self.stroke(r.inset(0.25), (rad - 0.25).max(0.0), rgba(0, (if self.dark { 0.14 } else { 0.08 } * self.edge).min(0.18)), 0.55);
+        }
+    }
+    /// 在当前 D2D 变换基础上平移 (dx, dy) 后执行绘制，结束后自动恢复原变换
+    pub fn shifted(&self, dx: f32, dy: f32, f: impl FnOnce()) {
+        if dx.abs() < 0.001 && dy.abs() < 0.001 { f(); return; }
+        unsafe {
+            let mut old = Matrix3x2::default();
+            self.rt.GetTransform(&mut old);
+            let mut next = old;
+            next.M31 += dx * old.M11 + dy * old.M21;
+            next.M32 += dx * old.M12 + dy * old.M22;
+            self.rt.SetTransform(&next);
+            f();
+            self.rt.SetTransform(&old);
+        }
+    }
+    /// 在当前 D2D 变换基础上绕 (cx, cy) 顺时针旋转 deg 度后执行绘制，结束后自动恢复原变换
+    pub fn rotated(&self, cx: f32, cy: f32, deg: f32, f: impl FnOnce()) {
+        if deg.abs() < 0.01 { f(); return; }
+        unsafe {
+            let mut old = Matrix3x2::default();
+            self.rt.GetTransform(&mut old);
+            let rad = deg.to_radians();
+            let (c, sn) = (rad.cos(), rad.sin());
+            let rot = Matrix3x2 { M11: c, M12: sn, M21: -sn, M22: c, M31: cx - cx * c + cy * sn, M32: cy - cx * sn - cy * c };
+            let next = Matrix3x2 {
+                M11: rot.M11 * old.M11 + rot.M12 * old.M21, M12: rot.M11 * old.M12 + rot.M12 * old.M22,
+                M21: rot.M21 * old.M11 + rot.M22 * old.M21, M22: rot.M21 * old.M12 + rot.M22 * old.M22,
+                M31: rot.M31 * old.M11 + rot.M32 * old.M21 + old.M31, M32: rot.M31 * old.M12 + rot.M32 * old.M22 + old.M32,
+            };
+            self.rt.SetTransform(&next);
+            f();
+            self.rt.SetTransform(&old);
+        }
+    }
+    /// 在当前 D2D 变换基础上按 (sx, sy) 缩放局部坐标后执行绘制，结束后自动恢复原变换
+    pub fn scaled(&self, sx: f32, sy: f32, f: impl FnOnce()) {
+        if (sx - 1.0).abs() < 0.001 && (sy - 1.0).abs() < 0.001 { f(); return; }
+        unsafe {
+            let mut old = Matrix3x2::default();
+            self.rt.GetTransform(&mut old);
+            let sc = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: 0.0, M32: 0.0 };
+            let next = Matrix3x2 {
+                M11: sc.M11 * old.M11 + sc.M12 * old.M21, M12: sc.M11 * old.M12 + sc.M12 * old.M22,
+                M21: sc.M21 * old.M11 + sc.M22 * old.M21, M22: sc.M21 * old.M12 + sc.M22 * old.M22,
+                M31: sc.M31 * old.M11 + sc.M32 * old.M21 + old.M31, M32: sc.M31 * old.M12 + sc.M32 * old.M22 + old.M32,
+            };
+            self.rt.SetTransform(&next);
+            f();
+            self.rt.SetTransform(&old);
+        }
+    }
+    /// 绕矩形中心旋转绘制位图（deg 为顺时针角度）
+    pub fn image_rot(&self, b: &ID2D1Bitmap, r: R, op: f32, deg: f32) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 { return; }
+        if deg.abs() < 0.01 { return self.image(b, r, op); }
+        self.rotated(r.x + r.w / 2.0, r.y + r.h / 2.0, deg, || self.image(b, r, op));
     }
     /// 玻璃边缘的折射：把壁纸按凸透镜弧度向内弯折，只处理最外一圈
     fn refract(&self, r: R, rad: f32) {
@@ -746,22 +840,38 @@ impl Gfx {
             _ => self.glass_plate(r, rad, (style, alpha)),
         }
     }
-    /// 玻璃板：阴影、底色、描边
+    /// 玻璃板：柔和定向阴影、底色、描边
     fn glass_plate(&self, r: R, rad: f32, (style, alpha): (u8, f32)) {
         if style == crate::config::CLEAR {
             self.fill(r, rad, self.tint(style, alpha));
             return;
         }
-        // 柔和的投影：越往外越淡
-        for i in 0..8 {
-            let d = i as f32 * 1.35 + 0.6;
-            let k = 1.0 - i as f32 / 8.0;
-            self.stroke(R::new(r.x - d, r.y - d + 1.2, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, 0.075 * k * k * self.shadow), 1.5);
+        let pad = r.x.min(r.y);
+        if pad >= 3.0 && self.shadow > 0.005 {
+            let ang = self.shadow_angle.to_radians();
+            let max_dist = (pad - 4.0).max(0.0);
+            let dist = self.shadow_dist.min(max_dist);
+            let (ox, oy) = (dist * ang.cos(), dist * ang.sin());
+            let spread = (pad - dist).min(14.0).max(3.0);
+            const STEPS: usize = 10;
+            for i in 0..STEPS {
+                let t = (i as f32 + 0.5) / STEPS as f32;
+                let d = t * spread;
+                let k = 1.0 - t;
+                let lx = r.x - d - (-ox).max(0.0) * t;
+                let ty = r.y - d - (-oy).max(0.0) * t;
+                let rx = r.x + r.w + d + ox.max(0.0) * t;
+                let by = r.y + r.h + d + oy.max(0.0) * t;
+                let a = (0.068 * k * k * self.shadow).min(0.42);
+                self.stroke(R::new(lx, ty, rx - lx, by - ty), rad + d, rgba(0, a), (spread / 7.0).max(1.35));
+            }
         }
         self.fill(r, rad, self.wear(r, self.tint(style, alpha)));
-        if style == crate::config::LIQUID { self.refract(r, rad); return self.liquid(r, rad); }
-        self.stroke(r.inset(0.5), rad - 0.5, rgba(0xFFFFFF, (if self.dark { 0.20 } else { 0.65 } * self.edge).min(1.0)), 1.0);
-        self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, (if self.dark { 0.45 } else { 0.14 } * self.edge).min(1.0)), 0.8);
+        if style == crate::config::LIQUID { return self.liquid(r, rad); }
+        self.stroke(r.inset(0.5), (rad - 0.5).max(0.0), rgba(0xFFFFFF, (if self.dark { 0.20 } else { 0.65 } * self.edge).min(1.0)), 1.0);
+        if pad >= 1.0 {
+            self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, (if self.dark { 0.32 } else { 0.12 } * self.edge).min(0.18)), 0.75);
+        }
     }
 }
 
@@ -1141,6 +1251,10 @@ impl Surface {
         if let Some((p, _)) = self.glass.as_ref().and_then(|gl| gl.pane.as_ref()) {
             p.notify_on_present(note, once);
         }
+    }
+    /// 当前这块玻璃背后实测的实时背景亮度（0..1，含 Wallpaper Engine 等动态壁纸）
+    pub fn live_lum(&self) -> Option<f32> {
+        self.glass.as_ref().and_then(|gl| gl.pane.as_ref()).and_then(|(p, _)| p.lum())
     }
 
     /// 真玻璃开着时把形状交给它，并在两种画刷之间切换；返回图层应有的不透明度

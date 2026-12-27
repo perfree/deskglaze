@@ -36,7 +36,7 @@ unsafe impl<T> Send for Free<T> {}
 struct Core { dev: Free<ID3D11Device>, wake: isize, gen: usize, ui: isize }
 /// 一块玻璃：窗口位置（屏幕物理像素）、窗口内的圆角矩形、模糊强度
 #[derive(Clone)]
-struct Slot { id: usize, x: i32, y: i32, w: i32, h: i32, shapes: Vec<([f32; 4], f32)>, blur: f32, scale: f32, chain: Free<IDXGISwapChain1>, on: bool, dirty: bool, first_frame: FirstFrame }
+struct Slot { id: usize, x: i32, y: i32, w: i32, h: i32, shapes: Vec<([f32; 4], f32)>, blur: f32, scale: f32, chain: Free<IDXGISwapChain1>, on: bool, dirty: bool, first_frame: FirstFrame, lum: Option<f32> }
 
 /// 只有要求等待首帧的面板才延后切换画刷。尺寸改变时交换链要重新分配。
 #[derive(Clone, Copy, Default)]
@@ -64,6 +64,19 @@ static NEXT: AtomicUsize = AtomicUsize::new(1);
 /// 自检统计：捕获到的帧数、实际重画的次数
 pub static SEEN: AtomicU32 = AtomicU32::new(0);
 pub static DREW: AtomicU32 = AtomicU32::new(0);
+static LIVE_LUM: AtomicU32 = AtomicU32::new(u32::MAX);
+pub fn live_lum() -> Option<f32> {
+    let v = LIVE_LUM.load(Relaxed);
+    (v <= 1000).then(|| v as f32 / 1000.0)
+}
+static POWER: AtomicU32 = AtomicU32::new(100);
+pub fn set_power(p: f32) {
+    let v = (p.clamp(0.0, 2.5) * 100.0).round() as u32;
+    if POWER.swap(v, Relaxed) != v {
+        for s in SLOTS.lock().unwrap().iter_mut() { s.dirty = true; }
+        wake();
+    }
+}
 
 /// 取景时要略过的窗口（我们自己的）
 static KIN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
@@ -132,8 +145,11 @@ impl Pane {
         };
         let chain = chain.map_err(|e| log(&format!("液态玻璃画布: {e}"))).ok()?;
         let id = NEXT.fetch_add(1, Relaxed);
-        SLOTS.lock().unwrap().push(Slot { id, x: 0, y: 0, w: 0, h: 0, shapes: vec![], blur: 1.0, scale, chain: Free(chain.clone()), on: false, dirty: false, first_frame: FirstFrame::default() });
+        SLOTS.lock().unwrap().push(Slot { id, x: 0, y: 0, w: 0, h: 0, shapes: vec![], blur: 1.0, scale, chain: Free(chain.clone()), on: false, dirty: false, first_frame: FirstFrame::default(), lum: None });
         Some(Pane { id, chain })
+    }
+    pub fn lum(&self) -> Option<f32> {
+        SLOTS.lock().unwrap().iter().find(|s| s.id == self.id).and_then(|s| s.lum)
     }
     fn edit(&self, f: impl FnOnce(&mut Slot) -> bool) {
         let hit = SLOTS.lock().unwrap().iter_mut().find(|s| s.id == self.id).is_some_and(|s| { let d = f(s); s.dirty |= d; d });
@@ -608,9 +624,11 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: size.0 as f32, Height: size.1 as f32, MaxDepth: 1.0, ..Default::default() }]));
                 for (r, rad) in &q.shapes {
                     if r[2] <= 1.0 || r[3] <= 1.0 { continue; }
+                    let power = POWER.load(Relaxed) as f32 / 100.0;
                     let short = r[2].min(r[3]);
-                    let band = (short * 0.42).min(26.0 * q.scale).max(2.0);
-                    let c = Consts { rect: *r, off: [(q.x - ox) as f32, (q.y - oy) as f32], tex: [back.w as f32, back.h as f32], rad: rad.min(short / 2.0), band, push: band * 1.7, lod: q.blur * 3.6 };
+                    let band = (short * 0.42).min((26.0 * (0.45 + 0.55 * power.min(2.0))) * q.scale).max(2.0);
+                    let push = band * 1.7 * power;
+                    let c = Consts { rect: *r, off: [(q.x - ox) as f32, (q.y - oy) as f32], tex: [back.w as f32, back.h as f32], rad: rad.min(short / 2.0), band, push, lod: q.blur * 3.6 };
                     ctx.UpdateSubresource(&cb, 0, None, &c as *const _ as _, 0, 0);
                     ctx.RSSetScissorRects(Some(&[RECT { left: r[0] as i32 - 1, top: r[1] as i32 - 1, right: (r[0] + r[2]) as i32 + 2, bottom: (r[1] + r[3]) as i32 + 2 }]));
                     ctx.Draw(3, 0);

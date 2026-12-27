@@ -59,6 +59,10 @@ impl Layout {
         self.put(&mut n);
         // 经典风格会把边距改动几个像素，不算换了布局
         if n.margin > 0.0 && c.margin > 0.0 { n.margin = c.margin; }
+        if !c.bar && n.dock && n.bar_pos == 0 {
+            n.bar = false;
+            if !n.apps_button && c.apps_button { n.apps_button = true; }
+        }
         n == *c
     }
 

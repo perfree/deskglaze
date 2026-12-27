@@ -35,11 +35,11 @@ impl Put {
 }
 
 pub struct Layer {
-    plug: String, pub name: String, pub surf: Surface, pub at: (f32, f32), size: (f32, f32), draw: Vec<Op>, hit: bool, deep: bool, glass: Option<f32>, near: f32,
+    pub plug: String, pub name: String, pub surf: Surface, pub at: (f32, f32), pub size: (f32, f32), draw: Vec<Op>, hit: bool, pub deep: bool, glass: Option<f32>, near: f32,
     /// 上次告诉插件的鼠标位置，不在附近时为空
     met: Option<(f32, f32)>,
     /// 要重画：内容变了，或者图片还没读好
-    dirty: bool, down: bool, over: bool, moved: Instant, down_at: Instant,
+    pub dirty: bool, down: bool, over: bool, pub selected: bool, moved: Instant, down_at: Instant,
 }
 impl Layer {
     /// 样子变了就换一个窗口：穿透、玻璃都是建窗口时定下的
@@ -54,7 +54,7 @@ impl Layer {
     fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { (self.surf, self.dirty) = (s, true); } }
     fn new(g: &Gfx, plug: &str, name: &str, scale: f32) -> Option<Layer> {
         let now = Instant::now();
-        Some(Layer { plug: plug.into(), name: name.into(), surf: Self::window(g, scale, true, false, false)?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now })
+        Some(Layer { plug: plug.into(), name: name.into(), surf: Self::window(g, scale, true, false, false)?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: true, down: false, over: false, selected: false, moved: now, down_at: now })
     }
 }
 
@@ -82,7 +82,8 @@ impl App {
             if l.surf.scale != scale { l.renew(&self.g, scale); }
             l.surf.follow();
             // 开关了插槽插件，或者顶栏换了高度
-            if l.surf.shown.get() && l.surf.h != l.high(scale, tall) { l.dirty = true; }
+            let pad_px = if l.glass.is_some() { (24.0 * scale).round() as i32 } else { 0 };
+            if l.surf.shown.get() && l.surf.h != l.high(scale, tall) + pad_px * 2 { l.dirty = true; }
             if full && l.surf.shown.get() { l.surf.show(false); l.dirty = true; }
         }
         let now = self.space();
@@ -174,10 +175,46 @@ impl App {
                     self.layers.len() - 1
                 }
             };
+            let mut nx = p.x.unwrap_or(self.layers[k].at.0);
+            let mut ny = p.y.unwrap_or(self.layers[k].at.1);
+            let lsize = (p.w.unwrap_or(self.layers[k].size.0).clamp(0.0, sw), p.h.unwrap_or(self.layers[k].size.1).clamp(0.0, sh));
+            if self.layers[k].deep && self.layers[k].down && (p.x.is_some() || p.y.is_some()) {
+                let alt_down = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0 as i32) } < 0;
+                if !alt_down {
+                    const SNAP: f32 = 22.0;
+                    const COL_GAP: f32 = 16.0;
+                    const ROW_GAP: f32 = 12.0;
+                    let mut peers: Vec<(f32, f32, f32, f32)> = self.shelves.iter()
+                        .map(|s| (s.at.0, s.at.1, s.size.0, s.size.1))
+                        .collect();
+                    for f in &self.folders {
+                        peers.push((f.at.0, f.at.1, f.size.0, f.size.1));
+                    }
+                    for (i, ol) in self.layers.iter().enumerate() {
+                        if i != k && ol.deep && ol.surf.shown.get() && ol.size.0 > 10.0 && ol.size.1 > 10.0 {
+                            peers.push((ol.at.0, ol.at.1, ol.size.0, ol.size.1));
+                        }
+                    }
+                    let (mut best_x, mut best_dx) = (nx, SNAP + 1.0);
+                    let (mut best_y, mut best_dy) = (ny, SNAP + 1.0);
+                    for (ox, oy, ow, oh) in peers {
+                        for cand in [ox, ox + ow - lsize.0, ox + ow + COL_GAP, ox - lsize.0 - COL_GAP] {
+                            let d = (nx - cand).abs();
+                            if d < best_dx { best_dx = d; best_x = cand; }
+                        }
+                        for cand in [oy, oy + oh - lsize.1, oy + oh + ROW_GAP, oy - lsize.1 - ROW_GAP] {
+                            let d = (ny - cand).abs();
+                            if d < best_dy { best_dy = d; best_y = cand; }
+                        }
+                    }
+                    if best_dx <= SNAP { nx = best_x; }
+                    if best_dy <= SNAP { ny = best_y; }
+                }
+            }
             let l = &mut self.layers[k];
             let (at, size) = (l.at, l.size);
-            l.at = (p.x.unwrap_or(at.0), p.y.unwrap_or(at.1));
-            l.size = (p.w.unwrap_or(size.0).clamp(0.0, sw), p.h.unwrap_or(size.1).clamp(0.0, sh));
+            l.at = (nx, ny);
+            l.size = lsize;
             let was = (l.hit, l.deep, l.glass);
             (l.hit, l.deep) = (p.hit.unwrap_or(l.hit), p.deep.unwrap_or(l.deep));
             if let Some(r) = p.glass { l.glass = Some(r).filter(|r| *r >= 0.0).map(|r| r.min(100.0)); }
@@ -187,12 +224,22 @@ impl App {
             if let Some(d) = p.draw.filter(|d| *d != l.draw) { (l.draw, l.dirty) = (d, true); }
             l.dirty |= l.size != size;
             // 只是挪动就不重画
-            if !l.dirty && l.at != at { let (x, y) = pos(q, self.scale, l.at); l.surf.shift(x, y); }
+            if !l.dirty && l.at != at {
+                let (x, y) = pos(q, self.scale, l.at);
+                let pad_px = if l.glass.is_some() { (24.0 * self.scale).round() as i32 } else { 0 };
+                l.surf.shift(x - pad_px, y - pad_px);
+            }
         }
         self.layer_draw();
     }
     /// 画布重建后全部重画
     pub fn layer_redraw(&mut self) { for l in &mut self.layers { l.dirty = true; } self.layer_draw(); }
+    /// 毛玻璃/液态玻璃切换后重建图层窗口并重画
+    pub fn layer_rebuild(&mut self) {
+        let scale = self.scale;
+        for l in &mut self.layers { l.renew(&self.g, scale); }
+        self.layer_draw();
+    }
     pub fn layer_draw(&mut self) {
         if self.full || !self.layers.iter().any(|l| l.dirty) { return; }
         let (s, q, tall) = (self.scale, self.screen, self.slot_tall());
@@ -208,14 +255,36 @@ impl App {
             if wait.get() && l.surf.shown.get() { continue; }
             let was_shown = l.surf.shown.get();
             let (x, y) = pos(q, s, l.at);
-            l.surf.place(x, y, (l.size.0 * s).ceil() as i32, l.high(s, tall));
-            let (full, look) = (R::new(0.0, 0.0, l.size.0, l.size.1), (self.cfg.style, self.cfg.alpha));
+            let pad = if l.glass.is_some() { 24.0 } else { 0.0 };
+            let pad_px = (pad * s).round() as i32;
+            l.surf.place(x - pad_px, y - pad_px, (l.size.0 * s).ceil() as i32 + pad_px * 2, l.high(s, tall) + pad_px * 2);
+            let layer_alpha = if l.deep { self.cfg.shelf_alpha } else { self.cfg.alpha };
+            let (full, look) = (R::new(pad, pad, l.size.0, l.size.1), (self.cfg.style, layer_alpha));
             let glass = l.glass.map(|r| r.min(full.w.min(full.h) / 2.0));
             if let Some(r) = glass {
                 l.surf.liquid.set(look.0 == crate::config::LIQUID);
                 l.surf.glass((look.0 < crate::config::CLEAR).then_some(full), r, self.cfg.blur);
             }
-            l.surf.draw(&self.g, |g| { if let Some(r) = glass { g.plate(full, r, look); } canvas::draw(g, full, 1.0, s, &l.draw, pic); });
+            let desk_ink = (l.deep || l.glass.is_some()).then(|| self.desktop_ink(look.1, l.surf.live_lum()));
+            let selected = l.selected;
+            l.surf.draw(&self.g, |g| {
+                g.desktop_ink.set(desk_ink);
+                if let Some(r) = glass { g.plate(full, r, look); }
+                canvas::draw(g, full, 1.0, s, &l.draw, pic);
+                if selected {
+                    let r = glass.unwrap_or(12.0);
+                    let mut tint = g.accent;
+                    tint.a = 0.05;
+                    g.fill(full.inset(0.5), (r - 0.5).max(2.0), tint);
+                    let mut edge = g.accent;
+                    edge.a = 0.92;
+                    g.stroke(full.inset(1.0), (r - 1.0).max(2.0), edge, 2.2);
+                    let chk = R::new(full.x + 8.0, full.y + 8.0, 16.0, 16.0);
+                    g.fill(chk, 8.0, g.accent);
+                    g.glyph(0xE73E, chk, 9.0, rgba(0xFFFFFF, 1.0));
+                }
+                g.desktop_ink.set(None);
+            });
             if !was_shown && l.surf.shown.get() && !l.deep {
                 newly_shown_top.push(crate::app::Obstruction::new(&l.surf));
             }
@@ -277,6 +346,16 @@ impl App {
         self.plugins.layer_event(&l.plug.clone(), &format!("{{\"name\":{},\"type\":\"wheel\",\"delta\":{}}}", crate::live::quote(&l.name), d as f32 / 120.0));
         true
     }
+    /// 由对齐/编组移动更新桌面图层位置，并通知插件持久化保存新坐标
+    pub fn layer_move_to(&mut self, k: usize, nx: f32, ny: f32) {
+        let Some(l) = self.layers.get_mut(k) else { return };
+        l.at = (nx, ny);
+        let (x, y) = pos(self.screen, self.scale, l.at);
+        let pad_px = if l.glass.is_some() { (24.0 * self.scale).round() as i32 } else { 0 };
+        l.surf.shift(x - pad_px, y - pad_px);
+        let (plug, name) = (l.plug.clone(), l.name.clone());
+        self.plugins.layer_event(&plug, &format!("{{\"name\":{},\"type\":\"align\",\"x\":{nx:.1},\"y\":{ny:.1}}}", crate::live::quote(&name)));
+    }
     /// 图层上的鼠标：按下之后一直跟到松开。不是图层返回假
     pub fn layer_mouse(&mut self, h: isize, what: &str, b: u8) -> bool {
         let Some(k) = self.layers.iter().position(|l| l.surf.hwnd.0 as isize == h) else { return false };
@@ -284,6 +363,14 @@ impl App {
         unsafe { let _ = GetCursorPos(&mut c); }
         let (x, y) = ((c.x - self.screen.left) as f32 / self.scale, (c.y - self.screen.top) as f32 / self.scale);
         let pace = (1000 / self.hz.max(60)).saturating_sub(1).clamp(3, 15) as u128;
+        if what == "down" && b == 0 && self.layers[k].deep
+            && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32) } < 0
+        {
+            self.layers[k].selected = !self.layers[k].selected;
+            self.layers[k].dirty = true;
+            self.layer_draw();
+            return true;
+        }
         let l = &mut self.layers[k];
         let mut say = what;
         match what {
@@ -300,11 +387,41 @@ impl App {
             }
             _ => {}
         }
-        let (plug, name) = (l.plug.clone(), l.name.clone());
+        let (plug, name, is_deep, is_sel, final_at) = (l.plug.clone(), l.name.clone(), l.deep, l.selected, l.at);
         if what == "up" && b == 1 {
-            if let Some(i) = self.plugins.list.iter().position(|p| p.id == plug) { let m = self.plugin_menu(i); self.toggle(popup::Kind::Menu(m), popup::At::Point(x, y)); }
+            if let Some(i) = self.plugins.list.iter().position(|p| p.id == plug) {
+                let mut m = vec![];
+                if is_deep {
+                    let key = format!("layer:{plug}:{name}");
+                    let sel_cnt = self.shelves.iter().filter(|s| s.selected).count()
+                        + self.layers.iter().filter(|l| l.deep && l.selected).count();
+                    m.push(popup::mi(
+                        if is_sel { "取消选中此组件 (Ctrl+点击)" } else { "选中此组件用于对齐 (Ctrl+点击)" },
+                        popup::Act::ShelfAlign(10, key.clone()),
+                    ).check(is_sel));
+                    if sel_cnt >= 2 {
+                        m.extend([
+                            popup::mi(&format!("已选 {sel_cnt} 项：左对齐"), popup::Act::ShelfAlign(3, key.clone())),
+                            popup::mi(&format!("已选 {sel_cnt} 项：右对齐"), popup::Act::ShelfAlign(4, key.clone())),
+                            popup::mi(&format!("已选 {sel_cnt} 项：顶对齐"), popup::Act::ShelfAlign(5, key.clone())),
+                            popup::mi(&format!("已选 {sel_cnt} 项：底对齐"), popup::Act::ShelfAlign(6, key.clone())),
+                            popup::mi(&format!("已选 {sel_cnt} 项：纵向等距排齐"), popup::Act::ShelfAlign(7, key.clone())),
+                            popup::mi(&format!("已选 {sel_cnt} 项：横向等距排齐"), popup::Act::ShelfAlign(8, key.clone())),
+                        ]);
+                    }
+                    if sel_cnt > 0 {
+                        m.push(popup::mi("取消多选", popup::Act::ShelfAlign(12, key.clone())));
+                    }
+                    m.push(popup::sep());
+                }
+                m.extend(self.plugin_menu(i));
+                self.toggle(popup::Kind::Menu(m), popup::At::Point(x, y));
+            }
         }
         self.plugins.layer_event(&plug, &format!("{{\"name\":{},\"type\":\"{say}\",\"x\":{x:.1},\"y\":{y:.1},\"button\":{b}}}", crate::live::quote(&name)));
+        if what == "up" && b == 0 && is_deep {
+            self.plugins.layer_event(&plug, &format!("{{\"name\":{},\"type\":\"align\",\"x\":{:.1},\"y\":{:.1}}}", crate::live::quote(&name), final_at.0, final_at.1));
+        }
         true
     }
 }

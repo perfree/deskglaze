@@ -237,10 +237,27 @@ fn curve(g: &Gfx, r: R, v: impl DoubleEndedIterator<Item = f32>, c: C) {
     }
 }
 
+pub fn is_protected_proc(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    let n = n.strip_suffix(".exe").unwrap_or(&n);
+    matches!(
+        n,
+        "" | "deskglaze" | "deskglaze-admin" | "explorer" | "dwm" | "csrss" | "lsass"
+            | "svchost" | "system" | "wininit" | "winlogon" | "services" | "smss"
+            | "fontdrvhost" | "registry" | "memory compression" | "idle"
+    )
+}
+
 impl app::App {
     pub fn open_monitor(&mut self, at: At) {
+        let was = matches!(self.pop, Some(Popup { kind: Kind::Monitor, .. }));
         self.toggle(Kind::Monitor, at);
-        if matches!(self.pop, Some(Popup { kind: Kind::Monitor, .. })) { start(self.ctl, true); }
+        if matches!(self.pop, Some(Popup { kind: Kind::Monitor, .. })) {
+            if !was {
+                if let Some(p) = &mut self.pop { p.tab = 1; }
+            }
+            start(self.ctl, true);
+        }
     }
     /// 采样到了：面板还开着就重绘，否则停止采样
     pub fn mon_tick(&mut self) { self.on_pop(|a| a.mon_draw()) }
@@ -322,8 +339,9 @@ impl app::App {
         }
         let b = self.battery_card(g, R::new(x0, y, cw, 0.0));
         if b > 0.0 { y += b; }
-        // 占用最多的应用
-        let list = R::new(x0, y, cw, 34.0 + 6.0 * 24.0 + 4.0);
+        // 占用最多的应用（扩展至前 10 个，悬停可安全结束进程）
+        let rows = 10usize;
+        let list = R::new(x0, y, cw, 34.0 + rows as f32 * 24.0 + 4.0);
         g.fill(list, g.soft(12.0), g.card());
         g.text(t!("monitor.top"), R::new(list.x + 12.0, y + 7.0, 100.0, 20.0), 12.0, true, Al::L, fg2);
         for (i, t) in [t!("monitor.cpu"), t!("monitor.memory")].into_iter().enumerate() {
@@ -334,11 +352,20 @@ impl app::App {
         }
         let mut v: Vec<&Proc> = s.procs.iter().collect();
         if p.tab == 0 { v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.mem.cmp(&a.mem))); } else { v.sort_by(|a, b| b.mem.cmp(&a.mem)); }
-        for (i, q) in v.into_iter().take(6).enumerate() {
-            let r = R::new(list.x + 12.0, y + 34.0 + i as f32 * 24.0, cw - 24.0, 24.0);
-            g.text(&q.name, R { w: r.w - 160.0, ..r }, 12.5, false, Al::L, fg);
-            g.text(&format!("{:.1}%", q.cpu), R::new(r.x + r.w - 150.0, r.y, 64.0, 24.0), 12.0, p.tab == 0, Al::R, if p.tab == 0 { fg } else { fg2 });
-            g.text(&size(q.mem), R::new(r.x + r.w - 82.0, r.y, 82.0, 24.0), 12.0, p.tab == 1, Al::R, if p.tab == 1 { fg } else { fg2 });
+        for (i, q) in v.into_iter().take(rows).enumerate() {
+            let r = R::new(list.x + 8.0, y + 34.0 + i as f32 * 24.0, cw - 16.0, 24.0);
+            let hovered = over(r);
+            if hovered { g.fill(r.inset(1.0), 6.0, g.hover()); }
+            let kb = R::new(r.x + r.w - 22.0, r.y + 3.0, 18.0, 18.0);
+            g.text(&q.name, R::new(r.x + 4.0, r.y, r.w - 180.0, r.h), 12.5, false, Al::L, fg);
+            g.text(&format!("{:.1}%", q.cpu), R::new(r.x + r.w - 172.0, r.y, 62.0, 24.0), 12.0, p.tab == 0, Al::R, if p.tab == 0 { fg } else { fg2 });
+            g.text(&size(q.mem), R::new(r.x + r.w - 106.0, r.y, 78.0, 24.0), 12.0, p.tab == 1, Al::R, if p.tab == 1 { fg } else { fg2 });
+            if hovered && !is_protected_proc(&q.name) {
+                let hot = over(kb);
+                g.fill(kb, 9.0, if hot { rgba(0xFF3B30, 1.0) } else { rgba(0xFF453A, 0.85) });
+                g.glyph(0xE711, kb, 8.5, rgba(0xFFFFFF, 1.0));
+                hits.push((kb, Act::KillProc(q.name.clone())));
+            }
         }
         y += list.h + 8.0;
         for (i, (t, e)) in [(t!("monitor.taskmgr"), "taskmgr.exe"), (t!("monitor.resmon"), "resmon.exe")].into_iter().enumerate() {

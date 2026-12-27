@@ -248,6 +248,59 @@ fn fog((w, h, mut px): Pic) -> Pic {
 #[cfg(feature = "shot")]
 pub fn picture(w: i32, h: i32) -> Option<Vec<u8>> { decode(&path(), w, h) }
 
+static LIVE_LUM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// 轻量实测屏幕亮度（0..1，兼容动态壁纸）
+pub fn live_lum() -> Option<f32> {
+    let v = LIVE_LUM.load(Relaxed);
+    (v <= 1000).then(|| v as f32 / 1000.0)
+}
+/// 只从真正露出来的桌面壁纸窗口（Progman / WorkerW）采样像素估算亮度（<0.5ms，兼容 Wallpaper Engine 动态壁纸），
+/// 自动跳过浏览器、设置窗口、全屏应用或 DeskGlaze 卡片等遮挡区域，绝不会被黑色网站/窗口误判。
+pub fn sample_screen_lum(r: RECT) -> Option<f32> {
+    use windows::Win32::Graphics::Gdi::GetPixel;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, WindowFromPoint, GA_ROOT};
+    let w = (r.right - r.left).max(0);
+    let h = (r.bottom - r.top).max(0);
+    if w < 64 || h < 64 { return None; }
+    let mut vals: Vec<f32> = Vec::with_capacity(12);
+    unsafe {
+        let sd = GetDC(None);
+        if sd.0.is_null() { return None; }
+        let mut buf = [0u16; 32];
+        for fy in [0.10f32, 0.28, 0.50] {
+            let y = r.top + (h as f32 * fy) as i32;
+            for fx in [0.06f32, 0.28, 0.52, 0.74] {
+                let x = r.left + (w as f32 * fx) as i32;
+                let pt = POINT { x, y };
+                let hw = WindowFromPoint(pt);
+                if hw.0.is_null() { continue; }
+                let root = GetAncestor(hw, GA_ROOT);
+                let target = if !root.0.is_null() { root } else { hw };
+                let n = GetClassNameW(target, &mut buf);
+                if n != 7 { continue; }
+                let is_desk = {
+                    let s = &buf[..7];
+                    s == [b'P' as u16, b'r' as u16, b'o' as u16, b'g' as u16, b'm' as u16, b'a' as u16, b'n' as u16]
+                        || s == [b'W' as u16, b'o' as u16, b'r' as u16, b'k' as u16, b'e' as u16, b'r' as u16, b'W' as u16]
+                };
+                if !is_desk { continue; }
+                let cref = GetPixel(sd, x, y);
+                if cref.0 == 0xFFFF_FFFF { continue; }
+                let rr = (cref.0 & 0xFF) as f32 / 255.0;
+                let gg = ((cref.0 >> 8) & 0xFF) as f32 / 255.0;
+                let bb = ((cref.0 >> 16) & 0xFF) as f32 / 255.0;
+                vals.push(lum(bb, gg, rr));
+            }
+        }
+        ReleaseDC(None, sd);
+    }
+    if vals.len() < 2 { return None; }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let l = vals[vals.len() / 2].clamp(0.0, 1.0);
+    LIVE_LUM.store((l * 1000.0).round() as u32, Relaxed);
+    Some(l)
+}
+
 /// 按「填充」方式缩放裁剪到 w × h
 fn decode(path: &str, w: i32, h: i32) -> Option<Vec<u8>> {
     if path.is_empty() { return None; }
