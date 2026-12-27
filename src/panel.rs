@@ -351,7 +351,9 @@ impl App {
     pub fn panel(&self, g: &Gfx, p: &Popup, id: &str, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let Some(q) = self.plugins.list.iter().find(|p| p.id == id) else { return (280.0, 60.0, 0.0) };
         let v = q.els();
-        let w = q.width;
+        let [el, _, er, _] = self.edges();
+        let sw = (self.screen.right - self.screen.left - el - er) as f32 / self.scale;
+        let w = q.width.min((sw - 2.0 * M - 16.0).max(220.0));
         let (x0, cw) = (M + 10.0, w - 20.0);
         let (fg, fg2) = (g.fg(), g.fg2());
         if v.is_empty() {
@@ -376,7 +378,7 @@ impl App {
         for r in &l.cards { let r = shift(*r); if seen(r) { g.fill(r, g.soft(12.0), g.card()); } }
         // 滚出去的部分点不到
         let inside = |hits: &mut Vec<(R, Act)>, r: R, a: Act| { let (a0, a1) = (r.y.max(view.y), (r.y + r.h).min(view.y + view.h)); if a1 > a0 { hits.push((R { y: a0, h: a1 - a0, ..r }, a)); } };
-        let live_panel = v.iter().any(|e| e.tag == Tag::Input && e.live);
+        let live_panel = v.iter().find(|e| e.tag == Tag::Input).is_some_and(|e| e.live);
         let mut nav = self.panel_nav.borrow_mut();
         nav.clear();
         let mut typed = false;

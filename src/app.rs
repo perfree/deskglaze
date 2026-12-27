@@ -701,17 +701,20 @@ impl App {
         self.hot_bad.clear();
         self.hot = self.cfg.hotkeys.len();
         let mut win = false;
-        let mut doubles: Vec<(u8, usize, bool)> = vec![];
+        let mut doubles: Vec<(u8, usize, bool, u64)> = vec![];
         for (i, h) in self.cfg.hotkeys.iter().enumerate() {
             if let Some(m) = crate::winkey::parse_double(&h.keys) {
                 if doubles.iter().any(|d| d.0 == m) {
                     log(&format!("快捷键冲突: {}", h.keys));
                     self.hot_bad.push(h.keys.clone());
                 } else {
+                    use std::hash::{Hash, Hasher};
+                    let mut hs = std::collections::hash_map::DefaultHasher::new();
+                    (i + 1, &h.target, &h.args).hash(&mut hs);
                     let vk = crate::winkey::double_vk(m).0 as u32;
                     let via_hk = unsafe { RegisterHotKey(Some(self.ctl), i as i32 + 1, MOD_NOREPEAT, vk) }.is_ok();
                     if !via_hk { log(&format!("双击快捷键未能注册原生热键（将回退为消息投递）: {}", h.keys)); }
-                    doubles.push((m, i + 1, via_hk));
+                    doubles.push((m, i + 1, via_hk, hs.finish()));
                 }
                 continue;
             }
@@ -989,7 +992,7 @@ impl App {
         bar + if dock { self.dock.reserve(c) } else { 0.0 }
     }
     /// 各边要占的物理像素：左 上 右 下
-    fn edges(&self) -> [i32; 4] {
+    pub(crate) fn edges(&self) -> [i32; 4] {
         let c = &self.cfg;
         let px = |v: f32| (v * self.scale).round() as i32;
         let side = |p: u8| if c.dock_room() && c.dock_pos == p { px(self.dock.reserve(c)) } else { 0 };

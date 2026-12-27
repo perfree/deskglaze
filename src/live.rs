@@ -243,7 +243,7 @@ impl Link {
         use std::os::windows::process::CommandExt;
         let e = |e: std::io::Error| t!("plugin.js.start", e);
         // 0x0800_4000：不要控制台窗口，低于普通优先级
-        let mut c = Command::new(std::env::current_exe().map_err(e)?).arg("--plugin-host").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x0800_4000).spawn().map_err(e)?;
+        let mut c = Command::new(std::env::current_exe().map_err(e)?).arg("--plugin-host").env("DESKGLAZE_HOST_PID", std::process::id().to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x0800_4000).spawn().map_err(e)?;
         let (Some(mut w), Some(r)) = (c.stdin.take(), c.stdout.take()) else { return Err(t!("plugin.js.start", "stdio")) };
         self.gen += 1;
         let gen = self.gen;

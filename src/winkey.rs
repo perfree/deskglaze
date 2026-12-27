@@ -5,7 +5,7 @@
 //! 双击修饰键（double+ctrl / double+alt / double+shift / double+win）绝不拦截或吞掉按键本身，
 //! 仅在两次干净短按间隔不超过 DOUBLE_MS 时向主窗口投递 WM_HOTKEY。
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
@@ -26,10 +26,13 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 static WIN_SOLO: AtomicBool = AtomicBool::new(false);
 static DOUBLE_UI: AtomicIsize = AtomicIsize::new(0);
 static DOUBLE_IDS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static DOUBLE_SIG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static DOUBLE_VIA_HK: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+static DOUBLE_GEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 thread_local! {
     static SOLO: Cell<bool> = const { Cell::new(false) };
     static TAPS: std::cell::RefCell<[TapState; 4]> = const { std::cell::RefCell::new([TapState { down_at: None, up_at: None, dirty: false }; 4]) };
+    static SEEN_GEN: Cell<[u32; 4]> = const { Cell::new([0; 4]) };
 }
 
 /// 解析双击修饰键：0=ctrl 1=alt 2=shift 3=win
@@ -55,8 +58,17 @@ fn mod_of(vk: VIRTUAL_KEY) -> Option<usize> {
 #[derive(Clone, Copy, Default)]
 struct TapState { down_at: Option<u64>, up_at: Option<u64>, dirty: bool }
 
+fn sync_gen(states: &mut [TapState; 4], seen: &mut [u32; 4], gens: [u32; 4]) {
+    for i in 0..4 {
+        if seen[i] != gens[i] {
+            states[i] = TapState::default();
+            seen[i] = gens[i];
+        }
+    }
+}
+
 /// 双击修饰键纯状态机：返回触发的修饰键序号（0..4）
-fn step_double(states: &mut [TapState; 4], m: Option<usize>, down: bool, held: bool, now: u64, mask: u8) -> Option<u8> {
+fn step_double(states: &mut [TapState; 4], m: Option<usize>, down: bool, held: bool, other_mods: bool, now: u64, mask: u8) -> Option<u8> {
     let Some(m) = m else {
         if down { for s in states.iter_mut() { s.dirty = true; s.up_at = None; } }
         return None;
@@ -67,7 +79,8 @@ fn step_double(states: &mut [TapState; 4], m: Option<usize>, down: bool, held: b
             if i != m { s.dirty = true; s.up_at = None; }
         }
         states[m].down_at = Some(now);
-        states[m].dirty = false;
+        states[m].dirty = other_mods;
+        if other_mods { states[m].up_at = None; }
         return None;
     }
     let t0 = states[m].down_at.take()?;
@@ -117,11 +130,24 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let ui = DOUBLE_UI.load(SeqCst);
             let mask = (0..4).fold(0u8, |m, i| if DOUBLE_IDS[i].load(SeqCst) != 0 { m | (1 << i) } else { m });
             if mask != 0 && ui != 0 {
-                let hit = TAPS.with(|s| step_double(&mut s.borrow_mut(), mod_of(vk), down, held, GetTickCount64(), mask));
+                let m = mod_of(vk);
+                let other_down = pair_of(vk).is_some_and(on);
+                let other_mods = down && !held && m.is_some_and(|cur| {
+                    other_down || [(0, VK_CONTROL), (1, VK_MENU), (2, VK_SHIFT), (3, VK_LWIN), (3, VK_RWIN)]
+                        .into_iter()
+                        .any(|(idx, kv)| idx != cur && on(kv))
+                });
+                let gens = [DOUBLE_GEN[0].load(SeqCst), DOUBLE_GEN[1].load(SeqCst), DOUBLE_GEN[2].load(SeqCst), DOUBLE_GEN[3].load(SeqCst)];
+                let hit = TAPS.with(|s| {
+                    let mut st = s.borrow_mut();
+                    let mut seen = SEEN_GEN.get();
+                    sync_gen(&mut st, &mut seen, gens);
+                    SEEN_GEN.set(seen);
+                    step_double(&mut st, m, down, held, other_mods, GetTickCount64(), mask)
+                });
                 if let Some(idx) = hit {
                     let i = idx as usize;
                     let (id, via_hk) = (DOUBLE_IDS[i].load(SeqCst), DOUBLE_VIA_HK[i].load(SeqCst));
-                    let other_down = pair_of(vk).is_some_and(on);
                     if via_hk && !other_down {
                         let ext = (k.flags.0 & LLKHF_EXTENDED.0) != 0;
                         // Win 键必须先发未分配键再松开 Win，避免系统弹出开始菜单并重置 SOLO
@@ -204,14 +230,20 @@ pub fn set(on: bool, quiet: bool) {
     WIN_SOLO.store(on, SeqCst);
     sync_hook(quiet);
 }
-/// 配置单按 Win 与双击修饰键监听（主程序使用）。
-pub fn configure(win: bool, ui: isize, doubles: &[(u8, usize, bool)], quiet: bool) {
+/// 配置单按 Win 与双击修饰键监听（主程序使用）；sig 用于识别原位改绑 target/args
+pub fn configure(win: bool, ui: isize, doubles: &[(u8, usize, bool, u64)], quiet: bool) {
     WIN_SOLO.store(win, SeqCst);
     DOUBLE_UI.store(ui, SeqCst);
     let mut ids = [0usize; 4];
+    let mut sigs = [0u64; 4];
     let mut via = [false; 4];
-    for &(m, id, via_hk) in doubles { if (m as usize) < 4 { ids[m as usize] = id; via[m as usize] = via_hk; } }
-    for i in 0..4 { DOUBLE_IDS[i].store(ids[i], SeqCst); DOUBLE_VIA_HK[i].store(via[i], SeqCst); }
+    for &(m, id, via_hk, sig) in doubles { if (m as usize) < 4 { ids[m as usize] = id; via[m as usize] = via_hk; sigs[m as usize] = sig; } }
+    for i in 0..4 {
+        let old_id = DOUBLE_IDS[i].swap(ids[i], SeqCst);
+        let old_via = DOUBLE_VIA_HK[i].swap(via[i], SeqCst);
+        let old_sig = DOUBLE_SIG[i].swap(sigs[i], SeqCst);
+        if old_id != ids[i] || old_via != via[i] || old_sig != sigs[i] { DOUBLE_GEN[i].fetch_add(1, SeqCst); }
+    }
     sync_hook(quiet);
 }
 
@@ -246,8 +278,29 @@ mod tests {
         assert_eq!((parse_double("double+ctrl"), parse_double("DOUBLE+SHIFT"), parse_double("ctrl+a")), (Some(0), Some(2), None));
         let run = |seq: &[(Option<usize>, bool, bool, u64)], mask: u8| -> Vec<u8> {
             let mut st = [TapState::default(); 4];
-            seq.iter().filter_map(|&(m, d, h, t)| step_double(&mut st, m, d, h, t, mask)).collect()
+            seq.iter().filter_map(|&(m, d, h, t)| step_double(&mut st, m, d, h, false, t, mask)).collect()
         };
+        // 组合键中的 Ctrl 短按（如 Shift↓ → Ctrl↓ → Ctrl↑ → Shift↑ → Ctrl↓ → Ctrl↑）不触发双击
+        {
+            let mut st = [TapState::default(); 4];
+            assert!(step_double(&mut st, Some(2), true, false, false, 0, 1).is_none());
+            assert!(step_double(&mut st, Some(0), true, false, true, 10, 1).is_none());
+            assert!(step_double(&mut st, Some(0), false, false, false, 40, 1).is_none());
+            assert!(step_double(&mut st, Some(2), false, false, false, 50, 1).is_none());
+            assert!(step_double(&mut st, Some(0), true, false, false, 100, 1).is_none());
+            assert!(step_double(&mut st, Some(0), false, false, false, 140, 1).is_none());
+        }
+        // 槽位重配代次变化只清除对应槽位的双击候选，不影响其他槽位
+        {
+            let mut st = [TapState::default(); 4];
+            let mut seen = [0u32; 4];
+            assert!(step_double(&mut st, Some(0), true, false, false, 0, 3).is_none());
+            assert!(step_double(&mut st, Some(0), false, false, false, 50, 3).is_none());
+            assert!(step_double(&mut st, Some(1), true, false, false, 60, 3).is_none());
+            assert!(step_double(&mut st, Some(1), false, false, false, 90, 3).is_none());
+            sync_gen(&mut st, &mut seen, [1, 0, 0, 0]);
+            assert!(st[0].up_at.is_none() && st[1].up_at == Some(90) && seen == [1, 0, 0, 0]);
+        }
         // 正常双击 Ctrl
         assert_eq!(run(&[(Some(0), true, false, 100), (Some(0), false, false, 150), (Some(0), true, false, 260), (Some(0), false, false, 310)], 1), [0]);
         // 间隔过久 / 长按 / 中间按了别的键 / 自动重复 / 未启用

@@ -204,6 +204,13 @@ fn ipc_clean(s: &str, name: &str, allow_empty: bool) -> Result<(), String> {
     if s.chars().count() > 256 || s.chars().any(char::is_control) { return Err(tr(&format!("{name} 不合法"), &format!("Invalid {name}"))); }
     Ok(())
 }
+static HOST_PID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+fn host_pid() -> Option<u32> {
+    *HOST_PID.get_or_init(|| std::env::var("DESKGLAZE_HOST_PID").ok().and_then(|s| s.parse::<u32>().ok()).filter(|&p| p != 0))
+}
+fn is_self_pid_with(tpid: u32, self_pid: u32, parent_pid: Option<u32>) -> bool {
+    tpid != 0 && (tpid == self_pid || parent_pid == Some(tpid))
+}
 fn copy_data(class: &str, title: Option<&str>, dw_data: u64, mut data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, want_bytes: bool, expect_reply: bool) -> Answer {
     let cw = wide_z(class);
     let tw = title.map(wide_z);
@@ -214,9 +221,9 @@ fn copy_data(class: &str, title: Option<&str>, dw_data: u64, mut data: Vec<u8>, 
     let mut tpid = 0u32;
     unsafe { GetWindowThreadProcessId(target, Some(&mut tpid)); }
     #[cfg(not(test))]
-    let self_hit = tpid == unsafe { GetCurrentProcessId() };
+    let self_hit = is_self_pid_with(tpid, unsafe { GetCurrentProcessId() }, host_pid());
     #[cfg(test)]
-    let self_hit = tpid == unsafe { GetCurrentProcessId() } && !class.starts_with("DeskGlazeIpcTest_");
+    let self_hit = is_self_pid_with(tpid, unsafe { GetCurrentProcessId() }, host_pid()) && !class.starts_with("DeskGlazeIpcTest_");
     if self_hit {
         return Err(tr("禁止向宿主自身窗口发送 IPC 消息", "Cannot send IPC messages to the host process"));
     }
@@ -1070,6 +1077,7 @@ impl Host {
 
 /// 子进程入口；主程序退出或关闭管道后自行结束
 pub fn main() {
+    let _ = host_pid();
     crate::lang::set(crate::config::Config::pick_lang());
     let Some((mut h, rx)) = Host::new() else { return };
     let tx = h.tx.clone();
@@ -1354,6 +1362,7 @@ mod tests {
             assert_eq!(b64_decode(&b64_encode(raw), 64).unwrap(), raw);
         }
         assert!(b64_decode("abc", 64).is_err() && b64_decode("ab==", 64).is_ok() && b64_decode("a===", 64).is_err() && b64_decode("YWJjZA==", 3).is_err());
+        assert!(is_self_pid_with(100, 100, Some(200)) && is_self_pid_with(200, 100, Some(200)) && !is_self_pid_with(300, 100, Some(200)) && !is_self_pid_with(0, 100, None));
         let mut t = T::new("ipc_perm");
         let o = t.load("a", "desk.ipc.copyData({ class: 'NoSuchClass', text: 'hi' }).catch(e => desk.sub(e.message));", "");
         assert!(o.contains("permissions=ipc"), "{o}");

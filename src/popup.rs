@@ -588,6 +588,11 @@ impl App {
         // 横幅与面板互不影响
         if !matches!(kind, Kind::Toast(_)) {
             if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.icons.apps_close(); }
+            if matches!(self.pop, Some(Popup { kind: Kind::Panel(_), .. })) {
+                self.untimer(T_PANEL_IN);
+                self.panel_in = None;
+                self.panel_nav.borrow_mut().clear();
+            }
             self.cancel_menu_sub();
             self.pop = None;
             self.sub = None;
