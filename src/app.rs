@@ -5,6 +5,7 @@ use crate::dock::Dock;
 use crate::fx;
 use crate::gfx::*;
 use crate::launcher::{Cache, Item, Used};
+use crate::layer::DesktopCover;
 use crate::popup::*;
 use crate::taskbar::AppBar;
 use crate::tasks::{self, Tasks, Win};
@@ -130,14 +131,16 @@ fn card_look(k: &str) -> Option<(u32, bool)> {
 pub const TIP: &str = "tip:";
 pub enum AppIcon { Ready(ID2D1Bitmap), Wait, Missing }
 
+type IconRequest = (String, String, isize, i32, bool);
+
 pub struct Icons {
     map: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
-    tx: Sender<(String, String, isize, i32, bool)>,
+    tx: Sender<IconRequest>,
     helper: RefCell<Option<crate::helper::Helper>>,
     cache: RefCell<Option<Cache>>,
     /// 已向子进程要过的
     asked: RefCell<HashSet<String>>,
-    /// 确认没有图标的：应用面板的目标，或输入法图标的键
+    /// 确认没有图标的应用目标、输入法图标键，以及加载失败的完整图片键
     none: RefCell<HashSet<String>>,
     /// 只是在后台准备缓存，面板没有打开
     warming: std::cell::Cell<bool>,
@@ -148,7 +151,7 @@ pub struct Icons {
 }
 impl Icons {
     fn new(ctl: HWND) -> Icons {
-        let (tx, rx) = channel::<(String, String, isize, i32, bool)>();
+        let (tx, rx) = channel::<IconRequest>();
         let ui = ctl.0 as isize;
         let _ = std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -174,6 +177,9 @@ impl Icons {
                 icon_ready(ui);
             }
         });
+        Self::with_sender(tx)
+    }
+    fn with_sender(tx: Sender<IconRequest>) -> Self {
         Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default(), stamp: Default::default(), apps_tile: Default::default() }
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
@@ -238,7 +244,7 @@ impl Icons {
         if !items.is_empty() && (new || gain) { Cache::save(self.apps_tile.get(), items, old, fresh); }
         self.map.borrow_mut().retain(|k, _| !k.starts_with(APP));
         self.asked.borrow_mut().clear();
-        self.none.borrow_mut().retain(|k| k.starts_with(TIP));
+        self.none.borrow_mut().retain(|k| k.starts_with(TIP) || k.starts_with(PIC));
         self.warming.set(false);
     }
     /// 应用面板的图标：内存 → 磁盘缓存 → 向子进程要
@@ -274,7 +280,7 @@ impl Icons {
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
         self.pic_for_layer(file, size).0
     }
-    /// 图层取图：返回 (位图, 是否已达目标清晰度)。新档位解码期间优先复用同一文件的既有已解码位图，避免缩放动画停留在旧帧
+    /// 图层取图：返回 (可用位图, 目标档位是否已结束加载)。加载中或失败都可复用同文件的其他档位
     pub fn pic_for_layer(&self, file: &str, size: i32) -> (Option<ID2D1Bitmap>, bool) {
         let (t, max_dim) = self.pic_stamp(file);
         let size = size.min(max_dim);
@@ -291,7 +297,8 @@ impl Icons {
             })
             .min_by_key(|(sz, _)| (if *sz >= size { 0u8 } else { 1u8 }, (*sz - size).abs()))
             .map(|(_, b)| b.clone());
-        (fallback, false)
+        // 失败键在 map 里仍占位，get 不会重复排队，图层也无需继续等。
+        (fallback, self.missing(&key))
     }
     /// 通知自带的头像：（图片，是否裁成圆形）。没有、还没读好、读不了都是 None，这时画应用图标
     pub fn note(&self, id: u32) -> Option<(ID2D1Bitmap, bool)> {
@@ -299,7 +306,12 @@ impl Icons {
         Some((self.pic(&f, 64)?, round))
     }
     /// 面板关了：释放它的图片，灵动岛正在用的留着；商店还开着时那一页会自己管理
-    pub fn drop_pics(&self, keep: bool, isle: &[String]) { if !keep { self.map.borrow_mut().retain(|k, _| !k.starts_with(PIC) || self.pic_used(k, isle)); self.stamp.borrow_mut().retain(|f, _| isle.contains(f)); } }
+    pub fn drop_pics(&self, keep: bool, isle: &[String]) {
+        if !keep {
+            self.retain_keys(|k| !k.starts_with(PIC) || self.pic_used(k, isle));
+            self.stamp.borrow_mut().retain(|f, _| isle.contains(f));
+        }
+    }
     /// 是不是这些文件的图片；文件改过的话只算最新的那份
     pub fn pic_used(&self, key: &str, files: &[String]) -> bool {
         let Some((t, f)) = key.strip_prefix(PIC).and_then(|k| k.split_once(':')).and_then(|(_, k)| k.split_once(':')) else { return false };
@@ -328,7 +340,19 @@ impl Icons {
     pub fn missing(&self, key: &str) -> bool { self.none.borrow().contains(key) }
     /// 重新读取，读到之前仍显示原来的
     pub fn again(&self, key: &str, target: &str, win: isize, size: i32) {
-        if self.map.borrow().contains_key(key) { let _ = self.tx.send((key.into(), target.into(), win, size, true)); }
+        if !self.map.borrow().contains_key(key) { return; }
+        let sent = self.tx.send((key.into(), target.into(), win, size, true));
+        if sent.is_ok() && key.starts_with(PIC) { self.none.borrow_mut().remove(key); }
+    }
+    /// 只接收仍在缓存里的请求。图片占位的 None 要等到解码或创建位图失败后才算终态。
+    fn finish_load(&self, key: String, bitmap: Option<ID2D1Bitmap>) {
+        if let Some(slot) = self.map.borrow_mut().get_mut(&key) {
+            *slot = bitmap;
+            if key.starts_with(PIC) {
+                if slot.is_none() { self.none.borrow_mut().insert(key); }
+                else { self.none.borrow_mut().remove(&key); }
+            }
+        }
     }
     /// 返回 (有应用列表的图标, 有其他图标, 有商店的图片, 还有没传完的)
     fn drain(&self, g: &Gfx) -> (bool, bool, bool, bool) {
@@ -344,8 +368,7 @@ impl Icons {
             let b = p.and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(n, &px) } else if let Some((l, _)) = card_look(&k) { g.bitmap(n, &crate::tile::tone_as(&px, l)) } else { g.bitmap(n, &crate::tile::tone(&px)) });
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else if k.strip_prefix(PIC).and_then(|k| k.splitn(3, ':').nth(2)).is_some_and(crate::store::is_pic) { r.2 = true } else { r.1 = true }
             if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
-            // 已不需要的（面板关了）直接丢弃
-            if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
+            self.finish_load(k, b);
             if t0.elapsed().as_micros() > 3000 { break; }
         }
         let rest: Vec<_> = all.collect();
@@ -374,11 +397,17 @@ impl Icons {
         };
         Some((take("wall", &w.mini)?, take("fog", &w.fog)?))
     }
-    pub fn clear(&self) { self.map.borrow_mut().clear(); }
+    /// 失败记录和图片占位一起淘汰，避免影响应用面板和输入法独立维护的记录
+    fn retain_keys(&self, keep: impl Fn(&str) -> bool) {
+        let mut map = self.map.borrow_mut();
+        map.retain(|k, _| keep(k));
+        self.none.borrow_mut().retain(|k| !k.starts_with(PIC) || map.contains_key(k));
+    }
+    pub fn clear(&self) { self.retain_keys(|_| false); }
     /// 同一路径换了内容时重新读取
-    pub fn forget(&self, file: &str) { self.map.borrow_mut().retain(|k, _| !k.ends_with(file) || file.is_empty()); }
+    pub fn forget(&self, file: &str) { self.retain_keys(|k| !k.ends_with(file) || file.is_empty()); }
     /// 应用面板的图标由 apps_close 释放
-    pub fn retain(&self, f: impl Fn(&str) -> bool) { self.map.borrow_mut().retain(|k, _| k.starts_with(APP) || k.starts_with("file:") || k.starts_with(SHELF) || k.starts_with(TIP) || f(k)); }
+    pub fn retain(&self, f: impl Fn(&str) -> bool) { self.retain_keys(|k| k.starts_with(APP) || k.starts_with("file:") || k.starts_with(SHELF) || k.starts_with(TIP) || f(k)); }
 }
 
 pub struct App {
@@ -806,12 +835,18 @@ fn prev_match_color(over: Option<(u8, u32)>) -> Option<u32> {
 }
 
 fn is_desktop_window(p: HWND) -> bool {
-    let cls = tasks::class_of(p);
-    if !matches!(cls.as_str(), "Progman" | "WorkerW") { return false; }
-    unsafe {
-        p == GetShellWindow()
-            || FindWindowExW(Some(p), None, w!("SHELLDLL_DefView"), None).is_ok_and(|c| !c.0.is_null())
-    }
+    is_desktop(&tasks::class_of(p))
+        && crate::layer::desktop_shell().is_some_and(|(shell, pid)| p == shell || crate::layer::hosts_desktop(p, pid))
+}
+
+/// 异常遮挡判定：仅在被普通非置顶窗口（含桌面）或 Win+D 升起的系统桌面壳盖住时触发恢复；
+/// 屏幕键盘、置顶便签、画中画等外部主动置顶窗口保持在上方，不与之争抢置顶。
+pub(crate) fn occludes_topmost(topmost: bool, desktop_shell: bool) -> bool {
+    !topmost || desktop_shell
+}
+
+pub(crate) fn sunk_occluder(h: HWND) -> bool {
+    occludes_topmost(crate::gfx::on_top(h), false) || is_desktop_window(h)
 }
 
 fn is_transparent_overlay(p: HWND) -> bool {
@@ -1764,12 +1799,13 @@ impl App {
     /// 切换模式或重新启用顶栏时，首次布局就要用当前窗口判断占位，避免误触发桌面整理。
     fn prepare_layout(&mut self, old: &Config) {
         let mut scanned = self.cfg.desk_here != old.desk_here;
+        let desk = std::cell::LazyCell::new(DesktopCover::current);
         if scanned { self.wins = self.scan(); }
         self.each(|a| {
             if !a.cfg.dynamic_top() || old.view_bar_opts(&a.id).dynamic_top() { return; }
             // 新窗口可能还在等待延迟刷新。各屏共用一次即时扫描。
             if !scanned { a.wins = a.scan(); scanned = true; }
-            a.bar.blocked = a.full || a.maxed();
+            a.bar.blocked = a.full || a.maxed(&desk);
         });
     }
     /// 窗口最大化、移动没有可靠的系统通知：隔一会儿看一眼，几次系统调用而已
@@ -1786,20 +1822,22 @@ impl App {
                 self.over_one();
             }
         }
+        // 顶栏和 Dock 在这一轮共用一次桌面查询，不需要避让时不查询。
+        let desk = std::cell::LazyCell::new(DesktopCover::current);
         if self.cfg.bar_dodge() {
             let b = self.bar_area();
-            let on = if self.cfg.bar_hide_when == 2 { self.covered(b) } else { self.maxed() };
+            let on = if self.cfg.bar_hide_when == 2 { self.covered(b, &desk) } else { self.maxed(&desk) };
             if on != self.bar.blocked { self.bar.blocked = on; self.bar.dirty = true; }
         }
         let bends = self.cfg.dock_bends() && !crate::lens::on();
         if !bends && !self.cfg.dodge() { return; }
         let d = self.dock_area();
         if bends {
-            let on = self.covered(d);
+            let on = self.covered(d, &desk);
             if on != self.dock.over_win { self.dock.over_win = on; self.dock.dirty = true; }
         }
         if !self.cfg.dodge() { return; }
-        let on = if self.cfg.hide_when == 2 { self.covered(d) } else { self.maxed() };
+        let on = if self.cfg.hide_when == 2 { self.covered(d, &desk) } else { self.maxed(&desk) };
         if on != self.dock.blocked { self.dock.blocked = on; self.dock.dirty = true; }
     }
 
@@ -1815,47 +1853,24 @@ impl App {
     }
 
     /// 有没有看得见的窗口符合条件。先比位置，绝大多数窗口到这里就排除了；查询是否被隐藏要跨进程，放在最后
-    fn any_win(&self, hit: impl Fn(isize, RECT) -> bool) -> bool {
-        let desk_z = if crate::gfx::is_desktop(&tasks::class_of(unsafe { GetForegroundWindow() })) {
-            let z = crate::layer::win_z_ranks();
-            crate::layer::desktop_shell_front(&z).map(|(dr, drect)| (z, dr, drect))
-        } else {
-            None
-        };
+    fn any_win(&self, desk: &DesktopCover, hit: impl Fn(isize, RECT) -> bool) -> bool {
         self.wins.iter().any(|w| {
             let (h, mut r) = (tasks::hw(w.hwnd), RECT::default());
             unsafe { let _ = GetWindowRect(h, &mut r); }
             if !hit(w.hwnd, r) || !unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } || tasks::cloaked(h) != 0 {
                 return false;
             }
-            if let Some((ref z, dr, drect)) = desk_z {
-                let on_mon = RECT {
-                    left: r.left.max(self.screen.left),
-                    top: r.top.max(self.screen.top),
-                    right: r.right.min(self.screen.right),
-                    bottom: r.bottom.min(self.screen.bottom),
-                };
-                let hidden_here = on_mon.left < on_mon.right
-                    && on_mon.top < on_mon.bottom
-                    && on_mon.left >= drect.left
-                    && on_mon.top >= drect.top
-                    && on_mon.right <= drect.right
-                    && on_mon.bottom <= drect.bottom;
-                if z.get(&w.hwnd).copied().unwrap_or(usize::MAX) > dr && hidden_here {
-                    return false;
-                }
-            }
-            true
+            !desk.hides(w.hwnd, r, self.screen)
         })
     }
     /// 有没有窗口压住这块屏上的区域
-    fn covered(&self, d: RECT) -> bool {
-        self.any_win(|h, r| crate::dock::presses(r, d, || unsafe { IsZoomed(tasks::hw(h)) }.as_bool(), || view::mon_of(h) == self.mon, || visible_rect(tasks::hw(h)).unwrap_or(r)))
+    fn covered(&self, d: RECT, desk: &DesktopCover) -> bool {
+        self.any_win(desk, |h, r| crate::dock::presses(r, d, || unsafe { IsZoomed(tasks::hw(h)) }.as_bool(), || view::mon_of(h) == self.mon, || visible_rect(tasks::hw(h)).unwrap_or(r)))
     }
     /// 这块屏上有最大化或铺满的窗口。最大化的窗口四边会伸到隔壁屏几像素，按所在的屏判断
-    fn maxed(&self) -> bool {
+    fn maxed(&self, desk: &DesktopCover) -> bool {
         let s = self.screen;
-        self.any_win(|h, r| view::mon_of(h) == self.mon && (r.left <= s.left && r.right >= s.right && r.bottom >= s.bottom || unsafe { IsZoomed(tasks::hw(h)) }.as_bool()))
+        self.any_win(desk, |h, r| view::mon_of(h) == self.mon && (r.left <= s.left && r.right >= s.right && r.bottom >= s.bottom || unsafe { IsZoomed(tasks::hw(h)) }.as_bool()))
     }
 
     /// 判断窗口句柄 h 是否属于真实应用窗口（排除桌面、壁纸、系统壳与非任务栏工具窗）
@@ -2721,7 +2736,7 @@ impl App {
         self.raise_sensors(raised);
     }
 
-    /// 切窗、Win+D 或每秒检查一次：先修复被普通/置顶窗口或桌面壳层盖住的顶栏、Dock、岛与非桌面插件图层，再保持感应条全量独立扫描，最后合并恢复弹层。
+    /// 切窗、Win+D 或每秒检查一次：先修复被未置顶窗口或桌面壳层盖住、或自身丢失置顶标记的顶栏、Dock、岛与非桌面插件图层，再保持感应条全量独立扫描，最后合并恢复弹层。
     pub(crate) fn heal_z_order(&self) {
         self.lift_sunk();
         let mut layer_raised = Vec::new();
@@ -2738,12 +2753,11 @@ impl App {
         self.raise_overlays(&affected, true);
     }
 
-    /// 系统的窗口次序偶尔会乱（如 Win+D 或异常置顶切窗）：我们本应置顶却被摘掉置顶标记或排到其他窗口下面，之后不会自己回来。
-    /// 顶栏、Dock、岛被外部窗口（含桌面壳层 WorkerW 与普通/置顶应用窗）盖住时提回去；有系统菜单、输入法在上面时先避让，下次再看
+    /// 系统的窗口次序偶尔会乱（如 Win+D 或异常切窗）：我们本应置顶却被摘掉置顶标记或排到普通窗口/桌面下面，之后不会自己回来。
+    /// 顶栏、Dock、岛丢失置顶标记或被未置顶窗口/系统桌面壳盖住时提回去；外部主动置顶窗口（屏幕键盘、画中画、便签等）与系统菜单、输入法均保持避让
     fn lift_sunk(&self) {
         if !crate::dock::live_cursor() { return; }
-        let me = std::process::id();
-        let sunk = |s: &Surface| s.lost_topmost() || s.coverage(s.bounds(), |h, _| crate::taskbar::pid_of(h) != me) == Coverage::Covered;
+        let sunk = |s: &Surface| s.lost_topmost() || s.coverage(s.bounds(), |h, _| sunk_occluder(h)) == Coverage::Covered;
         let mut lost = Vec::new();
         let views = std::iter::once((self.full, &self.bar, &self.dock)).chain(self.rest.iter().map(|v| (v.full, &v.bar, &v.dock)));
         for (_, b, d) in views.filter(|v| !v.0) {
@@ -3203,6 +3217,85 @@ mod tests {
         assert_eq!(prev_match_color(Some((2, 0x202124))), Some(0x202124));
         assert_eq!(prev_match_color(Some((1, 0))), None);
         assert_eq!(prev_match_color(Some((3, 0))), None);
+    }
+
+    #[test]
+    fn sunk_recovery_respects_external_topmost_but_heals_normal_and_desktop() {
+        let should_raise = |lost_topmost: bool, cov: Coverage| lost_topmost || cov == Coverage::Covered;
+        let eval_cov = |windows: &[(bool, bool, bool)]| {
+            // (topmost, desktop_shell, transient)
+            let mut covered = false;
+            for &(topmost, desktop_shell, is_transient) in windows {
+                if is_transient { return Coverage::SkipRaise; }
+                covered |= super::occludes_topmost(topmost, desktop_shell);
+            }
+            if covered { Coverage::Covered } else { Coverage::Clear }
+        };
+        // 被外部主动置顶窗口（屏幕键盘、画中画、便签等）盖住且自身仍置顶：不提顶
+        assert!(!should_raise(false, eval_cov(&[(true, false, false)])));
+        // 被普通非置顶窗口盖住：提顶
+        assert!(should_raise(false, eval_cov(&[(false, false, false)])));
+        // 被系统桌面（非置顶或 Win+D 临时升起的 WorkerW）盖住：提顶
+        assert!(should_raise(false, eval_cov(&[(false, true, false)])));
+        assert!(should_raise(false, eval_cov(&[(true, true, false)])));
+        // 自身被摘掉 WS_EX_TOPMOST 标记时，即便上方仅有置顶窗口也恢复置顶标记
+        assert!(should_raise(true, eval_cov(&[(true, false, false)])));
+        // 上方有菜单/输入法等瞬态窗口时避让
+        assert!(!should_raise(false, eval_cov(&[(false, false, false), (true, false, true)])));
+    }
+
+    #[test]
+    fn failed_layer_picture_stops_waiting_until_retry_or_file_change() {
+        let (tx, rx) = super::channel();
+        let icons = super::Icons::with_sender(tx);
+        let file = r"C:\plugin\bad.png";
+        let stamp = |t| icons.stamp.borrow_mut().insert(file.into(), (super::Instant::now(), t, 128));
+        stamp(1);
+        assert!(!icons.pic_for_layer(file, 64).1);
+        let key = rx.try_recv().unwrap().0;
+        assert!(!icons.missing(&key));
+        icons.finish_load(key.clone(), None);
+        assert!(icons.missing(&key));
+        let (bitmap, done) = icons.pic_for_layer(file, 64);
+        assert!(bitmap.is_none() && done);
+        assert!(rx.try_recv().is_err());
+
+        icons.again(&key, file, 0, 64);
+        assert!(!icons.missing(&key) && !icons.pic_for_layer(file, 64).1);
+        assert_eq!(rx.try_recv().unwrap().0, key);
+        assert!(rx.try_recv().is_err());
+        icons.finish_load(key.clone(), None);
+        stamp(2);
+        assert!(!icons.pic_for_layer(file, 64).1);
+        let updated = rx.try_recv().unwrap().0;
+        assert_ne!(updated, key);
+        icons.finish_load(updated.clone(), None);
+        icons.drop_pics(false, &[file.into()]);
+        assert!(!icons.missing(&key) && icons.missing(&updated));
+        icons.drop_pics(false, &[]);
+        assert!(!icons.missing(&updated));
+        // 缓存淘汰以后才到的结果不能恢复失败标记。
+        icons.finish_load(updated.clone(), None);
+        assert!(!icons.missing(&updated));
+    }
+
+    #[test]
+    fn picture_failures_follow_cache_eviction() {
+        let (tx, _rx) = super::channel();
+        let icons = super::Icons::with_sender(tx);
+        let keys = ["pic:64:1:a.png", "pic:64:1:b.png", "pic:128:1:b.png"];
+        icons.none.borrow_mut().insert("tip:ime".into());
+        for key in keys {
+            icons.map.borrow_mut().insert(key.into(), None);
+            icons.finish_load(key.into(), None);
+        }
+        icons.forget("a.png");
+        assert!(!icons.missing(keys[0]) && icons.missing(keys[1]));
+        icons.retain(|k| k == keys[2]);
+        assert!(!icons.missing(keys[1]) && icons.missing(keys[2]));
+        icons.clear();
+        assert!(!icons.missing(keys[2]) && icons.missing("tip:ime"));
+        assert!(icons.map.borrow().is_empty());
     }
 
     #[test]

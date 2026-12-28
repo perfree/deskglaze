@@ -12,7 +12,7 @@ use crate::app::*;
 use crate::canvas::{self, Op};
 use crate::gfx::*;
 use crate::popup;
-use std::cell::Cell;
+use std::collections::HashSet;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -346,7 +346,7 @@ impl App {
     fn space_wins(&self) -> String {
         let (s, q) = (self.scale, self.screen);
         let z_rank = win_z_ranks();
-        let desk_front = desktop_shell_front(&z_rank);
+        let desk_front = desktop_shell_front().and_then(|(h, r)| z_rank.get(&(h.0 as isize)).map(|&rank| (rank, r)));
         let mut ordered: Vec<(usize, isize, RECT)> = self.wins.iter().filter_map(|w| {
             let (h, mut r) = (crate::tasks::hw(w.hwnd), RECT::default());
             unsafe {
@@ -462,14 +462,16 @@ impl App {
                 continue;
             }
             let Some(p) = self.plugins.list.iter().find(|p| p.id == l.plug) else { continue };
-            // 首次完全无位图时留着上一帧防闪烁；新尺寸解码期间则复用同文件既有位图继续绘制，待精确档位就绪后再升级重绘
-            let wait = Cell::new(false);
+            // 只为仍在加载且没有替代位图的图片保留上一帧。文件不存在或解码失败时照常画其他内容。
+            let mut wait = false;
             let mut missing = false;
             for (f, n) in canvas::pics(&l.draw, 1.0, s) {
-                let Some(path) = crate::panel::pic_file(&p.id, &p.dir, f) else { wait.set(true); missing = true; continue };
-                let (bm, exact) = self.icons.pic_for_layer(&path.to_string_lossy(), n);
-                if !exact { wait.set(true); }
-                if bm.is_none() { missing = true; }
+                let Some(path) = crate::panel::pic_file(&p.id, &p.dir, f) else { continue };
+                let (bm, done) = self.icons.pic_for_layer(&path.to_string_lossy(), n);
+                if !done {
+                    wait = true;
+                    missing |= bm.is_none();
+                }
             }
             if missing && l.surf.shown.get() { continue; }
             let pic = |f: &str, n: i32| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|f| self.icons.pic_for_layer(&f.to_string_lossy(), n).0);
@@ -512,37 +514,33 @@ impl App {
             if l.surf.shown.get() && l.cursor != 0 {
                 sync_surf_cursor(l.surf.hwnd, l.cursor);
             }
-            l.dirty = wait.get();
+            l.dirty = wait;
         }
         self.layers = v;
         if !newly_shown_top.is_empty() { self.raise_sensors(newly_shown_top); }
     }
-    /// 按插件整组检查临时系统界面避让；通过后按插件从前到后逐层复检避让并链式提顶，即使中途受阻或单窗失败也绝不倒置原有相对 Z 序
+    /// 按插件整组避让临时系统界面，通过的图层按全局 Z 序共用一条提顶链。
     fn raise_top_plugin_groups(&self, mut hit_plugs: Vec<&str>, out: &mut Vec<crate::app::Obstruction>) {
         retain_unblocked_plugs(&mut hit_plugs, |plug| {
             self.layers.iter().any(|l| !l.deep && l.surf.shown.get() && l.plug == plug && l.surf.blocked_by_transient())
         });
         if hit_plugs.is_empty() { return; }
         let ranks = win_z_ranks();
-        for plug in hit_plugs {
-            let mut order: Vec<(usize, usize)> = self.layers.iter().enumerate()
-                .filter(|(_, l)| !l.deep && l.surf.shown.get() && l.plug == plug)
-                .map(|(i, l)| (ranks.get(&(l.surf.hwnd.0 as isize)).copied().unwrap_or(usize::MAX), i))
-                .collect();
-            // 从最前到最后链式锚定：即使后续某层遇瞬态窗口或 SetWindowPos 失败中止，也绝不会把下层提到上层前面
-            order.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-            let mut anchor: Option<HWND> = None;
-            for (_, idx) in order {
-                let l = &self.layers[idx];
-                if l.surf.blocked_by_transient() { break; }
-                let ok = match anchor {
-                    None => l.surf.raise_checked(),
-                    Some(prev) => l.surf.raise_behind(prev),
-                };
-                if !ok { break; }
-                anchor = Some(l.surf.under_hwnd().unwrap_or(l.surf.hwnd));
-                out.push(crate::app::Obstruction::new(&l.surf));
-            }
+        let visible = self.layers.iter().enumerate()
+            .filter(|(_, l)| !l.deep && l.surf.shown.get())
+            .map(|(i, l)| (i, l.plug.as_str(), l.surf.hwnd.0 as isize));
+        let order = plugin_layer_order(&hit_plugs, visible, &ranks);
+        let mut anchor: Option<HWND> = None;
+        for (_, idx) in order {
+            let l = &self.layers[idx];
+            if l.surf.blocked_by_transient() { break; }
+            let ok = match anchor {
+                None => l.surf.raise_checked(),
+                Some(prev) => l.surf.raise_behind(prev),
+            };
+            if !ok { break; }
+            anchor = Some(l.surf.under_hwnd().unwrap_or(l.surf.hwnd));
+            out.push(crate::app::Obstruction::new(&l.surf));
         }
     }
     /// 保持非桌面插件图层（如桌面宠物）位于刚提顶的顶栏/Dock 之上
@@ -560,19 +558,14 @@ impl App {
         if hit_plugs.is_empty() { return; }
         self.raise_top_plugin_groups(hit_plugs, raised);
     }
-    /// Win+D 或置顶应用盖住非桌面插件图层时按原相对 Z 序整组提顶，保护叠罗汉前后层次
+    /// Win+D 或普通窗口异常压住非桌面插件图层，或图层丢失置顶标记时按原相对 Z 序整组提顶，保护叠罗汉前后层次，同时不压过外部主动置顶窗口
     pub(crate) fn heal_top_layers(&self, affected: &mut Vec<crate::app::Obstruction>) {
         if self.home_full() || self.layers.is_empty() || !crate::dock::live_cursor() { return; }
-        let me = std::process::id();
         let mut hit_plugs: Vec<&str> = Vec::new();
         for l in &self.layers {
             if l.deep || !l.surf.shown.get() || hit_plugs.contains(&l.plug.as_str()) { continue; }
-            let covered = l.surf.lost_topmost() || l.surf.covered_by(l.surf.bounds(), |h| {
-                self.is_own_overlay(h)
-                    || self.sensors().any(|(_, q)| q.hwnd == h)
-                    || (crate::taskbar::pid_of(h) == me
-                        && self.layers.iter().any(|ol| !ol.deep && (ol.surf.hwnd == h || ol.surf.under_hwnd() == Some(h))))
-            });
+            let covered = l.surf.lost_topmost()
+                || l.surf.coverage(l.surf.bounds(), |h, _| crate::app::sunk_occluder(h)) == crate::gfx::Coverage::Covered;
             if covered { hit_plugs.push(&l.plug); }
         }
         if hit_plugs.is_empty() { return; }
@@ -752,23 +745,66 @@ pub(crate) fn win_z_ranks() -> std::collections::HashMap<isize, usize> {
     }
     map
 }
-/// 查找承载 SHELLDLL_DefView 的可见桌面窗口（Progman / Win+D 升起的 WorkerW）在 Z 序中最靠前的位置与矩形
-pub(crate) fn desktop_shell_front(z_rank: &std::collections::HashMap<isize, usize>) -> Option<(usize, RECT)> {
-    let mut best: Option<(usize, RECT)> = None;
-    for (&hwnd, &rank) in z_rank {
-        if best.is_some_and(|(br, _)| rank >= br) { continue; }
-        let h = crate::tasks::hw(hwnd);
-        unsafe {
-            if !IsWindowVisible(h).as_bool() || crate::tasks::cloaked(h) != 0 { continue; }
-            if !crate::gfx::is_desktop(&crate::tasks::class_of(h)) { continue; }
-            if FindWindowExW(Some(h), None, windows::core::w!("SHELLDLL_DefView"), None).unwrap_or_default().0.is_null() { continue; }
-            let mut r = RECT::default();
-            if GetWindowRect(h, &mut r).is_ok() && r.right > r.left && r.bottom > r.top {
-                best = Some((rank, r));
-            }
-        }
+pub(crate) fn desktop_shell() -> Option<(HWND, u32)> {
+    let shell = unsafe { GetShellWindow() };
+    if shell.0.is_null() { return None; }
+    let pid = crate::taskbar::pid_of(shell);
+    (pid != 0).then_some((shell, pid))
+}
+/// 其他进程也能创建同名窗口，只信任系统桌面壳进程的宿主。
+pub(crate) fn hosts_desktop(h: HWND, shell_pid: u32) -> bool {
+    crate::taskbar::pid_of(h) == shell_pid
+        && unsafe { FindWindowExW(Some(h), None, windows::core::w!("SHELLDLL_DefView"), None) }.is_ok_and(|c| !c.0.is_null())
+}
+/// 桌面图标通常在 Progman 下，也可能由同一进程的顶层 WorkerW 承载。
+fn desktop_shell_front() -> Option<(HWND, RECT)> {
+    let (shell, shell_pid) = desktop_shell()?;
+    let host = |h| unsafe {
+        if !hosts_desktop(h, shell_pid) || !IsWindowVisible(h).as_bool() || crate::tasks::cloaked(h) != 0 { return None; }
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).ok()?;
+        (r.right > r.left && r.bottom > r.top).then_some((h, r))
+    };
+    if let Some(desk) = host(shell) { return Some(desk); }
+    let mut after = None;
+    for _ in 0..64 {
+        let h = unsafe { FindWindowExW(None, after, windows::core::w!("WorkerW"), None) }.ok()?;
+        if h.0.is_null() || Some(h) == after { break; }
+        if let Some(desk) = host(h) { return Some(desk); }
+        after = Some(h);
     }
-    best
+    None
+}
+
+/// Win+D 后即使前台已经切走，仍只需从桌面往后查。平时桌面在末尾，无需遍历全部窗口。
+#[derive(Default)]
+pub(crate) struct DesktopCover {
+    rect: RECT,
+    behind: HashSet<isize>,
+}
+impl DesktopCover {
+    pub(crate) fn current() -> Self {
+        let Some((desk, rect)) = desktop_shell_front() else { return Self::default() };
+        let mut behind = HashSet::new();
+        let mut cur = desk;
+        for _ in 0..512 {
+            let Ok(next) = (unsafe { GetWindow(cur, GW_HWNDNEXT) }) else { break };
+            if next.0.is_null() || next == desk || !behind.insert(next.0 as isize) { break; }
+            cur = next;
+        }
+        Self { rect, behind }
+    }
+    pub(crate) fn hides(&self, hwnd: isize, r: RECT, screen: RECT) -> bool {
+        if !self.behind.contains(&hwnd) { return false; }
+        // 跨屏窗口只检查当前屏上的部分，桌面没有完全盖住时保留。
+        let on_mon = RECT {
+            left: r.left.max(screen.left), top: r.top.max(screen.top),
+            right: r.right.min(screen.right), bottom: r.bottom.min(screen.bottom),
+        };
+        on_mon.left < on_mon.right && on_mon.top < on_mon.bottom
+            && on_mon.left >= self.rect.left && on_mon.top >= self.rect.top
+            && on_mon.right <= self.rect.right && on_mon.bottom <= self.rect.bottom
+    }
 }
 /// 判断目标窗口矩形（向内缩 4px 忽略阴影/边框误差）是否已被前方窗口集合 front 的 2D 并集完全盖住
 fn rect_covered_by_front(target: RECT, front: &[RECT]) -> bool {
@@ -823,6 +859,14 @@ fn busy(mut v: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
 /// 过滤掉组内存在被瞬态系统界面阻断的插件，避免同插件部分提顶永久打乱 Z 序
 fn retain_unblocked_plugs(hit_plugs: &mut Vec<&str>, is_blocked: impl Fn(&str) -> bool) {
     hit_plugs.retain(|plug| !is_blocked(plug));
+}
+/// 窗口重建后，插件的存储顺序和当前前后关系可能不同，甚至多个插件的图层会交错。
+fn plugin_layer_order<'a>(plugs: &[&str], visible: impl Iterator<Item = (usize, &'a str, isize)>, ranks: &std::collections::HashMap<isize, usize>) -> Vec<(usize, usize)> {
+    let mut order: Vec<_> = visible.filter(|(_, plug, _)| plugs.contains(plug))
+        .map(|(i, _, hwnd)| (ranks.get(&hwnd).copied().unwrap_or(usize::MAX), i))
+        .collect();
+    order.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    order
 }
 
 fn pos(q: RECT, s: f32, at: (f32, f32)) -> (i32, i32) { (q.left + (at.0 * s).round() as i32, q.top + (at.1 * s).round() as i32) }
@@ -904,6 +948,31 @@ mod tests {
         // 前面没有窗口时，再小也不算被盖住
         assert!(!rect_covered_by_front(rc(0, 0, 10, 10), &[]) && !rect_covered_by_front(agy, &[]));
     }
+    #[test]
+    fn desktop_only_hides_windows_behind_it_on_the_covered_monitor() {
+        let rc = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let left = rc(-1920, 0, 0, 1080);
+        let right = rc(0, 0, 1920, 1080);
+        let spanning = rc(-400, 20, 800, 900);
+        let desk = DesktopCover { rect: left, behind: HashSet::from([42]) };
+        assert!(desk.hides(42, left, left));
+        assert!(!desk.hides(43, left, left)); // 新打开的前窗
+        assert!(desk.hides(42, spanning, left));
+        assert!(!desk.hides(42, spanning, right));
+        assert!(!desk.hides(42, right, left)); // 当前屏没有交集
+        let partial = DesktopCover { rect: rc(-1920, 0, -1, 1080), ..desk };
+        assert!(!partial.hides(42, spanning, left));
+    }
+
+    #[test]
+    fn plugin_layers_keep_global_z_order_after_rebuild() {
+        let visible = [(0, "A", 10), (1, "A", 11), (2, "B", 20), (3, "B", 21), (4, "C", 30)];
+        // A 重建后最靠前，B 的一层夹在 A 的两层之间，未参与恢复的 C 不入链。
+        let ranks = std::collections::HashMap::from([(11, 1), (20, 2), (10, 3), (21, 4), (30, 0)]);
+        let order = plugin_layer_order(&["A", "B"], visible.into_iter(), &ranks);
+        assert_eq!(order, [(1, 1), (2, 2), (3, 0), (4, 3)]);
+    }
+
     #[test]
     fn group_transient_filter_defers_whole_plugin() {
         let mut plugs = vec!["capybara", "paper-plane"];

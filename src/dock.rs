@@ -1109,7 +1109,7 @@ impl App {
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
         if !self.dock.hidden() && live_cursor()
-            && (self.dock.surf.lost_topmost() || self.dock.surf.covered_by(self.dock_area(), |p| crate::taskbar::pid_of(p) == std::process::id()))
+            && (self.dock.surf.lost_topmost() || self.dock.surf.coverage(self.dock_area(), |h, _| crate::app::sunk_occluder(h)) == crate::gfx::Coverage::Covered)
             && self.dock.surf.raise_unless_transient()
         {
             self.raise_view_chrome(&self.dock.surf);
