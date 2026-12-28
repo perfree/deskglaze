@@ -1009,7 +1009,7 @@ impl App {
         a.timer(T_WARM, 5000);
         a.timer(T_DESK, 3000);
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
-        if crate::caldav::has_enabled() { a.timer(T_CALDAV, 60_000); }
+        a.calendar_timer();
         crate::watch_windows(a.cfg.genie, a.cfg.wobble);
         crate::winkey::set_target(ctl);
         crate::winkey::ui_heartbeat();
@@ -2169,6 +2169,10 @@ impl App {
         self.timer(T_CALDAV, 900_000);
         if crate::caldav::has_enabled() { crate::caldav::sync(self.ctl.0 as isize); }
     }
+    /// 有启用的来源就开周期同步，一个都没有就停掉。来源状态变化后调用，不用重启。
+    pub fn calendar_timer(&self) {
+        if crate::caldav::has_enabled() { self.timer(T_CALDAV, 60_000); } else { self.untimer(T_CALDAV); }
+    }
 
     /// 应用面板的悬浮动画：只在有格子还没停稳时重画
     fn lift_tick(&mut self) {
@@ -2920,7 +2924,11 @@ impl App {
             NOTE_SLOT => { self.draw_bar(); self.draw_prefs(); }
             NOTE_PICS => self.prefs_soon(),
             NOTE_UPDATE => self.update_note(),
-            NOTE_CALENDAR => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Clock, .. })) { a.draw_pop(); }),
+            NOTE_CALENDAR => {
+                self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Clock, .. })) { a.draw_pop(); });
+                // 设置页开着时也要刷新来源的错误提示与状态
+                if self.prefs.is_some() { self.draw_prefs(); }
+            }
             // 清单取回来了，或者装好了一个插件
             NOTE_STORE => { self.plug_reload(false); self.draw_prefs(); self.update_note(); }
             NOTE_HOT => {

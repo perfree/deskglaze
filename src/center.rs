@@ -21,7 +21,14 @@ fn day_num(y: i32, m: i32, d: i32) -> i64 {
     era as i64 * 146097 + doe as i64 - 719468
 }
 /// 事件覆盖的本地日：首日与末日。空或不合法的时间区间按单日处理。
-fn event_days(e: &crate::caldav::Event, offset: i64) -> (i64, i64) {
+fn event_days(e: &crate::caldav::Event) -> (i64, i64) {
+    // 全天事件按日期序数直接算（解析时已经归一成 UTC 零点），不能再套时区偏移，
+    // 否则西半球会把它算到前一天、把一天的事件标成两天。
+    if e.all_day {
+        let start = e.start.div_euclid(86400);
+        return (start, (e.end.div_euclid(86400) - 1).max(start));
+    }
+    let offset = crate::caldav::offset_at(e.start);
     let start = crate::caldav::day_of_at(e.start, offset);
     let end = crate::caldav::day_of_at(e.end - 1, offset).max(start);
     (start, end)
@@ -230,14 +237,15 @@ impl App {
         let mut y = M + 16.0;
         let ev = if self.cfg.cal_show { crate::caldav::events() } else { vec![] };
         let today = day_num(t.wYear as i32, t.wMonth as i32, t.wDay as i32);
-        // 一次重绘里时区偏移不变：只取一次，后面的日界线、事件归日、时间显示都用它
-        let offset = crate::caldav::local_offset();
-        let spans: Vec<(i64, i64)> = ev.iter().map(|e| event_days(e, offset)).collect();
-        // 选中的日期不属于当前显示的月份时，落在本月第一天，避免翻月后列表仍是今天
-        let selected = p.cal_day.filter(|d| {
-            let (y, m, _) = crate::caldav::civil_day(*d);
-            y as i32 == yr && m as i32 == mo
-        }).unwrap_or_else(|| if yr == t.wYear as i32 && mo == t.wMonth as i32 { today } else { day_num(yr, mo, 1) });
+        let spans: Vec<(i64, i64)> = ev.iter().map(event_days).collect();
+        // 选中的日期：只要还在当前网格里（含前后月份补位的格子）就保留；
+        // 翻月后选中的日期不在网格里，就回到今天或本月 1 号。
+        let in_grid = |d: i64| {
+            let first = day_num(yr, mo, 1) - week_col(weekday(yr, mo, 1), week_start(self.cfg.week_sun)) as i64;
+            d >= first && d < first + 42
+        };
+        let selected = p.cal_day.filter(|d| in_grid(*d))
+            .unwrap_or_else(|| if yr == t.wYear as i32 && mo == t.wMonth as i32 { today } else { day_num(yr, mo, 1) });
         let (sy, sm, sd) = { let (y, m, d) = crate::caldav::civil_day(selected); (y as i32, m, d) };
         let lunar = self.cfg.lunar;
         let lunar_text = if lunar { crate::lunar::of(sy, sm as i32, sd as i32).map(|l| l.text()).unwrap_or_default() } else { String::new() };
@@ -315,13 +323,17 @@ impl App {
             let mut hy = bottom;
             g.text(&heading, R::new(x0, hy, w - 36.0, 22.0), 12.0, true, Al::L, g.fg2());
             hy += 23.0;
+            let sh = (self.screen.bottom - self.screen.top) as f32 / self.scale;
+            let room = (sh - self.cfg.bar_top() - self.floor(true) - 18.0 - hy - 24.0).max(0.0);
+            let fit = ((room / 27.0).floor() as usize).clamp(0, 5);
+            let total = day_events.len();
             if day_events.is_empty() {
                 g.text(t!("cal.noevents"), R::new(x0, hy, w - 36.0, 22.0), 11.5, false, Al::L, g.fg2());
                 hy += 25.0;
             }
-            let total = day_events.len();
-            for e in day_events.into_iter().take(5) {
-                let when = if e.all_day { t!("cal.allday").to_string() } else { let local = local_datetime(e.start, offset); format!("{:02}:{:02}", local.0, local.1) };
+            let show = fit;
+            for e in day_events.into_iter().take(show) {
+                let when = if e.all_day { t!("cal.allday").to_string() } else { let local = local_datetime(e.start, crate::caldav::offset_at(e.start)); format!("{:02}:{:02}", local.0, local.1) };
                 g.text(&when, R::new(x0, hy, 42.0, 24.0), 11.0, false, Al::L, g.fg2());
                 g.fill(R::new(x0 + 45.0, hy + 4.0, 3.0, 16.0), 1.5, g.accent);
                 let title_w = w - 36.0 - 88.0 - 55.0;
@@ -330,8 +342,8 @@ impl App {
                 if !e.calendar.is_empty() { g.text(&e.calendar, R::new(x0 + w - 36.0 - 86.0, hy, 86.0, 24.0), 10.5, false, Al::R, g.fg2()); }
                 hy += 27.0;
             }
-            if total > 5 {
-                g.text(&t!("cal.more", total - 5), R::new(x0, hy, w - 36.0, 22.0), 11.0, false, Al::L, g.fg2());
+            if total > show {
+                g.text(&t!("cal.more", total - show), R::new(x0, hy, w - 36.0, 22.0), 11.0, false, Al::L, g.fg2());
                 hy += 22.0;
             }
             bottom = hy;

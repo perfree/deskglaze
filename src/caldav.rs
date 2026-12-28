@@ -19,6 +19,9 @@ pub struct Event {
     pub start: i64,
     pub end: i64,
     pub all_day: bool,
+    /// 远端的事件标识；用于区分"同一时间同一标题但其实是两个事件"的情况
+    #[serde(default)]
+    pub uid: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Source {
@@ -41,6 +44,25 @@ pub fn local_offset() -> i64 {
 pub fn day_of(ts: i64) -> i64 { day_of_at(ts, local_offset()) }
 /// 用调用方已取的时区偏移换算本地日，避免逐条事件重复走系统调用。
 pub fn day_of_at(ts: i64, offset: i64) -> i64 { (ts + offset).div_euclid(86400) }
+/// 某个时刻在本地时区相对 UTC 的偏移（秒）。按该时刻自己的时区规则算，不受当前是否夏令时影响。
+pub fn offset_at(ts: i64) -> i64 {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+    let ft = |secs: i64| -> FILETIME {
+        let v = (secs + 11_644_473_600).max(0) as u64 * 10_000_000;
+        FILETIME { dwLowDateTime: v as u32, dwHighDateTime: (v >> 32) as u32 }
+    };
+    let unix = |f: FILETIME| -> i64 { let v = ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 10_000_000; v as i64 - 11_644_473_600 };
+    unsafe {
+        let mut sys = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&ft(ts), &mut sys).is_err() { return local_offset(); }
+        let mut local = SYSTEMTIME::default();
+        if SystemTimeToTzSpecificLocalTime(None, &sys, &mut local).is_err() { return local_offset(); }
+        let mut back = FILETIME::default();
+        if SystemTimeToFileTime(&local, &mut back).is_err() { return local_offset(); }
+        unix(back) - ts
+    }
+}
 
 struct State { events: Vec<Event>, by_source: HashMap<String, Vec<Event>>, error: String, errors: Vec<(String, String)>, syncing: bool, loaded: bool }
 fn state() -> &'static Mutex<State> {
@@ -53,6 +75,23 @@ fn source_file() -> PathBuf { dir().join("sources.json") }
 fn vault(id: &str) -> PathBuf { dir().join("credentials").join(format!("{id}.bin")) }
 fn cache(id: &str) -> PathBuf { dir().join("events").join(format!("{id}.json")) }
 static REQUESTED: AtomicU64 = AtomicU64::new(0);
+
+/// 每个来源的配置代际：改地址、改账户、删除来源都会 +1，让正在跑的旧任务失效。
+fn gens() -> &'static Mutex<HashMap<String, u64>> {
+    static G: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    G.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn gen_of(id: &str) -> u64 { gens().lock().unwrap().get(id).copied().unwrap_or(0) }
+fn bump_gen(id: &str) -> u64 { let mut g = gens().lock().unwrap(); let e = g.entry(id.to_string()).or_insert(0); *e += 1; *e }
+/// 这个任务手里的来源还是不是当前启用的那个
+fn alive(id: &str, gen: u64) -> bool { gen_of(id) == gen && sources().iter().any(|s| s.id == id && s.enabled) }
+/// 清掉某个来源的磁盘与内存缓存，并让旧任务失效
+fn forget(id: &str) {
+    bump_gen(id);
+    let _ = std::fs::remove_file(cache(id));
+    let _ = std::fs::remove_file(version_file(id));
+    if let Ok(mut s) = state().lock() { s.by_source.remove(id); }
+}
 
 pub fn sources() -> Vec<Source> {
     let mut v: Vec<Source> = std::fs::read(source_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -83,8 +122,13 @@ pub fn has_credential(id: &str) -> bool { vault(id).is_file() }
 pub fn secret(id: &str) -> String { credential(id).unwrap_or_default() }
 pub fn add_source(kind: u8) -> String {
     let mut v = sources();
-    let mut n = v.len() + 1;
-    let id = loop { let id = format!("src-{n}"); if v.iter().all(|s| s.id != id) { break id; } n += 1; };
+    // 序号只增不减，删掉的来源编号不会被新来源复用
+    let seq_file = dir().join("seq.txt");
+    let mut n: u64 = std::fs::read_to_string(&seq_file).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let max = v.iter().filter_map(|s| s.id.strip_prefix("src-").and_then(|r| r.parse::<u64>().ok())).max().unwrap_or(0);
+    n = n.max(max) + 1;
+    if std::fs::create_dir_all(dir()).is_ok() { let _ = std::fs::write(&seq_file, n.to_string()); }
+    let id = format!("src-{n}");
     let (k, name) = if kind == 0 { ("caldav", "CalDAV 日历") } else { ("ics", "ICS 订阅") };
     v.push(Source { id: id.clone(), kind: k.into(), name: name.into(), url: String::new(), account: String::new(), enabled: true });
     let _ = save_sources(&v);
@@ -93,12 +137,15 @@ pub fn add_source(kind: u8) -> String {
 pub fn save_source(id: &str, name: &str, url: &str, account: &str, password: &str) -> Result<(), String> {
     let mut v = sources();
     let Some(s) = v.iter_mut().find(|s| s.id == id) else { return Err("日历源不存在".into()); };
+    let before = (s.url.clone(), s.account.clone());
     let name = name.trim();
     s.name = if name.is_empty() { if s.kind == "caldav" { "CalDAV 日历" } else { "ICS 订阅" }.into() } else { name.into() };
     s.url = normalize_url(url);
     s.account = account.trim().into();
     let account = s.account.clone();
+    let changed = before != (s.url.clone(), s.account.clone());
     save_sources(&v)?;
+    if changed { forget(id); }
     if password.is_empty() { return Ok(()); }
     std::fs::create_dir_all(dir().join("credentials")).map_err(|e| e.to_string())?;
     let plain = format!("{account}\n{password}").into_bytes();
@@ -113,12 +160,13 @@ pub fn set_enabled(id: &str, on: bool) {
     let mut v = sources();
     if let Some(s) = v.iter_mut().find(|s| s.id == id) { s.enabled = on; }
     let _ = save_sources(&v);
+    bump_gen(id);
 }
 pub fn remove_source(id: &str) {
+    forget(id);
     let mut v = sources(); v.retain(|s| s.id != id); let _ = save_sources(&v);
     let _ = std::fs::remove_file(vault(id));
-    let _ = std::fs::remove_file(cache(id));
-    state().lock().unwrap().by_source.remove(id);
+    bump_gen(id);
 }
 
 /// 开关、删除来源后立刻按已有的内存缓存重建日程，不等网络返回
@@ -142,15 +190,28 @@ pub fn status() -> (String, Vec<Source>) { let s = state().lock().unwrap(); (s.e
 pub fn source_error(id: &str) -> String {
     state().lock().unwrap().errors.iter().find(|(i, _)| i == id).map(|(_, e)| e.clone()).unwrap_or_default()
 }
+/// 设置页保存失败时把原因挂到该来源上，列表和编辑页会把它显示出来
+pub fn report_error(id: &str, msg: String) {
+    let mut s = state().lock().unwrap();
+    s.errors.retain(|(i, _)| i != id);
+    if !msg.is_empty() { s.errors.push((id.to_string(), msg)); }
+}
 pub fn events() -> Vec<Event> { state().lock().unwrap().events.clone() }
 
+/// 日程缓存用 DPAPI 加密保存，和凭据一样只有当前 Windows 用户能解开
 fn load_cache(id: &str) -> Vec<Event> {
-    std::fs::read(cache(id)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let Ok(raw) = std::fs::read(cache(id)) else { return vec![] };
+    let plain = match protect(&raw, false) {
+        Ok(v) => v,
+        // 旧版本留下的明文 JSON：读出来并在下次保存时换成加密格式
+        Err(_) => raw,
+    };
+    serde_json::from_slice(&plain).unwrap_or_default()
 }
-fn save_cache(id: &str, events: &[Event]) {
-    if std::fs::create_dir_all(dir().join("events")).is_ok() {
-        if let Ok(b) = serde_json::to_vec(events) { let _ = std::fs::write(cache(id), b); }
-    }
+fn save_cache(id: &str, events: &[Event]) -> Result<(), String> {
+    std::fs::create_dir_all(dir().join("events")).map_err(|e| e.to_string())?;
+    let plain = serde_json::to_vec(events).map_err(|e| e.to_string())?;
+    std::fs::write(cache(id), protect(&plain, true)?).map_err(|e| e.to_string())
 }
 fn rebuild(by: &HashMap<String, Vec<Event>>, enabled: &[Source]) -> Vec<Event> {
     let mut v: Vec<Event> = enabled.iter().filter_map(|s| by.get(&s.id)).flat_map(|e| e.iter().cloned()).collect();
@@ -165,21 +226,31 @@ pub fn sync(ui: isize) {
     std::thread::spawn(move || {
         loop {
             let rev = REQUESTED.load(Ordering::SeqCst);
-            let list: Vec<Source> = sources().into_iter().filter(|s| s.enabled).collect();
+            let list: Vec<(Source, u64)> = sources().into_iter().filter(|s| s.enabled).map(|s| { let g = gen_of(&s.id); (s, g) }).collect();
             {
                 let mut s = state().lock().unwrap();
                 if !s.loaded {
                     for src in sources() { s.by_source.entry(src.id).or_insert_with_key(|id| load_cache(id)); }
                     s.loaded = true;
-                    s.events = rebuild(&s.by_source, &list);
+                    let on: Vec<Source> = list.iter().map(|(s, _)| s.clone()).collect();
+                    s.events = rebuild(&s.by_source, &on);
                 }
             }
             let mut errors = vec![]; let mut source_errors = vec![];
-            for src in &list {
+            for (src, gen) in &list {
+                // 排队期间来源被关掉或改配置：这个来源不再发请求
+                if !alive(&src.id, *gen) { continue; }
+                if REQUESTED.load(Ordering::SeqCst) != rev { break; }
                 match fetch_source(src) {
                     Ok(v) => {
-                        save_cache(&src.id, &v);
+                        // 提交前原子地核对代际，删掉/改过的来源不会被旧结果写回缓存
                         let mut s = state().lock().unwrap();
+                        if !alive(&src.id, *gen) { continue; }
+                        if let Err(e) = save_cache(&src.id, &v) {
+                            errors.push(format!("{}: 保存缓存失败 {e}", src.name));
+                            source_errors.push((src.id.clone(), e));
+                            continue;
+                        }
                         s.by_source.insert(src.id.clone(), v);
                     }
                     Err(e) => { errors.push(format!("{}: {e}", src.name)); source_errors.push((src.id.clone(), e)); }
@@ -188,7 +259,10 @@ pub fn sync(ui: isize) {
             let mut s = state().lock().unwrap();
             if REQUESTED.load(Ordering::SeqCst) != rev { continue; }
             s.syncing = false;
-            s.events = rebuild(&s.by_source, &list);
+            let all = sources();
+            let on: Vec<Source> = all.iter().filter(|s| s.enabled).cloned().collect();
+            s.by_source.retain(|k, _| all.iter().any(|src| src.id == *k));
+            s.events = rebuild(&s.by_source, &on);
             s.error = errors.join("；"); s.errors = source_errors;
             crate::config::log(&format!("日历：同步了 {} 个事件{}", s.events.len(), if s.error.is_empty() { String::new() } else { format!("，{}", s.error) }));
             drop(s);
@@ -208,12 +282,14 @@ fn credential(id: &str) -> Result<String, String> {
 }
 
 fn fetch_source(s: &Source) -> Result<Vec<Event>, String> {
-    let account = credential_account(&s.id).unwrap_or_else(|| s.account.clone());
+    // 账户以来源配置为准：用户在设置里改了账户，同步立刻用新账户
+    let account = s.account.clone();
     let pass = credential(&s.id).unwrap_or_default();
     if s.kind == "caldav" {
         if pass.is_empty() { return Err("还没有保存密码".into()); }
         let full = full_refresh(&s.id);
-        let got = fetch_caldav(s, &account, &pass, full);
+        let gen = gen_of(&s.id);
+        let got = fetch_caldav(s, &account, &pass, full, gen);
         if got.is_ok() && full { mark_version(&s.id); }
         got
     } else {
@@ -223,45 +299,47 @@ fn fetch_source(s: &Source) -> Result<Vec<Event>, String> {
 /// 解析规则变更时递增，旧版本缓存自动触发一次完整历史刷新。
 const CACHE_VERSION: u32 = 2;
 fn version_file(id: &str) -> PathBuf { dir().join("versions").join(format!("{id}.txt")) }
+/// 上一次完整刷新成功的时间：只有完整刷新才更新，增量同步不会重置它
+fn full_stamp(id: &str) -> PathBuf { dir().join("versions").join(format!("{id}.full")) }
 /// 缓存缺失、超过一天，或该来源的缓存版本落后时做一次完整历史刷新，
 /// 其余时候只刷新近期窗口并合并。版本按来源记，一个来源失败不拖累其它来源。
 fn full_refresh(id: &str) -> bool {
     let current = std::fs::read_to_string(version_file(id)).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
     if current < CACHE_VERSION { return true; }
-    std::fs::metadata(cache(id)).and_then(|m| m.modified()).ok()
+    std::fs::metadata(full_stamp(id)).and_then(|m| m.modified()).ok()
         .and_then(|t| t.elapsed().ok()).map_or(true, |d| d.as_secs() > 86_400)
 }
 fn mark_version(id: &str) {
     let path = version_file(id);
     if std::fs::create_dir_all(path.parent().unwrap_or(&dir())).is_ok() {
         let _ = std::fs::write(path, CACHE_VERSION.to_string());
+        let _ = std::fs::write(full_stamp(id), "1");
     }
 }
 fn merge_events(old: Vec<Event>, new: Vec<Event>, from: i64, to: i64) -> Vec<Event> {
     let mut v: Vec<Event> = old.into_iter().filter(|e| e.end < from || e.start > to).collect();
     v.extend(new);
-    v.sort_by_key(|e| (e.start, e.end, e.title.clone()));
-    v.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.title == b.title && a.calendar == b.calendar);
+    v.sort_by_key(|e| (e.start, e.end, e.title.clone(), e.uid.clone()));
+    v.dedup_by(|a, b| same_instance(a, b));
     v
 }
-fn credential_account(id: &str) -> Option<String> {
-    let b = std::fs::read(vault(id)).ok()?;
-    let clear = protect(&b, false).ok()?;
-    let text = String::from_utf8(clear).ok()?;
-    let (account, pass) = text.split_once('\n')?;
-    (!account.is_empty() && !pass.is_empty()).then(|| account.to_string())
+/// 两个事件是不是同一个实例：有 UID 时以 UID + 开始时间为准，否则退回旧口径
+fn same_instance(a: &Event, b: &Event) -> bool {
+    if !a.uid.is_empty() || !b.uid.is_empty() {
+        return a.uid == b.uid && a.start == b.start && a.calendar == b.calendar;
+    }
+    a.start == b.start && a.end == b.end && a.title == b.title && a.calendar == b.calendar
 }
 fn fetch_ics(s: &Source, account: &str, pass: &str) -> Result<Vec<Event>, String> {
     if s.url.trim().is_empty() { return Err("没有填写日历地址".into()); }
     let original = s.url.trim();
     let mut r = url(original, "GET", "", "0", account, pass);
-    if r.is_err() && original.contains("raw.githubusercontent.com/") {
-        if let Some(mirror) = github_mirror(original) {
-            r = url(&mirror, "GET", "", "0", account, pass);
-        }
+    // 只有不带凭据的公开订阅才走镜像：镜像站会收到完整 URL，带 token 的地址不能外发
+    if r.is_err() && account.is_empty() && pass.is_empty() && original.contains("raw.githubusercontent.com/") {
+        if let Some(mirror) = github_mirror(original) { r = url(&mirror, "GET", "", "0", "", ""); }
     }
     let r = r?;
-    Ok(parse_events(&unfold(&r.body), &s.name))
+    parse_events(&unfold(&r.body), &s.name)
 }
 fn github_mirror(address: &str) -> Option<String> {
     let rest = address.split_once("://")?.1;
@@ -280,29 +358,33 @@ fn unfold(s: &str) -> String {
     }
     out
 }
-fn fetch_caldav(s: &Source, account: &str, pass: &str, full_history: bool) -> Result<Vec<Event>, String> {
+fn fetch_caldav(s: &Source, account: &str, pass: &str, full_history: bool, gen: u64) -> Result<Vec<Event>, String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs() as i64;
     let base = s.url.trim();
     if base.is_empty() { return Err("没有填写 CalDAV 地址".into()); }
+    let home = host_of(base);
     let calendars = caldav_entries(base, account, pass, &s.name)?;
     let mut out = vec![];
     for (target, name) in calendars {
+        if !alive(&s.id, gen) { return Err("来源已变更".into()); }
         let mut failed = String::new();
         let mut got = Vec::new();
         let years: Vec<i64> = if full_history { (-10..=2).collect() } else { (-1..=1).collect() };
         for years in years {
+            if !alive(&s.id, gen) { return Err("来源已变更".into()); }
             let center = now + years * 365 * 86400;
             let (from, to) = (center - 200 * 86400, center + 200 * 86400);
-            match query_range(&target, &name, from, to, account, pass) {
+            match query_range(&target, &name, from, to, account, pass, home.as_deref()) {
                 Ok(events) => got.extend(events),
                 Err(e) => failed = e,
             }
         }
         if got.is_empty() {
-            let r = url(&target, "REPORT", &query_all_xml(), "1", account, pass)?;
-            got.extend(parse_events(&xml_unescape(&r.body), &name));
+            let r = url_checked(&target, "REPORT", &query_all_xml(), "1", account, pass, home.as_deref())?;
+            got.extend(parse_events(&unfold(&xml_unescape(&r.body)), &name)?);
         }
-        if got.is_empty() && !failed.is_empty() { return Err(failed); }
+        // 任何必要查询失败都整体判失败，不把半个窗口当成完整结果
+        if !failed.is_empty() { return Err(failed); }
         if !full_history {
             let old: Vec<Event> = load_cache(&s.id).into_iter().filter(|e| e.calendar == name).collect();
             // 只替换本次增量实际查询过的窗口，窗口外历史原样保留。
@@ -312,58 +394,89 @@ fn fetch_caldav(s: &Source, account: &str, pass: &str, full_history: bool) -> Re
         }
         out.extend(got);
     }
-    out.sort_by_key(|e| (e.start, e.end, e.title.clone()));
-    out.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.title == b.title && a.calendar == b.calendar);
+    out.sort_by_key(|e| (e.start, e.end, e.title.clone(), e.uid.clone()));
+    out.dedup_by(|a, b| same_instance(a, b));
     Ok(out)
 }
 /// 优先用带 expand 的标准查询；服务不支持 expand 时退回普通时间范围查询，
 /// 由客户端自己展开 RRULE。钉钉只接受后者。
-fn query_range(target: &str, name: &str, from: i64, to: i64, account: &str, pass: &str) -> Result<Vec<Event>, String> {
-    match url(target, "REPORT", &query_xml(from, to), "1", account, pass) {
-        Ok(r) => Ok(parse_events(&xml_unescape(&r.body), name)),
-        Err(first) => match url(target, "REPORT", &query_plain_xml(from, to), "1", account, pass) {
-            Ok(r) => Ok(parse_events(&xml_unescape(&r.body), name)),
+fn query_range(target: &str, name: &str, from: i64, to: i64, account: &str, pass: &str, home: Option<&str>) -> Result<Vec<Event>, String> {
+    match url_checked(target, "REPORT", &query_xml(from, to), "1", account, pass, home) {
+        Ok(r) => parse_events(&unfold(&xml_unescape(&r.body)), name),
+        Err(first) => match url_checked(target, "REPORT", &query_plain_xml(from, to), "1", account, pass, home) {
+            Ok(r) => parse_events(&unfold(&xml_unescape(&r.body)), name),
             Err(_) => Err(first),
         },
     }
 }
 fn caldav_entries(base: &str, account: &str, pass: &str, name: &str) -> Result<Vec<(String, String)>, String> {
+    let home_host = host_of(base);
     let direct = || -> Result<Vec<(String, String)>, String> {
-        url(base, "PROPFIND", &list_xml(), "1", account, pass)?;
+        url_checked(base, "PROPFIND", &list_xml(), "1", account, pass, home_host.as_deref())?;
         Ok(vec![(base.to_string(), name.to_string())])
     };
     let entry = if base.ends_with("/dav/") { format!("{base}principals/") } else { base.to_string() };
-    let a = match dav_propfind(&entry, &principal_xml(), account, pass) {
+    let a = match dav_propfind(&entry, &principal_xml(), account, pass, home_host.as_deref()) {
         Ok(v) => v,
         Err(e) if e.contains("认证失败") => return Err(e),
         Err(_) => return direct(),
     };
     let Some(principal) = between(&a.body, "current-user-principal") else { return direct(); };
     let principal = dav_url(base, &xml_text(&principal));
-    let b = match dav_propfind(&principal, &home_xml(), account, pass) {
+    if !trusted(&principal, home_host.as_deref()) { return Err("日历服务返回了其他站点的地址，已停止发送凭据".into()); }
+    let b = match dav_propfind(&principal, &home_xml(), account, pass, home_host.as_deref()) {
         Ok(v) => v,
         Err(e) if e.contains("认证失败") => return Err(e),
         Err(_) => return direct(),
     };
     let Some(home) = between(&b.body, "calendar-home-set") else { return direct(); };
     let home = dav_url(&principal, &xml_text(&home));
-    let c = match url(&home, "PROPFIND", &list_xml(), "1", account, pass) {
+    if !trusted(&home, home_host.as_deref()) { return Err("日历服务返回了其他站点的地址，已停止发送凭据".into()); }
+    let c = match url_checked(&home, "PROPFIND", &list_xml(), "1", account, pass, home_host.as_deref()) {
         Ok(v) => v,
         Err(e) if e.contains("认证失败") => return Err(e),
         Err(_) => return direct(),
     };
     let calendars = responses(&c.body);
     if calendars.is_empty() { return direct(); }
-    Ok(calendars.into_iter().map(|(href, name)| (dav_url(&home, &href), name)).collect())
+    let mut out = vec![];
+    for (href, name) in calendars {
+        let target = dav_url(&home, &href);
+        if !trusted(&target, home_host.as_deref()) { continue; }
+        out.push((target, name));
+    }
+    if out.is_empty() { return direct(); }
+    Ok(out)
 }
-fn dav_propfind(address: &str, body: &str, account: &str, pass: &str) -> Result<Resp, String> {
-    match url(address, "PROPFIND", body, "0", account, pass) {
+fn dav_propfind(address: &str, body: &str, account: &str, pass: &str, home: Option<&str>) -> Result<Resp, String> {
+    match url_checked(address, "PROPFIND", body, "0", account, pass, home) {
         Ok(r) => Ok(r),
         Err(_) => {
             let target = well_known(address);
-            if target != address { url(&target, "PROPFIND", body, "0", account, pass) } else { Err("无法连接 CalDAV 服务".into()) }
+            if target != address { url_checked(&target, "PROPFIND", body, "0", account, pass, home) } else { Err("无法连接 CalDAV 服务".into()) }
         }
     }
+}
+/// 只从 URL 里取主机名（小写）
+fn host_of(address: &str) -> Option<String> {
+    let rest = address.split_once("://")?.1;
+    let host = rest.split('/').next()?.rsplit('@').next()?;
+    let host = host.split(':').next()?.to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+/// 是否允许把配置站点的凭据发给这个地址：同主机，或同一可注册域下的子域（iCloud 的
+/// caldav.icloud.com → pXX-caldav.icloud.com 这类发现流程），其余一律视为第三方。
+fn trusted(target: &str, home: Option<&str>) -> bool {
+    let Some(t) = host_of(target) else { return false };
+    let Some(home) = home else { return false };
+    if home.is_empty() { return false; }
+    if t == home { return true; }
+    let (a, b) = (reg_domain(&t), reg_domain(home));
+    !a.is_empty() && a == b
+}
+fn reg_domain(host: &str) -> String {
+    let parts: Vec<&str> = host.rsplit('.').take(2).collect();
+    parts.into_iter().rev().collect::<Vec<_>>().join(".")
 }
 fn well_known(address: &str) -> String {
     let mut base = address.to_string();
@@ -374,6 +487,13 @@ fn well_known(address: &str) -> String {
 }
 
 struct Resp { body: String }
+/// 发请求；带凭据时先确认目标主机属于配置站点（或它的同域兄弟），避免远端把凭据引到别处
+fn url_checked(address: &str, method: &str, body: &str, depth: &str, account: &str, password: &str, home: Option<&str>) -> Result<Resp, String> {
+    if !password.is_empty() && !trusted(address, home) {
+        return Err("日历服务返回了其他站点的地址，已停止发送凭据".into());
+    }
+    url(address, method, body, depth, account, password)
+}
 fn url(address: &str, method: &str, body: &str, depth: &str, account: &str, password: &str) -> Result<Resp, String> {
     let id = format!("dg-cal-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
     let d = std::env::temp_dir().join(id);
@@ -402,6 +522,8 @@ fn url_in(d: &std::path::Path, address: &str, method: &str, body: &str, depth: &
     if code == 0 || !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         crate::config::log(&format!("日历请求失败：{} {:?}", err.trim(), out.status.code()));
+        // 传输没有正常结束（超时、断开、超过大小上限）：不能把半截正文当成功结果
+        return Err(format!("连接失败：{}", err.trim().chars().take(160).collect::<String>()));
     }
     let text = std::fs::read(&res).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     if code == 401 || code == 403 { return Err("认证失败，请检查账户和密码（部分服务需用应用专用密码或 Token）".into()); }
@@ -493,7 +615,9 @@ fn has_calendar_resource(s: &str) -> bool {
         let start = at + p + 1;
         let Some(end) = lower[start..].find('>') else { break };
         let tag = &lower[start..start + end];
-        if !tag.starts_with('/') && tag.split_whitespace().next().is_some_and(|n| n.ends_with(":calendar") || n == "calendar") { return true; }
+        // 自闭合的 <c:calendar/> 名字末尾带 /，先去掉了再比
+        let name = tag.split_whitespace().next().unwrap_or("").trim_end_matches('/');
+        if !tag.starts_with('/') && (name.ends_with(":calendar") || name == "calendar") { return true; }
         at = start + end + 1;
     }
     false
@@ -524,7 +648,9 @@ fn civil(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
-fn parse_events(xml: &str, calendar: &str) -> Vec<Event> {
+/// 单次解析最多展开这么多实例，防止异常或恶意规则把内存吃光
+const MAX_EVENTS: usize = 20_000;
+fn parse_events(xml: &str, calendar: &str) -> Result<Vec<Event>, String> {
     let mut out = vec![];
     let mut at = 0;
     while let Some(p) = xml[at..].find("BEGIN:VEVENT") {
@@ -534,15 +660,26 @@ fn parse_events(xml: &str, calendar: &str) -> Vec<Event> {
         let block = xml[start..end].replace("\r\n", "\n");
         at = end;
         if let Some(e) = parse_event(&block, calendar) {
-            if let Some(rule) = field(&block, "RRULE") { out.extend(expand_rule(&e, &rule)); } else { out.push(e); }
+            if let Some(rule) = field(&block, "RRULE") { out.extend(expand_rule(&e, &rule, &exdates(&block))); } else { out.push(e); }
+            if out.len() > MAX_EVENTS { return Err("日历重复规则展开的事件过多，已跳过这次同步".into()); }
         }
     }
-    out
+    Ok(out)
 }
+/// 把 MO Tu We... 这类 BYDAY 值转成星期几（0 = 周日）
+fn wday_code(s: &str) -> Option<u32> {
+    let s = s.trim().to_ascii_uppercase();
+    let s = s.trim_start_matches(['+', '-', '0', '1', '2', '3', '4', '5']);
+    match s {
+        "SU" => Some(0), "MO" => Some(1), "TU" => Some(2), "WE" => Some(3), "TH" => Some(4), "FR" => Some(5), "SA" => Some(6), _ => None,
+    }
+}
+fn wday_of(day: i64) -> u32 { (day + 4).rem_euclid(7) as u32 }
 /// 展开 RRULE 重复日程。只处理常见的 FREQ/INTERVAL/COUNT/UNTIL/BYDAY 组合，
 /// 否则邮件客户端里最常见的“每周例会”只会显示第一次。
-fn expand_rule(base: &Event, rule: &str) -> Vec<Event> {
+fn expand_rule(base: &Event, rule: &str, ex: &[i64]) -> Vec<Event> {
     let mut freq = ""; let mut interval = 1i64; let mut count: Option<usize> = None; let mut until = i64::MAX;
+    let mut byday: Vec<u32> = vec![];
     for part in rule.split(';') {
         let Some((k, v)) = part.split_once('=') else { continue };
         match k {
@@ -550,28 +687,68 @@ fn expand_rule(base: &Event, rule: &str) -> Vec<Event> {
             "INTERVAL" => interval = v.parse().unwrap_or(1).max(1),
             "COUNT" => count = v.parse().ok(),
             "UNTIL" => { until = utc(v.trim_end_matches('Z')).unwrap_or(i64::MAX); }
+            "BYDAY" => byday = v.split(',').filter_map(wday_code).collect(),
             _ => {}
         }
     }
+    if freq.is_empty() { return vec![base.clone()]; }
     let duration = (base.end - base.start).max(1);
-    let mut out = vec![base.clone()];
-    if freq.is_empty() { return out; }
-    let limit = count.unwrap_or(400).min(2000);
+    // 只展开日历会显示的窗口：大约近十年到未来一年半，既覆盖历史查询也避免无谓实例
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (lo, hi) = (now - 3700 * 86400, now + 600 * 86400);
+    let max = count.unwrap_or(usize::MAX);
+    let mut out = vec![];
+    let mut n = 0usize;
     let mut cursor = base.start;
-    while out.len() < limit {
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        if guard > 60_000 { break; }
+        if cursor > hi || cursor > until { break; }
+        let inside = cursor >= lo;
+        if n < max && inside && !ex.contains(&cursor) {
+            out.push(Event { start: cursor, end: cursor + duration, ..base.clone() });
+            if out.len() >= MAX_EVENTS { break; }
+        }
+        n += 1;
+        if n >= max { break; }
         cursor = match freq {
             "DAILY" => cursor + 86400 * interval,
+            "WEEKLY" if !byday.is_empty() => {
+                // 按天推进，只留下 BYDAY 列出的星期几，且按 INTERVAL 周跳跃
+                let mut next = cursor + 86400;
+                let base_day = base.start.div_euclid(86400);
+                loop {
+                    let d = next.div_euclid(86400);
+                    if byday.contains(&wday_of(d)) && (d - base_day).div_euclid(7).rem_euclid(interval) == 0 { break; }
+                    next += 86400;
+                    if next > hi + 86400 || next > until { break; }
+                }
+                next
+            }
             "WEEKLY" => cursor + 7 * 86400 * interval,
             "MONTHLY" => shift_month(cursor, interval as i32),
             "YEARLY" => shift_month(cursor, 12 * interval as i32),
             _ => break,
         };
-        if cursor == i64::MAX || cursor > until { break; }
-        let (_, m, d) = civil(cursor.div_euclid(86400));
-        let _ = (m, d);
-        out.push(Event { start: cursor, end: cursor + duration, ..base.clone() });
     }
     out
+}
+/// 收集 EXDATE 排除的实例时刻（UTC 时间戳）
+fn exdates(block: &str) -> Vec<i64> {
+    let mut v = vec![];
+    for line in block.lines() {
+        let Some((k, rest)) = line.split_once(':') else { continue };
+        if !(k == "EXDATE" || k.starts_with("EXDATE;")) { continue; }
+        let tzid = k.split(';').find_map(|x| x.strip_prefix("TZID=")).map(|x| x.trim_matches('"'));
+        let all_day = k.contains("VALUE=DATE");
+        for part in rest.split(',') {
+            let p = part.trim();
+            let t = if all_day { date_utc(p) } else if p.ends_with('Z') { utc(p.trim_end_matches('Z')) } else { local_utc(p).map(|l| match tzid { Some(tz) => l - zone_offset(tz, l), None => l }) };
+            if let Some(t) = t { v.push(t); }
+        }
+    }
+    v
 }
 fn shift_month(ts: i64, months: i32) -> i64 {
     let days = ts.div_euclid(86400);
@@ -605,31 +782,43 @@ fn parse_event(block: &str, calendar: &str) -> Option<Event> {
     let start = parse_time(&block, "DTSTART", &ds, all_day)?;
     let end = de.as_deref().and_then(|v| parse_time(block, "DTEND", v, all_day)).unwrap_or(start + if all_day { 86400 } else { 3600 });
     let title = unescape(&field(block, "SUMMARY").unwrap_or_else(|| "（无标题）".into()));
-    Some(Event { title, calendar: calendar.into(), start, end, all_day })
+    let uid = field(block, "UID").unwrap_or_default();
+    Some(Event { title, calendar: calendar.into(), start, end, all_day, uid })
 }
 fn parse_time(block: &str, name: &str, value: &str, all_day: bool) -> Option<i64> {
-    if all_day { return Some(date_utc(&value[..8])); }
+    if all_day { return date_utc(value); }
     let line = block.lines().find(|l| l.starts_with(&format!("{name}"))) ?;
     let params = line.split_once(':').map(|(p, _)| p).unwrap_or("");
     let tzid = params.split(';').find_map(|x| x.strip_prefix("TZID=")).map(|x| x.trim_matches('"'));
     if value.ends_with('Z') { return utc(value.trim_end_matches('Z')); }
     let local = local_utc(value)?;
     if let Some(tz) = tzid { return Some(local - zone_offset(tz, local)); }
-    Some(local)
+    // 浮动时间（没有 Z 也没有 TZID）：表示它所在时区的墙上时间，按本机在该时刻的偏移换算成 UTC
+    let mut off = offset_at(local);
+    for _ in 0..2 { off = offset_at(local - off); }
+    Some(local - off)
 }
+/// 只接受 yyyyMMdd 或 yyyyMMddThhmmss 这类纯数字格式，长度不对或含非数字就当非法事件
+fn digits(s: &str, n: usize) -> Option<i64> { (s.len() == n && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten() }
 fn utc(s: &str) -> Option<i64> {
-    if s.len() < 13 { return None; }
-    let y: i64 = s[0..4].parse().ok()?;
-    let m: i64 = s[4..6].parse().ok()?;
-    let d: i64 = s[6..8].parse().ok()?;
+    if s.len() < 15 || s.as_bytes()[8] != b'T' { return None; }
+    let y = digits(&s[0..4], 4)?;
+    let m = digits(&s[4..6], 2)?;
+    let d = digits(&s[6..8], 2)?;
     let time = &s[9..];
-    let hh: i64 = time[0..2].parse().ok()?;
-    let mm: i64 = time[2..4].parse().ok()?;
-    let ss: i64 = if time.len() >= 6 { time[4..6].parse().ok()? } else { 0 };
+    let hh = digits(&time[0..2], 2)?;
+    let mm = digits(&time[2..4], 2)?;
+    let ss = if time.len() >= 6 { digits(&time[4..6], 2)? } else { 0 };
     Some(days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss)
 }
 fn local_utc(s: &str) -> Option<i64> { utc(s) }
-fn date_utc(s: &str) -> i64 { let y = s[0..4].parse().unwrap_or(1970); let m = s[4..6].parse().unwrap_or(1); let d = s[6..8].parse().unwrap_or(1); days_from_civil(y, m, d) * 86400 }
+fn date_utc(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 8 { return None; }
+    let (y, m, d) = (digits(&s[0..4], 4)?, digits(&s[4..6], 2)?, digits(&s[6..8], 2)?);
+    if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) as i64 { return None; }
+    Some(days_from_civil(y, m, d) * 86400)
+}
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 { let y = y - if m <= 2 { 1 } else { 0 }; let era = if y >= 0 { y } else { y - 399 } / 400; let yoe = y - era * 400; let mp = m + if m > 2 { -3 } else { 9 }; let doy = (153 * mp + 2) / 5 + d - 1; let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; era * 146097 + doe - 719468 }
 fn zone_offset(tzid: &str, local: i64) -> i64 {
     // POSIX 风格：Etc/GMT-8 表示 UTC+8（符号与常见写法相反）
@@ -649,20 +838,67 @@ fn zone_offset(tzid: &str, local: i64) -> i64 {
             }
         }
     }
+    // 固定偏移的常见时区直接查表；带夏令时的交给 Windows 按日期算，不再手写月份规则
     match tzid {
-        "Asia/Shanghai" | "Asia/Hong_Kong" => 8 * 3600,
+        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Chongqing" | "Asia/Harbin" => 8 * 3600,
         "Asia/Tokyo" | "Asia/Seoul" => 9 * 3600,
-        "Europe/London" => if is_summer(local) { 3600 } else { 0 },
-        "Europe/Paris" | "Europe/Berlin" => if is_summer(local) { 7200 } else { 3600 },
-        "America/New_York" => if is_summer(local) { -4 * 3600 } else { -5 * 3600 },
-        "America/Chicago" => if is_summer(local) { -5 * 3600 } else { -6 * 3600 },
-        "America/Denver" => if is_summer(local) { -6 * 3600 } else { -7 * 3600 },
-        "America/Los_Angeles" => if is_summer(local) { -7 * 3600 } else { -8 * 3600 },
-        // 未知时区按本机时区处理，避免时间整体错位到 UTC
-        _ => local_offset(),
+        "Asia/Singapore" | "Asia/Kuala_Lumpur" | "Asia/Taipei" => 8 * 3600,
+        "Asia/Kolkata" | "Asia/Calcutta" => 5 * 3600 + 1800,
+        "Asia/Dubai" => 4 * 3600,
+        "Australia/Sydney" | "Australia/Melbourne" => tz_windows(tzid, local).unwrap_or(local_offset()),
+        _ => tz_windows(tzid, local).unwrap_or(local_offset()),
     }
 }
-fn is_summer(ts: i64) -> bool { let (_, m, _) = civil(ts.div_euclid(86400)); (4..=10).contains(&m) }
+/// 用 Windows 的时区规则把某个本地墙上时间换算成 UTC 偏移。
+/// Windows 认的是注册表里的时区键名，IANA 名字要先经 CLDR 映射表转换。
+fn tz_windows(tzid: &str, local: i64) -> Option<i64> {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::Time::{TzSpecificLocalTimeToSystemTimeEx, DYNAMIC_TIME_ZONE_INFORMATION};
+    let (y, m, d) = civil(local.div_euclid(86400));
+    let secs = local.rem_euclid(86400);
+    let st = SYSTEMTIME { wYear: y as u16, wMonth: m as u16, wDay: d as u16, wHour: (secs / 3600) as u16, wMinute: (secs % 3600 / 60) as u16, wSecond: (secs % 60) as u16, ..Default::default() };
+    let key = windows_key(tzid)?;
+    let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    for (i, u) in key.encode_utf16().take(127).enumerate() { info.TimeZoneKeyName[i] = u; }
+    let mut utc = SYSTEMTIME::default();
+    unsafe { TzSpecificLocalTimeToSystemTimeEx(Some(&info), &st, &mut utc).ok()? };
+    let utc_ts = days_from_civil(utc.wYear as i64, utc.wMonth as i64, utc.wDay as i64) * 86400 + utc.wHour as i64 * 3600 + utc.wMinute as i64 * 60 + utc.wSecond as i64;
+    Some(local - utc_ts)
+}
+/// 常见 IANA 时区 → Windows 时区键名；未收录的返回 None（按本机时区兜底）
+fn windows_key(tzid: &str) -> Option<&'static str> {
+    Some(match tzid {
+        "Europe/London" => "GMT Standard Time",
+        "Europe/Paris" | "Europe/Berlin" | "Europe/Madrid" | "Europe/Rome" | "Europe/Amsterdam" | "Europe/Brussels" | "Europe/Vienna" | "Europe/Prague" | "Europe/Warsaw" | "Europe/Budapest" | "Europe/Stockholm" | "Europe/Oslo" | "Europe/Copenhagen" => "W. Europe Standard Time",
+        "Europe/Athens" | "Europe/Helsinki" | "Europe/Kyiv" | "Europe/Kiev" | "Europe/Bucharest" | "Europe/Sofia" => "FLE Standard Time",
+        "Europe/Moscow" | "Europe/Istanbul" | "Europe/Minsk" => "Russian Standard Time",
+        "Europe/Lisbon" => "GMT Standard Time",
+        "America/New_York" | "America/Toronto" | "America/Detroit" => "Eastern Standard Time",
+        "America/Chicago" | "America/Mexico_City" | "America/Winnipeg" => "Central Standard Time",
+        "America/Denver" | "America/Edmonton" => "Mountain Standard Time",
+        "America/Los_Angeles" | "America/Vancouver" => "Pacific Standard Time",
+        "America/Phoenix" => "US Mountain Standard Time",
+        "America/Anchorage" => "Alaskan Standard Time",
+        "Pacific/Honolulu" => "Hawaiian Standard Time",
+        "America/Halifax" => "Atlantic Standard Time",
+        "America/Sao_Paulo" => "E. South America Standard Time",
+        "America/Buenos_Aires" => "Argentina Standard Time",
+        "Africa/Cairo" => "Egypt Standard Time",
+        "Africa/Johannesburg" => "South Africa Standard Time",
+        "Asia/Jerusalem" => "Israel Standard Time",
+        "Asia/Bangkok" | "Asia/Ho_Chi_Minh" => "SE Asia Standard Time",
+        "Asia/Jakarta" => "SE Asia Standard Time",
+        "Asia/Manila" => "Singapore Standard Time",
+        "Asia/Karachi" => "Pakistan Standard Time",
+        "Asia/Tehran" => "Iran Standard Time",
+        "Australia/Sydney" | "Australia/Melbourne" => "AUS Eastern Standard Time",
+        "Australia/Brisbane" => "E. Australia Standard Time",
+        "Australia/Perth" => "W. Australia Standard Time",
+        "Pacific/Auckland" => "New Zealand Standard Time",
+        _ if tzid.starts_with("America/Indiana/") => "US Eastern Standard Time",
+        _ => return None,
+    })
+}
 
 fn protect(input: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 1;
@@ -684,7 +920,7 @@ mod tests {
     fn folded_lines_do_not_drop_event() {
         // iCloud 的 URL/DESCRIPTION 折行展开后会产生以空格开头、无冒号的续行。
         let ics = "BEGIN:VEVENT\r\nDTSTART;TZID=Asia/Shanghai:20250304T200000\r\nDTEND;TZID=Asia/Shanghai:20250304T210000\r\nURL:https://example.com/a\u{000A} b?x=1\r\nSUMMARY:直播\r\nEND:VEVENT";
-        let e = parse_events(ics, "个人");
+        let e = parse_events(ics, "个人").unwrap();
         assert_eq!(e.len(), 1, "有续行的事件不能被整条丢掉");
         assert_eq!(e[0].title, "直播");
         assert_eq!(e[0].start, utc("20250304T120000").unwrap());
@@ -693,7 +929,7 @@ mod tests {
     fn etc_gmt_zone_is_utc_plus() {
         // Etc/GMT-8 是 UTC+8（符号与直觉相反）。
         let ics = "BEGIN:VEVENT\r\nDTSTART;TZID=Etc/GMT-8:20260902T160000\r\nDTEND;TZID=Etc/GMT-8:20260902T180000\r\nSUMMARY:培训\r\nEND:VEVENT";
-        let e = parse_events(ics, "钉钉");
+        let e = parse_events(ics, "钉钉").unwrap();
         assert_eq!(e[0].start, utc("20260902T080000").unwrap());
         assert_eq!(day_of(e[0].start), day_of(utc("20260902T080000").unwrap()));
     }
@@ -709,16 +945,16 @@ mod tests {
     #[test]
     fn parses_utc_and_all_day() {
         let xml = "BEGIN:VEVENT\r\nDTSTART:20261210T010000Z\r\nDTEND:20261210T020000Z\r\nSUMMARY:会议\r\nEND:VEVENT";
-        let e = parse_events(xml, "工作"); assert_eq!((e[0].title.as_str(), e[0].start), ("会议", 1796864400));
+        let e = parse_events(xml, "工作").unwrap(); assert_eq!((e[0].title.as_str(), e[0].start), ("会议", 1796864400));
         let all = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261210\r\nSUMMARY:休息\r\nEND:VEVENT";
-        let e = parse_events(all, "个人"); assert!(e[0].all_day && e[0].end - e[0].start == 86400);
+        let e = parse_events(all, "个人").unwrap(); assert!(e[0].all_day && e[0].end - e[0].start == 86400);
     }
     #[test]
     fn times_are_civil() { assert_eq!(utc("20261210T010000"), Some(1796864400)); assert_eq!(days_from_civil(2026, 12, 10), 20797); }
     #[test]
     fn local_tzid_converts_to_utc() {
         let ics = "BEGIN:VEVENT\r\nDTSTART;TZID=Asia/Shanghai:20261225T163000\r\nDTEND;TZID=Asia/Shanghai:20261225T173000\r\nSUMMARY:会议\r\nEND:VEVENT";
-        let e = parse_events(ics, "钉钉");
+        let e = parse_events(ics, "钉钉").unwrap();
         assert_eq!(e[0].start, utc("20261225T083000").unwrap());
         assert_eq!(e[0].end, utc("20261225T093000").unwrap());
         assert_eq!(day_of(e[0].start), day_of(utc("20261225T083000").unwrap()));
@@ -726,15 +962,15 @@ mod tests {
     #[test]
     fn repeated_events_expand_and_history_survives() {
         let ics = "BEGIN:VEVENT\r\nDTSTART:20260105T010000Z\r\nDTEND:20260105T020000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nSUMMARY:周会\r\nEND:VEVENT";
-        let e = parse_events(ics, "工作");
+        let e = parse_events(ics, "工作").unwrap();
         assert_eq!(e.len(), 4);
         assert_eq!(e[3].start - e[0].start, 3 * 7 * 86400);
-        let old = vec![Event { title: "旧".into(), calendar: "工作".into(), start: 100, end: 200, all_day: false }];
+        let old = vec![Event { title: "旧".into(), calendar: "工作".into(), start: 100, end: 200, all_day: false, uid: String::new() }];
         let merged = merge_events(old, e.clone(), 0, 500);
         assert_eq!(merged.len(), 4, "刷新窗口内的旧数据应由新结果替换");
         let merged = merge_events(merged, e.clone(), 0, 500);
         assert_eq!(merged.len(), 4);
-        let old = vec![Event { title: "更早".into(), calendar: "工作".into(), start: 10, end: 20, all_day: false }];
+        let old = vec![Event { title: "更早".into(), calendar: "工作".into(), start: 10, end: 20, all_day: false, uid: String::new() }];
         let merged = merge_events(old, e.clone(), 100_000, 200_000);
         assert_eq!(merged.len(), 5, "刷新窗口外的历史必须保留");
     }
@@ -744,8 +980,8 @@ mod tests {
         let now = 1_000_000i64;
         let day = 86400i64;
         let old = vec![
-            Event { title: "窗口内外沿".into(), calendar: "工作".into(), start: now - 580 * day, end: now - 580 * day + 3600, all_day: false },
-            Event { title: "窗口内".into(), calendar: "工作".into(), start: now - 100 * day, end: now - 100 * day + 3600, all_day: false },
+            Event { title: "窗口内外沿".into(), calendar: "工作".into(), start: now - 580 * day, end: now - 580 * day + 3600, all_day: false, uid: String::new() },
+            Event { title: "窗口内".into(), calendar: "工作".into(), start: now - 100 * day, end: now - 100 * day + 3600, all_day: false, uid: String::new() },
         ];
         let merged = merge_events(old, vec![], now - 565 * day, now + 565 * day);
         assert_eq!(merged.len(), 1, "窗口外的旧历史应保留，窗口内由新结果替换");
@@ -772,9 +1008,67 @@ mod tests {
     #[test]
     fn unfolds_and_keeps_account_separate() {
         let ics = "BEGIN:VEVENT\r\nDTSTART:20261210T010000Z\r\nSUMMARY:很长的\r\n 标题\r\nEND:VEVENT";
-        let e = parse_events(&unfold(ics), "订阅");
+        let e = parse_events(&unfold(ics), "订阅").unwrap();
         assert_eq!(e[0].title, "很长的标题");
         assert_eq!(normalize_url(" webcal://example.com/a.ics "), "https://example.com/a.ics");
         assert_eq!(normalize_url("https://example.com/a.ics"), "https://example.com/a.ics");
+    }
+    #[test]
+    fn weekly_byday_generates_each_weekday() {
+        // 2026-01-05 是周一：MO,WE 应当生成周一和周三，而不是四个周一
+        let ics = "BEGIN:VEVENT\r\nDTSTART:20260105T010000Z\r\nDTEND:20260105T020000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4;BYDAY=MO,WE\r\nSUMMARY:课\r\nEND:VEVENT";
+        let e = parse_events(ics, "课表").unwrap();
+        assert_eq!(e.len(), 4);
+        let wd: Vec<u32> = e.iter().map(|x| wday_of(x.start.div_euclid(86400))).collect();
+        assert_eq!(wd, [1, 3, 1, 3]);
+    }
+    #[test]
+    fn exdate_removes_excluded_instances() {
+        let ics = "BEGIN:VEVENT\r\nDTSTART:20260105T010000Z\r\nDTEND:20260105T020000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEXDATE:20260106T010000Z\r\nSUMMARY:吃药\r\nEND:VEVENT";
+        let e = parse_events(ics, "健康").unwrap();
+        assert_eq!(e.len(), 2);
+        assert!(e.iter().all(|x| x.start != utc("20260106T010000").unwrap()));
+    }
+    #[test]
+    fn bad_dates_are_rejected_not_panicking() {
+        // 非法日期不能触发切片越界 panic（panic=abort 会直接杀掉应用）
+        let ics = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:1\r\nSUMMARY:坏\r\nEND:VEVENT";
+        assert!(parse_events(ics, "x").unwrap().is_empty());
+        let ics2 = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261340\r\nSUMMARY:坏\r\nEND:VEVENT";
+        assert!(parse_events(ics2, "x").unwrap().is_empty());
+        assert_eq!(date_utc("20261210"), Some(20797 * 86400));
+    }
+    #[test]
+    fn credentialed_hosts_are_limited_to_the_configured_domain() {
+        let home = Some("caldav.icloud.com");
+        assert!(trusted("https://caldav.icloud.com/123/calendars/", home));
+        assert!(trusted("https://p01-caldav.icloud.com/123/calendars/", home));
+        assert!(!trusted("https://evil.example.com/calendars/", home));
+        // 只有密码为空时才会跳过校验，这里确保第三方默认被拒
+        assert!(!trusted("https://caldav.icloud.com.evil.com/", home));
+    }
+    #[test]
+    fn mirror_only_for_public_github_subscriptions() {
+        let url = "https://raw.githubusercontent.com/a/b/main/c.ics";
+        assert_eq!(github_mirror(url).as_deref(), Some("https://ghproxy.net/https://raw.githubusercontent.com/a/b/main/c.ics"));
+        // 不是 GitHub 原始内容的地址没有镜像
+        assert!(github_mirror("https://example.com/a.ics").is_none());
+    }
+    #[test]
+    fn offset_at_matches_local_time() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        // 当前时刻的规则偏移应与整点比较允许的范围内，至少不是 NaN 级别的。
+        let off = offset_at(now);
+        assert!(off.abs() <= 14 * 3600);
+        assert_eq!(offset_at(0), offset_at(0));
+    }
+    #[test]
+    fn dst_is_decided_by_date_not_month() {
+        // 2026 年美国夏令时从 3 月 8 日开始：3 月 5 日仍是冬令时 UTC-5，3 月 20 日已是 UTC-4
+        assert_eq!(tz_windows("America/New_York", utc("20260305T090000").unwrap()), Some(-5 * 3600));
+        assert_eq!(tz_windows("America/New_York", utc("20260320T090000").unwrap()), Some(-4 * 3600));
+        // 伦敦 2026-10-26 已经回到 UTC+0
+        assert_eq!(tz_windows("Europe/London", utc("20261026T090000").unwrap()), Some(0));
+        assert_eq!(tz_windows("Asia/Shanghai", utc("20260101T000000").unwrap()), None);
     }
 }

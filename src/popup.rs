@@ -765,6 +765,11 @@ impl App {
         let quiet = kind.quiet() && !over;
         let toast = matches!(kind, Kind::Toast(_));
         let switcher = matches!(kind, Kind::Switcher);
+        // 每次从任意入口打开日历面板都先读本地缓存、再后台刷新一次
+        if matches!(kind, Kind::Clock) {
+            crate::caldav::restore();
+            crate::caldav::sync(self.ctl.0 as isize);
+        }
         let cached = if switcher {
             self.untimer(T_SWITCH_OLD);
             self.switcher_cache.take().filter(|p| p.surf.is_alive() && (p.surf.scale - self.scale).abs() < 0.001)
@@ -905,10 +910,6 @@ impl App {
             2 => {
                 let a = rt(self.bar.rect(&Hit::Clock));
                 self.toggle(Kind::Clock, a);
-                if matches!(self.pop, Some(Popup { kind: Kind::Clock, .. })) {
-                    crate::caldav::restore();
-                    crate::caldav::sync(self.ctl.0 as isize);
-                }
             }
             3 => {
                 let a = match self.dock.items.iter().position(|i| i.k == K::Apps).filter(|_| self.cfg.dock_on()) { Some(i) => self.above(i), None if self.bar.rect(&Hit::Start).w > 0.0 => self.start_at(), None => At::Above(w / 2.0, self.floor(false) + 6.0) };

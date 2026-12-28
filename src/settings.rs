@@ -803,13 +803,15 @@ impl App {
         if key == feedback::FOCUS { return Some(feedback::DRAFT.lock().unwrap().text.clone()); }
         if crate::dav::mine(key) {
             let s = crate::dav::state().acc;
-            // 密码框显示的是圆点，历史里也只放看得见的那些点，撤销时才不会把真密码露出来
-            return Some(match key { crate::dav::URL => s.url, crate::dav::USER => s.user, _ => "•".repeat(s.pass.chars().count()) });
+            // 历史里存真值：界面显示时才是圆点，这样 Ctrl+Z 能真的把密码撤回去
+            return Some(match key { crate::dav::URL => s.url, crate::dav::USER => s.user, _ => s.pass });
         }
         if p.page.as_deref() == Some(crate::store::PAGE) && key == "find" { return Some(p.query.clone()); }
         p.draft.clone().or_else(|| {
             let page = p.page.clone()?;
-            self.cfg.val(&page, key).map(str::to_string)
+            self.cfg.val(&page, key).map(str::to_string).or_else(|| {
+                self.plugins.list.iter().find(|x| x.id == page).and_then(|x| x.fields.iter().find(|f| f.key == key)).map(|f| f.def.clone())
+            })
         })
     }
     /// 把历史里的文字写回当前输入框
@@ -826,14 +828,17 @@ impl App {
         }
         if key == feedback::FOCUS { feedback::DRAFT.lock().unwrap().text = text; return; }
         if crate::dav::mine(key) {
-            // 真密码不跟着圆点走：撤销到原样时保持原来的密码，撤销到空就是清空
-            if key != crate::dav::PASS || text.chars().count() != text.matches('•').count() || text.is_empty() {
-                crate::dav::edit(key, |s| *s = text);
-            }
+            crate::dav::edit(key, |s| *s = text);
             return;
         }
-        if let Some(p) = self.prefs_mut().filter(|p| p.page.as_deref() == Some(crate::store::PAGE)) {
-            if key == "find" { p.query = text; p.scroll = 0.0; return; }
+        let store_page = self.prefs_mut().filter(|p| p.page.as_deref() == Some(crate::store::PAGE)).and_then(|p| p.page.clone());
+        if let Some(page) = store_page {
+            if let Some(p) = self.prefs_mut().filter(|p| p.page.as_deref() == Some(crate::store::PAGE)) {
+                if key == "find" { p.query = text; p.scroll = 0.0; return; }
+                p.draft = None;
+            }
+            self.cfg.put(&page, key, text);
+            return;
         }
         if let Some(p) = self.prefs_mut() { p.draft = Some(text); p.sel_all = false; }
     }
@@ -1931,7 +1936,8 @@ impl App {
             g.text(&src.name, R::new(b.x + 46.0, r.y + 7.0, r.w - 220.0, 22.0), 13.5, true, Al::L, fg);
             g.text(&sub, R::new(b.x + 46.0, r.y + 28.0, r.w - 220.0, 18.0), 11.0, false, Al::L, g.fg2());
             let sw = R::new(r.e() - 42.0, r.y + 56.0 / 2.0 - 10.5, 40.0, 21.0);
-            let k = r.go(&src.name, "开关", src.enabled as u8 as f32);
+            // 动画键用来源 id：同名来源各自独立，不会互相打架导致页面反复重绘
+            let k = r.go(&src.id, "开关", src.enabled as u8 as f32);
             g.fill(sw, 10.5, mix(g.track(), g.accent, k));
             g.knob(R::new(sw.x + 2.0 + 13.0 * k, sw.y + 2.0, 23.0, 17.0));
             r.hit(R::new(q.x, q.y, q.w - 52.0, q.h), Act::CalSource(6, src.id.clone()));
@@ -1991,17 +1997,13 @@ impl App {
         r.field(t!("cal.name"), &val("name"), open("name"), Act::PlugFocus(key("name")));
         r.field(if src.kind == "caldav" { t!("cal.url.caldav") } else { t!("cal.url.ics") }, &val("url"), open("url"), Act::PlugFocus(key("url")));
         let auth = r.auth || src.kind == "caldav";
-        if src.kind == "caldav" {
+        if src.kind == "caldav" || auth {
             r.field(t!("cal.account"), &val("account"), open("account"), Act::PlugFocus(key("account")));
+            // 密码框始终只画圆点：聚焦编辑时按草稿里真实密码的长度画，草稿本身仍是明文供保存用
             let focused = open("pass");
-            let shown = if focused { val("pass") } else if crate::caldav::has_credential(&src.id) { "•".repeat(8) } else { String::new() };
-            r.field(t!("cal.pass"), &shown, focused, Act::PlugFocus(key("pass")));
-        } else if auth {
-            // 订阅地址带账号时，认证信息按需展开
-            r.field(t!("cal.account"), &val("account"), open("account"), Act::PlugFocus(key("account")));
-            let focused = open("pass");
-            let shown = if focused { val("pass") } else if crate::caldav::has_credential(&src.id) { "•".repeat(8) } else { String::new() };
-            r.field(t!("cal.pass.optional"), &shown, focused, Act::PlugFocus(key("pass")));
+            let shown = if focused { "•".repeat(val("pass").chars().count()) } else if crate::caldav::has_credential(&src.id) { "•".repeat(8) } else { String::new() };
+            let label = if src.kind == "caldav" { t!("cal.pass") } else { t!("cal.pass.optional") };
+            r.field(label, &shown, focused, Act::PlugFocus(key("pass")));
         }
         r.note(if src.kind == "caldav" { t!("cal.note.caldav") } else { t!("cal.note.ics") });
         let error = crate::caldav::source_error(&src.id);
@@ -3206,15 +3208,26 @@ impl App {
         p.hist_at = 0;
         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
         if let Some((id, field)) = cal_target(&k) {
-            let mut src = crate::caldav::sources().into_iter().find(|s| s.id == id);
+            let src = crate::caldav::sources().into_iter().find(|s| s.id == id);
             let mut changed = false;
             if field == "pass" {
-                let pass = p.draft.take().unwrap_or_default();
+                let pass = p.draft.clone().unwrap_or_default();
                 if pass.is_empty() || pass == cal_value(id, "pass") { return self.draw_prefs_now(); }
                 let account = src.as_ref().map(|s| s.account.as_str()).unwrap_or("");
-                if crate::caldav::save_source(id, src.as_ref().map(|s| s.name.as_str()).unwrap_or(""), src.as_ref().map(|s| s.url.as_str()).unwrap_or(""), account, &pass).is_ok() { changed = true; }
-            } else if let (Some(s), Some(v)) = (src.as_mut(), p.draft.take()) {
+                match crate::caldav::save_source(id, src.as_ref().map(|s| s.name.as_str()).unwrap_or(""), src.as_ref().map(|s| s.url.as_str()).unwrap_or(""), account, &pass) {
+                    Ok(()) => changed = true,
+                    Err(e) => {
+                        // 保存失败：草稿留着让用户重试，并告诉用户为什么没存上
+                        if let Some(p) = self.prefs_mut() { p.draft = Some(pass); p.focus = Some(k.clone()); }
+                        crate::caldav::report_error(id, format!("保存失败：{e}"));
+                        crate::config::log(&format!("日历：保存密码失败 {e}"));
+                        self.draw_prefs_now();
+                        return;
+                    }
+                }
+            } else if let (Some(s), Some(v)) = (src.clone(), p.draft.clone()) {
                 if v == cal_value(id, field) { return self.draw_prefs_now(); }
+                let mut s = s;
                 match field {
                     "name" => s.name = v.trim().into(),
                     "url" => s.url = v.trim().into(),
@@ -3223,9 +3236,19 @@ impl App {
                 }
                 // 地址或账户变了，保存后立刻同步，不用再找同步按钮
                 changed = matches!(field, "url" | "account");
-                let _ = crate::caldav::save_source(id, &s.name, &s.url, &s.account, "");
+                if let Err(e) = crate::caldav::save_source(id, &s.name, &s.url, &s.account, "") {
+                    if let Some(p) = self.prefs_mut() { p.draft = Some(v); p.focus = Some(k.clone()); }
+                    crate::caldav::report_error(id, format!("保存失败：{e}"));
+                    crate::config::log(&format!("日历：保存来源失败 {e}"));
+                    self.draw_prefs_now();
+                    return;
+                }
             }
-            if changed { crate::caldav::sync(self.ctl.0 as isize); }
+            crate::caldav::report_error(id, String::new());
+            if changed {
+                crate::caldav::refresh(self.ctl.0 as isize);
+                crate::caldav::sync(self.ctl.0 as isize);
+            }
             return self.draw_prefs_now();
         }
         // 搜索不改设置，只收起光标
@@ -3287,6 +3310,7 @@ impl App {
             p.query = p.query.chars().filter(|c| !c.is_control()).take(40).collect();
             p.scroll = 0.0;
             self.glide.wheel.set(None);
+            self.hist_note();
             return self.draw_pop();
         }
         let mut v = p.draft.take().unwrap_or_else(|| {
@@ -3342,20 +3366,22 @@ impl App {
                     3 | 4 => {
                         let id = crate::caldav::add_source(if op == 3 { 0 } else { 1 });
                         if let Some(p) = self.prefs_mut() { p.cal_src = id; p.scroll = 0.0; p.focus = None; p.draft = None; p.sel_all = false; p.cal_auth = false; }
+                        self.calendar_timer();
                     }
-                    5 => { let now = crate::caldav::sources().iter().find(|s| s.id == id).is_some_and(|s| s.enabled); crate::caldav::set_enabled(&id, !now); crate::caldav::refresh(self.ctl.0 as isize); crate::caldav::sync(self.ctl.0 as isize); }
+                    5 => { let now = crate::caldav::sources().iter().find(|s| s.id == id).is_some_and(|s| s.enabled); crate::caldav::set_enabled(&id, !now); crate::caldav::refresh(self.ctl.0 as isize); self.calendar_timer(); crate::caldav::sync(self.ctl.0 as isize); }
                     1 => { crate::caldav::sync(self.ctl.0 as isize); }
                     2 => {
                         crate::caldav::remove_source(&id);
                         crate::caldav::refresh(self.ctl.0 as isize);
                         if let Some(p) = self.prefs_mut() { if p.cal_src == id { p.cal_src.clear(); } p.focus = None; p.draft = None; p.sel_all = false; p.cal_auth = false; p.scroll = 0.0; }
+                        self.calendar_timer();
                         crate::caldav::sync(self.ctl.0 as isize);
                     }
                     6 => { if let Some(p) = self.prefs_mut() { p.cal_src = id; p.draft = None; p.focus = None; p.sel_all = false; p.cal_auth = false; p.scroll = 0.0; } }
                     7 => { if let Some(p) = self.prefs_mut() { p.cal_src.clear(); p.draft = None; p.focus = None; p.sel_all = false; p.cal_auth = false; p.scroll = 0.0; } }
                     9 => {
                         // 订阅需要认证时，在详情页展开账户和密码两个输入框
-                        if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; p.sel_all = false; p.page = Some(format!("cal-auth:{id}")); }
+                        if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; p.sel_all = false; p.cal_auth = true; }
                     }
                     0 => {
                         if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; p.sel_all = false; }
