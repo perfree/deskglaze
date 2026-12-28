@@ -363,7 +363,32 @@ impl Drop for Popup {
         if !self.min && !matches!(self.kind, Kind::Switcher) { crate::fade::bury(&mut self.surf, &self.thumbs, std::mem::replace(&mut self.fade, crate::fade::Fade::new())); }
     }
 }
+// 跳过末尾空白，按连续的中日韩文字、其他字母数字或标点符号回删。
+fn previous_word_start(text: &str) -> usize {
+    let text = text.trim_end();
+    let Some(last) = text.chars().next_back() else { return 0 };
+    let cjk = |c| crate::pinyin::han(c) || matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '가'..='힣');
+    let prefix = if cjk(last) {
+        text.trim_end_matches(cjk)
+    } else if last.is_alphanumeric() {
+        text.trim_end_matches(|c: char| c.is_alphanumeric() && !cjk(c))
+    } else {
+        text.trim_end_matches(|c: char| !c.is_whitespace() && !c.is_alphanumeric())
+    };
+    prefix.len()
+}
+
 impl Popup {
+    fn apps_backspace(&mut self, ctrl: bool) {
+        if self.sel_all {
+            self.query.clear();
+            self.sel_all = false;
+        } else if ctrl {
+            self.query.truncate(previous_word_start(&self.query));
+        } else {
+            self.query.pop();
+        }
+    }
     pub fn prefs_busy(&self) -> bool { self.draft.is_some() || self.focus.is_some() || self.drag.is_some() || self.prefs_pressed }
     pub fn editing_set(&self, id: &str, key: &str) -> bool {
         self.page.as_deref() == Some(id) && (self.draft.is_some() && self.focus.as_deref() == Some(key)
@@ -1164,6 +1189,13 @@ impl App {
     }
     /// 商店里有图片正在加载或淡入时每秒 30 帧，都好了就停
     fn shimmer_tick(&mut self) { if self.shimmer.take() { self.timer(T_SHOP, 33); } if self.loading.take() { self.timer(T_LOAD, 33); } }
+    /// m 不是当前这块屏时，它的整块范围和去掉占位后的范围，换算成当前屏的坐标；屏拔掉了也是 None
+    pub(crate) fn other(&self, m: isize) -> Option<(R, R)> {
+        if m == 0 || m == self.mon { return None; }
+        let (s, l, t) = (self.scale, self.screen.left, self.screen.top);
+        let to = |r: RECT| R::new((r.left - l) as f32 / s, (r.top - t) as f32 / s, (r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s);
+        crate::view::area_of(m).map(|(a, b)| (to(a), to(b)))
+    }
     /// 九宫格应用面板的可用逻辑边界 (left, top, right, bottom)，扣除常显的侧边/底部 Dock 与顶栏
     pub(crate) fn apps_bounds(&self) -> (f32, f32, f32, f32) {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
@@ -1241,6 +1273,11 @@ impl App {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / s, (self.screen.bottom - self.screen.top) as f32 / s);
         let (fw, fh) = (w + 2.0 * M, h + 2.0 * M);
         let top = self.cfg.bar_top();
+        // 设置窗口可以拖到别的屏，它的菜单也跟着去：位置和边界都按那块屏算，算完再换回来
+        let on = |x: f32, y: f32| self.other(crate::view::mon_at(self.screen.left + (x * s) as i32, self.screen.top + (y * s) as i32));
+        let there = match p.at { At::Free(..) => self.other(self.prefs_on), At::Point(x, y) => on(x, y), At::Side(l, r, y) => on((l + r) / 2.0, y), _ => None };
+        let (ox, oy, sw, sh, top) = there.map_or((0.0, 0.0, sw, sh, top), |(b, k)| (b.x, b.y, b.w, b.h, k.y - b.y));
+        let at = match p.at { At::Free(x, y) => At::Free(x - ox, y - oy), At::Point(x, y) => At::Point(x - ox, y - oy), At::Side(l, r, y) => At::Side(l - ox, r - ox, y - oy), a => a };
         // 顶栏在底部时向上弹出
         let hang = |d: f32| if self.cfg.low() { sh - self.cfg.bar_bot() - d - h - M } else { top + d - M };
         // 全屏的应用面板铺满屏幕
@@ -1254,7 +1291,7 @@ impl App {
             let vy = match idx / 3 { 0 => t, 1 => (t + b - h) / 2.0, _ => b - h };
             (vx - M, vy - M)
         } else {
-            match if full { At::Center } else { p.at } {
+            match if full { At::Center } else { at } {
                 _ if spot => ((sw - fw) / 2.0, sh * 0.20),
                 At::Below(x) => (x - M, hang(4.0)),
                 At::BelowRight(x) => (x - w - M, hang(6.0)),
@@ -1280,6 +1317,7 @@ impl App {
         } else {
             (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0))
         };
+        let (x, y) = (x + ox, y + oy);
         let was = (p.surf.w, p.surf.h);
         let sw_dirty = if matches!(p.kind, Kind::Switcher) { self.switcher.dirty_rects.borrow_mut().take() } else { None };
         // 面板、菜单、设置都在原地淡入淡出；只有通知横幅从屏幕边上滑进来。
@@ -2567,7 +2605,8 @@ impl App {
             (VK_ESCAPE, _) => self.close_pop(),
             (VK_BACK, Kind::Apps) => {
                 let is_naming = crate::launcher::naming(p);
-                if p.sel_all { p.query.clear(); p.sel_all = false; } else { p.query.pop(); }
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                p.apps_backspace(ctrl);
                 if !is_naming { p.scroll = 0.0; }
                 p.sel = 0;
                 self.draw_pop();
@@ -2871,7 +2910,7 @@ impl App {
                 let Some(p) = &self.pop else { return };
                 let r = p.hit().map(|i| p.hits[i].0).unwrap_or_default();
                 let at = At::Point(
-                    ((p.surf.x - self.screen.left) as f32 / self.scale + r.x + r.w - menu_w).max(0.0),
+                    (p.surf.x - self.screen.left) as f32 / self.scale + r.x + r.w - menu_w,
                     (p.surf.y - self.screen.top) as f32 / self.scale + r.y + r.h + 4.0,
                 );
                 return self.open_sub_at(v, at);
@@ -2929,12 +2968,9 @@ impl App {
             Act::Min(h) => self.win_min(h),
             Act::Zoom(h) => tasks::zoom(h),
             Act::MinAll(v) => {
-                if self.cfg.previews {
-                    for &h in v.iter().take(6) {
-                        if !tasks::has_shot(h) && tasks::capture_now(h) { self.shots.insert(h, Instant::now()); }
-                    }
+                for (i, h) in v.into_iter().enumerate() {
+                    if self.cfg.previews && i < 6 && !tasks::has_shot(h) { self.shots.insert(h, Instant::now()); tasks::minimize_shot(h); } else { tasks::minimize(h); }
                 }
-                v.into_iter().for_each(tasks::minimize);
             }
             Act::Cmd(h, id) => unsafe { let _ = PostMessageW(Some(tasks::hw(h)), WM_COMMAND, WPARAM(id as usize), LPARAM(0)); },
             Act::Pin(k) => {
@@ -3744,6 +3780,33 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn ctrl_backspace_stops_at_word_boundaries() {
+        for (text, left) in [
+            ("", ""), ("  \t\u{3000}", ""), ("Visual Studio  ", "Visual "),
+            ("微信Windows11", "微信"), ("Win11设置", "Win11"),
+            ("Code.exe", "Code."), ("搜索 ？！", "搜索 "),
+            ("PDFビューアー", "PDF"), ("Office설정", "Office"),
+        ] {
+            assert_eq!(&text[..previous_word_start(text)], left, "{text:?}");
+        }
+    }
+    #[test]
+    fn apps_backspace_deletes_character_word_or_selection() {
+        let mut p = Popup::new(Kind::Apps, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), At::Center);
+        p.query = "Visual Studio  编辑器".into();
+        p.apps_backspace(false);
+        assert_eq!(p.query, "Visual Studio  编辑");
+        p.apps_backspace(true);
+        assert_eq!(p.query, "Visual Studio  ");
+        p.apps_backspace(true);
+        assert_eq!(p.query, "Visual ");
+        p.query = "Visual Studio".into();
+        p.sel_all = true;
+        p.apps_backspace(true);
+        assert!(p.query.is_empty());
+        assert!(!p.sel_all);
+    }
     #[test]
     fn prefs_up_needs_a_matching_press() {
         let mut pressed = false; // 切页或失焦已取消按压

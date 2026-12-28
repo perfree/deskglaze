@@ -1,10 +1,11 @@
 //! 窗口动画：神奇效果（打开、关闭、最小化、还原）与拖动晃动。
 //! 不注入别的进程：用系统的窗口捕获取得画面，在鼠标穿透的覆盖层上做网格变形。
 //! 动画期间真窗口临时变透明并打上标记，任何异常退出后都由 rescue() 恢复。
-//! 独立线程；显卡资源只在需要时创建，空闲十几秒后全部释放。
+//! 独立线程；显卡资源只在需要时创建，空闲十几秒后释放，只留取窗口画面用的那一个捕获（见 Studio）。
 use crate::config::log;
 use crate::tasks::{self, hw};
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::*;
 use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
@@ -90,13 +91,20 @@ pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
         *t = Some(tx);
     }
     let r = t.as_ref().unwrap().send(c).map_err(|e| e.0);
-    if r.is_err() { *t = None; }
+    if r.is_err() { *t = None; } else { wake(); }
     r
+}
+/// 动画线程的编号
+static FX_TID: AtomicU32 = AtomicU32::new(0);
+/// 动画线程闲着时只等窗口消息，来了命令要叫它一声
+fn wake() {
+    let t = FX_TID.load(Ordering::SeqCst);
+    if t != 0 { unsafe { let _ = PostThreadMessageW(t, WM_NULL, WPARAM(0), LPARAM(0)); } }
 }
 pub fn stop() {
     arm(false);
     shield_down(0, false);
-    if let Some(t) = TX.lock().unwrap().take() { let _ = t.send(Cmd::Quit); }
+    if let Some(t) = TX.lock().unwrap().take() { let _ = t.send(Cmd::Quit); wake(); }
     rescue();
 }
 /// 开始往图标里收了：收起着的 Dock 探出来接
@@ -203,6 +211,7 @@ impl Jelly {
 
 fn style(h: HWND) -> i32 { unsafe { GetWindowLongW(h, GWL_EXSTYLE) } }
 fn layered(h: HWND) -> bool { style(h) as u32 & WS_EX_LAYERED.0 != 0 }
+fn topmost(h: HWND) -> bool { style(h) as u32 & WS_EX_TOPMOST.0 != 0 }
 
 /// 动画期间真窗口是否正被我们临时设为 1/255 透明（避免此时后台抓帧拍到透明空图）
 pub fn is_faded(h: HWND) -> bool { unsafe { !GetPropW(h, MARK).0.is_null() } }
@@ -262,7 +271,7 @@ fn quiet(h: HWND, on: bool) -> bool {
     let r = unsafe { DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as _, 4) };
     let ok = r.is_ok();
     // 以管理员身份运行的窗口（任务管理器）不让我们改，请管理员助手代劳
-    if r.is_err_and(|e| e.code() == E_ACCESSDENIED) {
+    if r.is_err_and(|e| walled(e.code(), unsafe { IsWindow(Some(h)) }.as_bool())) {
         let id = h.0 as isize;
         let mut v = HIGH.lock().unwrap();
         if on == v.contains(&id) { return true; }
@@ -276,6 +285,8 @@ fn quiet(h: HWND, on: bool) -> bool {
     }
     ok
 }
+/// 是不是因为窗口权限更高才被拒绝：有的系统说「拒绝访问」，有的说「句柄无效」，而窗口明明还在
+fn walled(e: windows::core::HRESULT, alive: bool) -> bool { alive && (e == E_ACCESSDENIED || e == E_HANDLE) }
 /// 由管理员助手代为关掉系统过渡的窗口；其中一直照看着的（窗口不让我们打标记，只能记在这里）
 static HIGH: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static HIGH_CALM: Mutex<Vec<isize>> = Mutex::new(Vec::new());
@@ -604,10 +615,15 @@ fn shield_up(id: isize) -> bool {
         if !send_shield(sh, WM_SHIELD_HIDE, true, 100, 0, 0) { return false; }
         unsafe { let _ = DwmFlush(); }
     }
+    let Some(hbmp) = snap(r) else { return false };
+    shield_put(id, r, hbmp)
+}
+/// 拍下屏幕上的一块
+fn snap(r: RECT) -> Option<isize> {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
-    let hbmp = unsafe {
+    unsafe {
         let sdc = GetDC(None);
-        if sdc.0.is_null() { return false; }
+        if sdc.0.is_null() { return None; }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -622,12 +638,12 @@ fn shield_up(id: isize) -> bool {
         };
         let mut bits = std::ptr::null_mut();
         let bmp = CreateDIBSection(Some(sdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-        let Ok(bmp) = bmp else { ReleaseDC(None, sdc); return false; };
+        let Ok(bmp) = bmp else { ReleaseDC(None, sdc); return None; };
         let mdc = CreateCompatibleDC(Some(sdc));
         if mdc.0.is_null() {
             let _ = DeleteObject(bmp.into());
             ReleaseDC(None, sdc);
-            return false;
+            return None;
         }
         let old = SelectObject(mdc, bmp.into());
         let ok = BitBlt(mdc, 0, 0, w, h, Some(sdc), r.left, r.top, SRCCOPY).is_ok();
@@ -635,9 +651,13 @@ fn shield_up(id: isize) -> bool {
         SelectObject(mdc, old);
         let _ = DeleteDC(mdc);
         ReleaseDC(None, sdc);
-        if !ok { let _ = DeleteObject(bmp.into()); return false; }
-        bmp.0 as isize
-    };
+        if !ok { let _ = DeleteObject(bmp.into()); return None; }
+        Some(bmp.0 as isize)
+    }
+}
+/// 把拍好的画面盖上去，画面归这里管
+fn shield_put(id: isize, r: RECT, hbmp: isize) -> bool {
+    let sh = SHIELD.lock().unwrap().hwnd;
     let my_gen = {
         let mut st = SHIELD.lock().unwrap();
         st.gen = st.gen.wrapping_add(1);
@@ -679,6 +699,39 @@ fn shield_up(id: isize) -> bool {
     let tid = EYE_TID.load(Ordering::Relaxed);
     if tid != 0 { unsafe { let _ = PostThreadMessageW(tid, EYE_TICK, WPARAM(0), LPARAM(0)); } }
     true
+}
+/// 新窗口刚创建、还没露面时拍下的背后画面：(窗口, 图, 范围, 何时)。
+/// 应用露面时常常正忙，藏不了它，而系统会先画出一块底色：这段空当用它盖住
+static PLATE: Mutex<Option<(isize, isize, RECT, Instant)>> = Mutex::new(None);
+fn plate_swap(n: Option<(isize, isize, RECT, Instant)>) {
+    if let Some(o) = std::mem::replace(&mut *PLATE.lock().unwrap(), n) { unsafe { let _ = DeleteObject(HGDIOBJ(o.1 as _)); } }
+}
+fn plate_drop(id: isize) {
+    let mine = PLATE.lock().unwrap().is_some_and(|p| p.0 == id);
+    if mine { plate_swap(None); }
+}
+/// 窗口刚创建：有画面在飞时不拍，会把它们拍进去
+fn plate_make(id: isize) {
+    if FLYING.load(Ordering::Relaxed) != 0 || SHIELD.lock().unwrap().until.is_some() { return; }
+    let Some(r) = expected_rect(hw(id)) else { return };
+    if let Some(b) = snap(r) { plate_swap(Some((id, b, r, Instant::now()))); }
+}
+/// 窗口露面了却藏不了：先盖住。露面的位置和拍的时候对不上就算了
+fn plate_use(id: isize) -> bool {
+    let p = { let mut p = PLATE.lock().unwrap(); if p.is_some_and(|p| p.0 == id) { p.take() } else { None } };
+    let Some((_, b, r, _)) = p else { return false };
+    let free = { let s = SHIELD.lock().unwrap(); s.hwnd != 0 && s.until.is_none() };
+    if !free || FLYING.load(Ordering::Relaxed) != 0 || expected_rect(hw(id)) != Some(r) {
+        unsafe { let _ = DeleteObject(HGDIOBJ(b as _)); }
+        return false;
+    }
+    shield_put(id, r, b)
+}
+/// 一直没露面的不留着；返回还有没有
+fn plate_tick() -> bool {
+    let old = PLATE.lock().unwrap().map(|p| p.3.elapsed() > WAIT);
+    if old == Some(true) { plate_swap(None); }
+    old == Some(false)
 }
 unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -903,6 +956,7 @@ pub fn eye(ui: HWND) {
                 keys(false);
                 for k in hook.iter_mut().filter(|k| !k.0.is_null()) { let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(*k); *k = HWINEVENTHOOK::default(); }
                 shield_down(0, false);
+                plate_swap(None);
                 // 不再收得到「显示了」「销毁了」：正照看着的窗口全部恢复原样
                 let v = std::mem::take(&mut *PREP.lock().unwrap());
                 for (id, _, _, faded) in v { release_or_defer(id, faded); }
@@ -930,8 +984,8 @@ pub fn eye(ui: HWND) {
                     v.is_empty()
                 };
                 let sh_left = shield_tick();
-                let (waiting, slow, stood) = (early(), patient(), usher());
-                if !waiting && !slow && !stood && !sh_left && idle { let _ = KillTimer(None, m.wParam.0); TICK.store(0, Ordering::Relaxed); }
+                let (waiting, slow, stood, plate) = (early(), patient(), usher(), plate_tick());
+                if !plate && !waiting && !slow && !stood && !sh_left && idle { let _ = KillTimer(None, m.wParam.0); TICK.store(0, Ordering::Relaxed); }
             } else { DispatchMessageW(&m); }
         }
     });
@@ -1136,6 +1190,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
             STRIP.lock().unwrap().retain(|x| *x != id);
             PREP.lock().unwrap().retain(|x| x.0 != id);
             FRESH.lock().unwrap().retain(|x| *x != id);
+            plate_drop(id);
             DULL.lock().unwrap().retain(|x| *x != id);
             shield_down(id, false);
             return;
@@ -1149,6 +1204,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
         // 刚创建或刚隐藏。已经在显示的来不及了
         if ARMED.load(Ordering::Relaxed) && !shown(h) && (maybe_main(h) || ev == EVENT_OBJECT_CREATE && soon_main(h)) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && quiet(h, true) {
             if ev == EVENT_OBJECT_CREATE { let mut f = FRESH.lock().unwrap(); f.retain(|x| *x != id && IsWindow(Some(hw(*x))).as_bool()); f.push(id); }
+            if ev == EVENT_OBJECT_CREATE && style(h) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 { plate_make(id); }
             let faded = veiled(h);
             let done = faded || shield_active(id);
             let mut v = PREP.lock().unwrap();
@@ -1176,7 +1232,9 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
         return;
     }
     let fresh = { let mut f = FRESH.lock().unwrap(); let n = f.len(); f.retain(|x| *x != id); f.len() < n };
-    if hold(h, at, done, faded, fresh) { return; }
+    let held = hold(h, at, done, faded, fresh);
+    plate_drop(id);
+    if held { return; }
     shield_down(id, false);
     release_or_defer(id, faded);
 }
@@ -1379,6 +1437,14 @@ static STAND: Mutex<Vec<Stand>> = Mutex::new(Vec::new());
 const STAY: Duration = Duration::from_millis(1500);
 /// 一次最多几个替身，再多的直接消失
 const CROWD: usize = 16;
+/// 只撤掉指定替身实例（按 host 句柄匹配，避免误伤同一应用随后新建的下一轮替身）
+fn leave_host(host: isize) {
+    for s in STAND.lock().unwrap().iter_mut().filter(|s| s.host == host && !s.done) {
+        s.done = true;
+        // 先藏起来，不等眼线程下一次巡检：晚一两帧就会和我们的画面叠出重影
+        unsafe { let _ = ShowWindowAsync(hw(s.host), SW_HIDE); }
+    }
+}
 /// 不做动画了，撤掉替身
 pub fn leave(h: isize) {
     for s in STAND.lock().unwrap().iter_mut().filter(|s| s.win == h && !s.done) {
@@ -1543,7 +1609,7 @@ unsafe fn hold(h: HWND, at: u32, done: bool, mut faded: bool, fresh: bool) -> bo
         HoldAct::LateVeil => {
             if !awake(h, LATE.saturating_sub(late()).max(1)) {
                 // 冷启动时应用常常从创建窗口一路忙到显示之后：放进慢队列接着等
-                if blank { SLOW.lock().unwrap().push((h.0 as isize, Instant::now())); tick(); return true; }
+                if blank { plate_use(h.0 as isize); SLOW.lock().unwrap().push((h.0 as isize, Instant::now())); tick(); return true; }
                 miss("打开", h, "应用正忙，来不及藏");
                 return false;
             }
@@ -1581,10 +1647,14 @@ fn patient() -> bool {
         if !gone && t.elapsed() <= PATIENT && !awake(h, 2) { continue; }
         SLOW.lock().unwrap().retain(|x| x.0 != id);
         if !gone && t.elapsed() <= PATIENT && !layered(h) && fade(h, true) {
-            log(&format!("打开动画: 应用忙了 {} 毫秒才藏住 [{}]", t.elapsed().as_millis(), tasks::class_of(h)));
+            let covered = shield_active(id);
+            log(&format!("打开动画: 应用忙了 {} 毫秒才藏住{} [{}]", t.elapsed().as_millis(), if covered { "，已盖住" } else { "" }, tasks::class_of(h)));
+            // 藏住的样子上了屏再撤遮罩，动画期间背后仍是活的画面
+            if covered { unsafe { let _ = DwmFlush(); } shield_down(id, true); }
             keep(h, true);
             continue;
         }
+        shield_down(id, false);
         quiet(h, false);
         if !gone { miss("打开", h, if t.elapsed() > PATIENT { "应用忙了太久，没能藏住" } else { "藏不住" }); }
     }
@@ -1622,19 +1692,133 @@ struct Consts { size: [f32; 2], scale: [f32; 2], radius: f32, shade: f32, alpha:
 /// 容得下最密的网格：神奇效果 5×102 格，晃动 26×20 格
 const MAX_V: usize = 102 * 6 * 6;
 
+struct OwnedHwnd(HWND);
+impl Drop for OwnedHwnd { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } } }
+
+/// 单个 DirectComposition 覆盖窗口。Drop 按字段顺序先释放目标和视觉节点，再销毁窗口
+struct Stage {
+    _target: IDCompositionTarget,
+    vis: IDCompositionVisual,
+    hwnd: OwnedHwnd,
+}
+impl Stage {
+    fn new(comp: &IDCompositionDevice, area: RECT, top: bool) -> Result<Stage> {
+        unsafe {
+            let (w, h) = (area.right - area.left, area.bottom - area.top);
+            let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+            if top { ex |= WS_EX_TOPMOST; }
+            let hwnd = OwnedHwnd(CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, area.left, area.top, w, h, None, None, None, None)?);
+            let on = BOOL::from(true);
+            let _ = DwmSetWindowAttribute(hwnd.0, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
+            // 普通层画布建出来就沉到底部，不能悬在应用窗口前面
+            if !top { park(hwnd.0); }
+            let _target = comp.CreateTargetForHwnd(hwnd.0, true)?;
+            let vis = comp.CreateVisual()?;
+            _target.SetRoot(&vis)?;
+            Ok(Stage { _target, vis, hwnd })
+        }
+    }
+}
+
+/// 覆盖画布的显式目标层级，避免调用方意图在置顶层与普通层之间隐式漂移
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layer {
+    /// 置顶画布：始终留在 WS_EX_TOPMOST 层（None = HWND_TOPMOST；Some(h) = 垫在置顶窗口 h 之后）
+    Top(Option<HWND>),
+    /// 普通层画布：严格留在非置顶层（HWND_TOP 或非置顶前驱之后），绝不降级成置顶覆盖
+    Mid(HWND),
+}
+
+/// 动画等待期间垫在窗口 h 下面时的目标层级（普通窗口走普通层，本身置顶的窗口才走置顶层）
+fn below_layer(h: HWND) -> Layer {
+    if topmost(h) { Layer::Top(Some(h)) } else { Layer::Mid(h) }
+}
+
+fn drag_above_with(h: HWND, own_mid: Option<HWND>, prev: impl Fn(HWND) -> Option<HWND>, is_top: impl Fn(HWND) -> bool) -> HWND {
+    let mut p = prev(h);
+    while let Some(w) = p {
+        if own_mid == Some(w) { p = prev(w); continue; }
+        if is_top(w) { return HWND_TOP; }
+        return w;
+    }
+    HWND_TOP
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitAction {
+    Proceed,
+    HideTopFirst,
+    Skip,
+}
+
+/// 决定等待阶段首次写入共享交换链前的动作：
+/// - 仍有置顶飞行动画在跑：跳过普通层或垫在置顶目标后的等待，避免覆写共享交换链或拉低并行飞行动画的 Z 序
+/// - 飞行动画已结束但置顶画布仍可见（例如刚在取帧等待期间被 reap）：普通层或垫在置顶目标后的等待写入前都须先隐藏并清屏
+/// - 绝对置顶（Top(None)）或其余情况直接绘制
+fn wait_canvas_action(layer: Layer, has_flights: bool, showing_top: bool) -> WaitAction {
+    match layer {
+        Layer::Mid(_) | Layer::Top(Some(_)) if has_flights => WaitAction::Skip,
+        Layer::Mid(_) | Layer::Top(Some(_)) if showing_top => WaitAction::HideTopFirst,
+        _ => WaitAction::Proceed,
+    }
+}
+
+/// 拖动目标 h 的非置顶直接前驱（跳过自身普通层画布；前驱已置顶或不存在时返回 HWND_TOP）
+fn drag_above(h: HWND, own_mid: Option<HWND>) -> HWND {
+    drag_above_with(h, own_mid, |w| unsafe { GetWindow(w, GW_HWNDPREV) }.ok(), topmost)
+}
+
+/// 判断 SetWindowPos 错误是否属于 UIPI 权限拒绝
+fn is_uipi_denied(e: &windows::core::Error) -> bool {
+    e.code() == E_ACCESSDENIED
+}
+
+/// 判断 SetWindowPos 错误是否属于目标/前驱句柄已失效
+fn is_target_invalid(e: &windows::core::Error) -> bool {
+    e.code() == ERROR_INVALID_WINDOW_HANDLE.to_hresult()
+}
+
+/// 覆盖画布定位失败类型：严格区分 SetWindowPos 的 UIPI 权限拒绝、目标窗口失效/跨层与图形设备/合成器故障，
+/// 避免可恢复的窗口定位失败销毁常驻 Studio，同时绝不因目标窗口关闭而吞掉真正的 DComp/图形故障
+#[derive(Debug)]
+enum PlaceErr {
+    UipiDenied,
+    TargetGone,
+    Fatal(windows::core::Error),
+}
+impl PlaceErr {
+    fn into_error(self) -> windows::core::Error {
+        match self {
+            Self::UipiDenied => windows::core::Error::from(E_ACCESSDENIED),
+            Self::TargetGone => windows::core::Error::from(ERROR_INVALID_WINDOW_HANDLE),
+            Self::Fatal(e) => e,
+        }
+    }
+}
+
 struct Gpu {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    winrt: IDirect3DDevice,
     vb: ID3D11Buffer,
     cb: ID3D11Buffer,
-    // 覆盖层
-    hwnd: HWND,
-    chain: IDXGISwapChain1,
-    rtv: ID3D11RenderTargetView,
-    _comp: (IDCompositionDevice, IDCompositionTarget, IDCompositionVisual),
-    area: RECT,
+    // 覆盖层：窗口铺满整个桌面（本身不占显存），画布只有动画碰到的那几块屏那么大；
+    // 置顶画布与普通层画布分成两个独立窗口、共享同一 Face 交换链，曾进入普通层的句柄永不升格为置顶，
+    // 从根本上避免 vanish / drag 撞上 Win+D 时把应用窗口带成置顶
+    top: Stage,
+    mid: std::cell::RefCell<Option<Stage>>,
+    face: std::cell::RefCell<Face>,
+    comp: IDCompositionDevice,
+    /// 建的时候整个桌面的范围
+    desk: RECT,
+    /// 上次要画的范围，没变就不用再查是哪几块屏
+    need: Cell<RECT>,
+    /// 画布刚换过，还没挂上去：等新的画好了再换，不闪
+    loose: Cell<bool>,
+    /// 取窗口画面用；Windows 10 上没有
+    studio: Option<Rc<Studio>>,
     up: Cell<bool>,
+    /// 当前绑着交换链的是不是置顶画布（top）；false 表示普通层画布（mid）
+    on_top: Cell<bool>,
     /// 覆盖层现在垫在谁下面（HWND_TOPMOST = 置顶）
     z: Cell<isize>,
     /// 这一帧、上一帧画到的范围：只让系统重新合成这一块，高分屏、多屏时省下大半
@@ -1642,13 +1826,54 @@ struct Gpu {
     last: Cell<Option<RECT>>,
     /// 下一帧要整张提交（刚建好、刚清空过）
     whole: Cell<bool>,
+    /// 共享交换链里当前是否残留非透明画面（与窗口可见态 up 分开追踪，确保未上屏或 UIPI 中止后也能清屏）
+    dirty: Cell<bool>,
 }
-impl Drop for Gpu { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.hwnd); } } }
+/// 画布，area 是它在桌面上的位置
+struct Face { chain: IDXGISwapChain1, rtv: ID3D11RenderTargetView, area: RECT }
+impl Face {
+    fn new(dev: &ID3D11Device, area: RECT) -> Result<Face> {
+        let d = DXGI_SWAP_CHAIN_DESC1 { Width: (area.right - area.left) as u32, Height: (area.bottom - area.top) as u32, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default() };
+        unsafe {
+            let f: IDXGIFactory2 = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+            let chain = f.CreateSwapChainForComposition(dev, &d, None)?;
+            let mut rtv = None;
+            dev.CreateRenderTargetView(&chain.GetBuffer::<ID3D11Texture2D>(0)?, None, Some(&mut rtv))?;
+            Ok(Face { chain, rtv: rtv.ok_or_else(windows::core::Error::empty)?, area })
+        }
+    }
+}
 
 fn screen() -> RECT {
     let g = |i| unsafe { GetSystemMetrics(i) };
     let (x, y) = (g(SM_XVIRTUALSCREEN), g(SM_YVIRTUALSCREEN));
     RECT { left: x, top: y, right: x + g(SM_CXVIRTUALSCREEN), bottom: y + g(SM_CYVIRTUALSCREEN) }
+}
+
+/// 窗口所在的屏（最小化的按原来的位置算）；没有窗口就看鼠标在哪
+fn home(h: HWND) -> RECT {
+    let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let m = if IsWindow(Some(h)).as_bool() { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) } else { let mut p = POINT::default(); let _ = GetCursorPos(&mut p); MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) };
+        if GetMonitorInfoW(m, &mut i).as_bool() { i.rcMonitor } else { screen() }
+    }
+}
+fn monitors() -> Vec<RECT> {
+    unsafe extern "system" fn cb(_: HMONITOR, _: HDC, r: *mut RECT, v: LPARAM) -> BOOL { (*(v.0 as *mut Vec<RECT>)).push(*r); true.into() }
+    let mut v: Vec<RECT> = vec![];
+    unsafe { let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut v as *mut _ as isize)); }
+    v
+}
+/// 碰到的那几块屏合起来的范围；只沾到一两个像素的不算（最大化的窗口会压着边）
+fn touched(mons: &[RECT], n: RECT) -> Option<RECT> {
+    mons.iter().filter(|m| m.left < n.right - 2 && m.right > n.left + 2 && m.top < n.bottom - 2 && m.bottom > n.top + 2).copied().reduce(both)
+}
+fn inside(a: RECT, b: RECT) -> bool { a.left >= b.left && a.top >= b.top && a.right <= b.right && a.bottom <= b.bottom }
+/// 窗口和图标之间会画到的范围
+fn path(b: Box4, s: Spot) -> RECT {
+    let k = s.w / 2.0;
+    let (x, y) = if s.side == 0 { (k, 4.0) } else { (4.0, k) };
+    RECT { left: b.l.min(s.x - x).floor() as i32, top: b.t.min(s.y - y).floor() as i32, right: b.r.max(s.x + x).ceil() as i32, bottom: b.b.max(s.y + y).ceil() as i32 }
 }
 
 fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<Vec<u8>> {
@@ -1672,19 +1897,28 @@ fn extent(v: &[[f32; 4]], (w, h): (f32, f32)) -> Option<RECT> {
     (o.right > o.left && o.bottom > o.top).then_some(o)
 }
 
+/// 把画布挂到覆盖层上对应的位置
+unsafe fn hang(v: &IDCompositionVisual, f: &Face, desk: RECT) -> Result<()> {
+    v.SetContent(&f.chain)?;
+    v.SetOffsetX2((f.area.left - desk.left) as f32)?;
+    v.SetOffsetY2((f.area.top - desk.top) as f32)
+}
+unsafe fn aim(ctx: &ID3D11DeviceContext, a: RECT) { ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: (a.right - a.left) as f32, Height: (a.bottom - a.top) as f32, MaxDepth: 1.0, ..Default::default() }])); }
+
 impl Gpu {
-    fn new() -> Result<Gpu> {
+    /// 画布先建在窗口 h 所在的屏上
+    fn new(h: HWND) -> Result<Gpu> { Self::new_with_studio(h, !crate::sys::win10()) }
+    fn new_with_studio(h: HWND, with_studio: bool) -> Result<Gpu> {
         let none = windows::core::Error::empty;
         unsafe {
             let (mut dev, mut ctx) = (None, None);
             D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
             let (dev, ctx) = (dev.ok_or_else(none)?, ctx.ok_or_else(none)?);
-            // 捕获在后台线程上建立，会和动画线程同时用到它
+            // 捕获在系统的线程上送来画面，会和动画线程同时用到它
             if let Ok(m) = ctx.cast::<ID3D11Multithread>() { let _ = m.SetMultithreadProtected(true); }
             let dxgi: IDXGIDevice = dev.cast()?;
             // 最多排一帧：跟手，也让「画过几帧」和「上了屏」对得上
             if let Ok(d) = dxgi.cast::<IDXGIDevice1>() { let _ = d.SetMaximumFrameLatency(1); }
-            let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
             // 着色器只编译一次：空闲十几秒就会释放显卡资源，下次动画重建时不必再编译
             static CODE: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
             let (v, p) = match CODE.get() { Some(c) => c, None => { let c = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?); CODE.get_or_init(|| c) } };
@@ -1708,28 +1942,13 @@ impl Gpu {
             };
             let (vb, cb) = (buf(MAX_V * 16, D3D11_BIND_VERTEX_BUFFER)?, buf(size_of::<Consts>(), D3D11_BIND_CONSTANT_BUFFER)?);
 
-            let area = screen();
-            let (w, h) = (area.right - area.left, area.bottom - area.top);
-            // 一建出来就置顶：刚建好的窗口第一次「显示并置顶」，系统有时只显示、不置顶，动画就整段播在别的窗口后面
-            let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST;
-            let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, area.left, area.top, w, h, None, None, None, None)?;
-            let on = BOOL::from(true);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
-            let make = || -> Result<_> {
-                let f: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-                let d = DXGI_SWAP_CHAIN_DESC1 { Width: w as u32, Height: h as u32, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default() };
-                let chain = f.CreateSwapChainForComposition(&dev, &d, None)?;
-                let mut rtv = None;
-                dev.CreateRenderTargetView(&chain.GetBuffer::<ID3D11Texture2D>(0)?, None, Some(&mut rtv))?;
-                let c: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-                let t = c.CreateTargetForHwnd(hwnd, true)?;
-                let v = c.CreateVisual()?;
-                v.SetContent(&chain)?;
-                t.SetRoot(&v)?;
-                c.Commit()?;
-                Ok((chain, rtv.ok_or_else(none)?, (c, t, v)))
-            };
-            let (chain, rtv, comp) = match make() { Ok(x) => x, Err(e) => { let _ = DestroyWindow(hwnd); return Err(e); } };
+            let (desk, area) = (screen(), home(h));
+            let face = Face::new(&dev, area)?;
+            let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            // 置顶画布一建出来就带 WS_EX_TOPMOST，避免首次显示系统偶发未置顶
+            let top = Stage::new(&comp, desk, true)?;
+            hang(&top.vis, &face, desk)?;
+            comp.Commit()?;
             ctx.IASetInputLayout(il.as_ref());
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.IASetVertexBuffers(0, 1, Some(&Some(vb.clone())), Some(&16), Some(&0));
@@ -1739,8 +1958,14 @@ impl Gpu {
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
             ctx.OMSetBlendState(bl.as_ref(), None, u32::MAX);
             ctx.RSSetState(rs.as_ref());
-            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() }]));
-            Ok(Gpu { dev, ctx, winrt, vb, cb, hwnd, chain, rtv, _comp: comp, area, up: Cell::new(false), z: Cell::new(0), drawn: Cell::new(None), last: Cell::new(None), whole: Cell::new(true) })
+            aim(&ctx, area);
+            let studio = if with_studio {
+                let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+                Some(Rc::new(Studio::new(&dev, &winrt, desk)?))
+            } else {
+                None
+            };
+            Ok(Gpu { dev, ctx, vb, cb, top, mid: std::cell::RefCell::new(None), face: face.into(), comp, desk, need: Cell::default(), loose: Cell::new(false), studio, up: Cell::new(false), on_top: Cell::new(true), z: Cell::new(0), drawn: Cell::new(None), last: Cell::new(None), whole: Cell::new(true), dirty: Cell::new(false) })
         }
     }
 
@@ -1754,10 +1979,27 @@ impl Gpu {
         Ok(())
     }
 
+    /// 接下来要画到 n 这一片：画布不够大就换一张，盖住碰到的每块屏。上一帧还有画面时只加大，不丢掉已经在画的屏
+    fn cover(&self, n: RECT) -> Result<()> {
+        if self.need.replace(n) == n { return Ok(()); }
+        let Some(t) = touched(&monitors(), n) else { return Ok(()) };
+        let old = self.face.borrow().area;
+        if inside(t, old) { return Ok(()); }
+        let area = if self.last.get().is_some() { both(old, t) } else { t };
+        let new = Face::new(&self.dev, area)?;
+        unsafe { self.ctx.OMSetRenderTargets(None, None); aim(&self.ctx, area); }
+        *self.face.borrow_mut() = new;
+        self.loose.set(true);
+        self.drawn.set(None);
+        self.last.set(None);
+        self.whole.set(true);
+        Ok(())
+    }
     fn clear(&self) {
+        let f = self.face.borrow();
         unsafe {
-            self.ctx.OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
-            self.ctx.ClearRenderTargetView(&self.rtv, &[0.0; 4]);
+            self.ctx.OMSetRenderTargets(Some(&[Some(f.rtv.clone())]), None);
+            self.ctx.ClearRenderTargetView(&f.rtv, &[0.0; 4]);
         }
     }
     fn present(&self) -> Result<()> {
@@ -1769,18 +2011,42 @@ impl Gpu {
         if self.whole.replace(false) { d = None; }
         let mut p = DXGI_PRESENT_PARAMETERS::default();
         if let Some(r) = &mut d { (p.DirtyRectsCount, p.pDirtyRects) = (1, r); }
-        unsafe { self.chain.Present1(1, DXGI_PRESENT(0), &p).ok() }
+        let f = self.face.borrow();
+        let res = if self.loose.replace(false) {
+            // 新画布先画好，再和位置一起换上去
+            unsafe { self.chain_first(&f).and_then(|()| DwmFlush()) }
+        } else {
+            unsafe { f.chain.Present1(1, DXGI_PRESENT(0), &p).ok() }
+        };
+        self.dirty.set(res.is_err() || now.is_some());
+        res
+    }
+    /// 把指定 Face 挂到当前持有交换链的阶段视觉节点上并提交
+    unsafe fn hang_active(&self, f: &Face) -> Result<()> {
+        if self.on_top.get() {
+            hang(&self.top.vis, f, self.desk)?;
+        } else if let Some(m) = self.mid.borrow().as_ref() {
+            hang(&m.vis, f, self.desk)?;
+        } else {
+            return Ok(());
+        }
+        self.comp.Commit()
+    }
+    unsafe fn chain_first(&self, f: &Face) -> Result<()> {
+        f.chain.Present(0, DXGI_PRESENT(0)).ok()?;
+        self.hang_active(f)
     }
     /// 叠一个变形的画面上去。pad 是网格向外多画的像素，用于抗锯齿边缘和阴影
     fn lay(&self, c: &Cap, (cols, rows): (usize, usize), pad: f32, radius: f32, shade: f32, alpha: f32, pos: impl Fn(f32, f32) -> (f32, f32)) -> Result<()> {
         let Some((_, srv, tw, th)) = &c.tex else { return Ok(()) };
         let (w, h) = (c.size.0 as f32, c.size.1 as f32);
-        let (aw, ah) = ((self.area.right - self.area.left) as f32, (self.area.bottom - self.area.top) as f32);
+        let area = self.face.borrow().area;
+        let (aw, ah) = ((area.right - area.left) as f32, (area.bottom - area.top) as f32);
         let (pu, pv) = (pad / w, pad / h);
         // 外圈单独占一格，内部均匀
         let grid = |n: usize, p: f32| -> Vec<f32> { std::iter::once(-p).chain((0..=n).map(|i| i as f32 / n as f32)).chain([1.0 + p]).collect() };
         let (us, vs) = (grid(cols, pu), grid(rows, pv));
-        let pt = |u: f32, v: f32| { let (x, y) = pos(u, v); [(x - self.area.left as f32) / aw * 2.0 - 1.0, 1.0 - (y - self.area.top as f32) / ah * 2.0, u, v] };
+        let pt = |u: f32, v: f32| { let (x, y) = pos(u, v); [(x - area.left as f32) / aw * 2.0 - 1.0, 1.0 - (y - area.top as f32) / ah * 2.0, u, v] };
         let mut out: Vec<[f32; 4]> = Vec::with_capacity((us.len() - 1) * (vs.len() - 1) * 6);
         let mut top: Vec<[f32; 4]> = us.iter().map(|u| pt(*u, vs[0])).collect();
         for v in &vs[1..] {
@@ -1799,32 +2065,276 @@ impl Gpu {
         }
         Ok(())
     }
-    /// 放到指定窗口之后（下方）；None 表示置顶
-    fn show(&self, after: Option<HWND>) {
-        let z = after.unwrap_or(HWND_TOPMOST);
-        unsafe { let _ = SetWindowPos(self.hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); }
-        // 没置顶上的再来一次
-        if after.is_none() && style(self.hwnd) as u32 & WS_EX_TOPMOST.0 == 0 { unsafe { let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
-        self.up.set(true);
-        self.z.set(z.0 as isize);
-    }
-    /// 同 show，已经在那个位置就不动
-    fn place(&self, after: Option<HWND>) {
-        if self.up.get() && self.z.get() == after.unwrap_or(HWND_TOPMOST).0 as isize { return; }
-        self.show(after);
-    }
-    fn hide(&self) {
-        if !self.up.replace(false) { return; }
-        unsafe {
-            park(self.hwnd);
-            // 清空，下次显示时不会闪出旧画面
-            self.ctx.OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
-            self.ctx.ClearRenderTargetView(&self.rtv, &[0.0; 4]);
-            let _ = self.chain.Present(0, DXGI_PRESENT(0));
+    fn mid_hwnd(&self) -> Option<HWND> { self.mid.borrow().as_ref().map(|m| m.hwnd.0) }
+    fn normalize_layer(layer: Layer, own_mid: Option<HWND>) -> Layer {
+        match layer {
+            Layer::Top(after) => Layer::Top(after),
+            Layer::Mid(z) => Layer::Mid(if own_mid == Some(z) { HWND_TOP } else { z }),
         }
+    }
+    fn layer_target_valid(layer: Layer) -> bool {
+        match layer {
+            Layer::Top(None) | Layer::Mid(HWND_TOP) => true,
+            Layer::Top(Some(h)) => topmost(h),
+            Layer::Mid(z) => unsafe { IsWindow(Some(z)) }.as_bool() && !topmost(z),
+        }
+    }
+    fn cache_key(layer: Layer) -> (bool, isize) {
+        match layer {
+            Layer::Top(after) => (true, after.unwrap_or(HWND_TOPMOST).0 as isize),
+            Layer::Mid(z) => (false, z.0 as isize),
+        }
+    }
+    /// 拖动缓存命中条件：普通层已显示、缓存前驱一致，且普通层画布实际仍紧挨在目标窗口正前方
+    fn drag_cache_valid(up: bool, on_top: bool, cached_z: isize, above: HWND, target_prev: Option<HWND>, own_mid: Option<HWND>) -> bool {
+        up && !on_top && cached_z == above.0 as isize && own_mid.is_some() && target_prev == own_mid
+    }
+    fn show_top(&self, after: Option<HWND>) -> std::result::Result<(), PlaceErr> {
+        // 置顶画布绝不插到普通窗口后面，避免掉进普通层；
+        // 相对置顶（Some(h)）在目标取消置顶/失效/UIPI 拒绝时返回可恢复定位错误，绝不静默升级为绝对 HWND_TOPMOST 盖住其他置顶窗口；
+        // 仅在调用方显式请求绝对置顶（None）时，针对隐藏 IME 窗口导致的偶发置顶失效做 HWND_TOP -> HWND_TOPMOST 重试
+        let swp = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let switched = !self.on_top.get();
+        if let Some(h) = after {
+            if h == self.top.hwnd.0 || !topmost(h) {
+                if !switched && self.up.replace(false) {
+                    unsafe { let _ = ShowWindow(self.top.hwnd.0, SW_HIDE); }
+                }
+                return Err(PlaceErr::TargetGone);
+            }
+        }
+        if switched {
+            let bound = {
+                let face = self.face.borrow();
+                unsafe { hang(&self.top.vis, &face, self.desk).and_then(|()| self.comp.Commit()) }
+            };
+            if let Err(e) = bound {
+                unsafe {
+                    let _ = self.top.vis.SetContent(None);
+                    let _ = self.comp.Commit();
+                }
+                return Err(PlaceErr::Fatal(e));
+            }
+        }
+        let placed: std::result::Result<HWND, PlaceErr> = unsafe {
+            match after {
+                None => {
+                    let ok = SetWindowPos(self.top.hwnd.0, Some(HWND_TOPMOST), 0, 0, 0, 0, swp | SWP_SHOWWINDOW).is_ok()
+                        && topmost(self.top.hwnd.0)
+                        && IsWindowVisible(self.top.hwnd.0).as_bool();
+                    if ok {
+                        Ok(HWND_TOPMOST)
+                    } else {
+                        // 隐藏 IME 窗口导致系统偶发未置顶/未显示：先提到前再置顶重试一次
+                        let _ = SetWindowPos(self.top.hwnd.0, Some(HWND_TOP), 0, 0, 0, 0, swp | SWP_SHOWWINDOW);
+                        match SetWindowPos(self.top.hwnd.0, Some(HWND_TOPMOST), 0, 0, 0, 0, swp | SWP_SHOWWINDOW) {
+                            Ok(()) if topmost(self.top.hwnd.0) && IsWindowVisible(self.top.hwnd.0).as_bool() => Ok(HWND_TOPMOST),
+                            Ok(()) => Err(PlaceErr::Fatal(windows::core::Error::empty())),
+                            Err(e) => Err(PlaceErr::Fatal(e)),
+                        }
+                    }
+                }
+                Some(h) => {
+                    let res = SetWindowPos(self.top.hwnd.0, Some(h), 0, 0, 0, 0, swp | SWP_SHOWWINDOW);
+                    let still_top = topmost(self.top.hwnd.0);
+                    let visible = IsWindowVisible(self.top.hwnd.0).as_bool();
+                    if res.is_ok() && still_top && visible {
+                        Ok(h)
+                    } else {
+                        // 若目标在定位瞬间取消置顶并把 top 拖出置顶层（!still_top），返回 Fatal 由上层重建干净的 top Stage
+                        Err(match res {
+                            Err(e) if still_top && is_uipi_denied(&e) => PlaceErr::UipiDenied,
+                            Err(e) if still_top && (is_target_invalid(&e) || !IsWindow(Some(h)).as_bool() || !topmost(h)) => PlaceErr::TargetGone,
+                            Err(e) => PlaceErr::Fatal(e),
+                            Ok(()) => PlaceErr::Fatal(windows::core::Error::empty()),
+                        })
+                    }
+                }
+            }
+        };
+        let final_z = match placed {
+            Ok(z) => z,
+            Err(e) => {
+                unsafe { let _ = ShowWindow(self.top.hwnd.0, SW_HIDE); }
+                if switched {
+                    unsafe {
+                        let _ = self.top.vis.SetContent(None);
+                        let _ = self.comp.Commit();
+                    }
+                } else {
+                    self.up.set(false);
+                }
+                return Err(e);
+            }
+        };
+        // 确认新画布已显示且置顶后，再切状态并收起普通层画布
+        if switched {
+            self.on_top.set(true);
+            if let Some(m) = self.mid.borrow().as_ref() {
+                park(m.hwnd.0);
+                unsafe {
+                    let _ = m.vis.SetContent(None);
+                    let _ = self.comp.Commit();
+                    if IsWindowVisible(m.hwnd.0).as_bool() {
+                        return Err(PlaceErr::Fatal(windows::core::Error::empty()));
+                    }
+                }
+            }
+        }
+        self.up.set(true);
+        self.z.set(final_z.0 as isize);
+        Ok(())
+    }
+    fn showing_top(&self) -> bool { self.up.get() && self.on_top.get() }
+    /// 按显式目标层级显示覆盖画布；严格区分 SetWindowPos 的 UIPI 权限拒绝与 DComp/图形故障，
+    /// 不静默升级为置顶，也不越过不可访问的普通窗口
+    fn show(&self, layer: Layer) -> std::result::Result<(), PlaceErr> {
+        match layer {
+            Layer::Top(after) => self.show_top(after),
+            Layer::Mid(raw_z) => {
+                if raw_z != HWND_TOP && (topmost(raw_z) || !unsafe { IsWindow(Some(raw_z)) }.as_bool()) {
+                    if !self.on_top.get() && self.up.replace(false) {
+                        if let Some(m) = self.mid.borrow().as_ref() { park(m.hwnd.0); }
+                    }
+                    return Err(PlaceErr::TargetGone);
+                }
+                let mut slot = self.mid.borrow_mut();
+                let created = slot.is_none();
+                if created {
+                    *slot = Some(Stage::new(&self.comp, self.desk, false).map_err(PlaceErr::Fatal)?);
+                }
+                let m = slot.as_ref().unwrap();
+                let z = if raw_z == m.hwnd.0 { HWND_TOP } else { raw_z };
+                let switched = self.on_top.get();
+                let needs_bind = switched || created;
+                if needs_bind {
+                    let bound = {
+                        let face = self.face.borrow();
+                        unsafe { hang(&m.vis, &face, self.desk).and_then(|()| self.comp.Commit()) }
+                    };
+                    if let Err(e) = bound {
+                        unsafe {
+                            let _ = m.vis.SetContent(None);
+                            let _ = self.comp.Commit();
+                        }
+                        if !switched { self.up.set(false); }
+                        park(m.hwnd.0);
+                        return Err(PlaceErr::Fatal(e));
+                    }
+                }
+                let placed = unsafe {
+                    SetWindowPos(m.hwnd.0, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)
+                };
+                // 定位失败（含 UIPI 拒绝访问、目标句柄已失效）或极窄竞态下被带进置顶层：回滚绑定/销毁受污染句柄并返回对应错误
+                let tainted = topmost(m.hwnd.0);
+                let visible = unsafe { IsWindowVisible(m.hwnd.0).as_bool() };
+                if placed.is_err() || tainted || !visible {
+                    if needs_bind && !tainted {
+                        unsafe {
+                            let _ = m.vis.SetContent(None);
+                            let _ = self.comp.Commit();
+                        }
+                    }
+                    if !switched {
+                        self.up.set(false);
+                    }
+                    if tainted { *slot = None; } else { park(m.hwnd.0); }
+                    return Err(match placed {
+                        Err(e) if !tainted && is_uipi_denied(&e) => PlaceErr::UipiDenied,
+                        Err(e) if !tainted && (is_target_invalid(&e) || (z != HWND_TOP && !unsafe { IsWindow(Some(z)) }.as_bool())) => PlaceErr::TargetGone,
+                        Err(e) => PlaceErr::Fatal(e),
+                        Ok(()) => PlaceErr::Fatal(windows::core::Error::empty()),
+                    });
+                }
+                drop(slot);
+                if switched {
+                    self.on_top.set(false);
+                    unsafe {
+                        let _ = ShowWindow(self.top.hwnd.0, SW_HIDE);
+                        let _ = self.top.vis.SetContent(None);
+                        let _ = self.comp.Commit();
+                        if IsWindowVisible(self.top.hwnd.0).as_bool() {
+                            return Err(PlaceErr::Fatal(windows::core::Error::empty()));
+                        }
+                    }
+                }
+                self.up.set(true);
+                self.z.set(z.0 as isize);
+                Ok(())
+            }
+        }
+    }
+    /// 同 show，已经在那个位置且目标层级仍有效就不动
+    fn place(&self, layer: Layer) -> std::result::Result<(), PlaceErr> {
+        let norm = Self::normalize_layer(layer, self.mid_hwnd());
+        let (want_top, z) = Self::cache_key(norm);
+        if self.up.get() && self.on_top.get() == want_top && self.z.get() == z && Self::layer_target_valid(norm) {
+            return Ok(());
+        }
+        self.show(norm)
+    }
+    /// 拖动专用定位：先确认目标窗口仍有效，再除缓存键外核验普通层画布当前实际紧贴在 target 正前方，避免重排后误命中缓存
+    fn place_drag(&self, target: HWND, above: HWND) -> std::result::Result<(), PlaceErr> {
+        if !unsafe { IsWindow(Some(target)) }.as_bool() {
+            return Err(PlaceErr::TargetGone);
+        }
+        let own_mid = self.mid_hwnd();
+        let norm = if own_mid == Some(above) { HWND_TOP } else { above };
+        let target_prev = unsafe { GetWindow(target, GW_HWNDPREV) }.ok();
+        if Self::drag_cache_valid(self.up.get(), self.on_top.get(), self.z.get(), norm, target_prev, own_mid) {
+            return Ok(());
+        }
+        self.show(Layer::Mid(norm))
+    }
+    fn hide(&self) -> Result<()> {
+        let was_up = self.up.replace(false);
+        let needs_clear = was_up || self.dirty.get();
+        if !needs_clear { return Ok(()); }
+        if was_up {
+            unsafe {
+                // 置顶画布只隐藏、永不进入普通层；普通层画布沉到底部隐藏、永不升格为置顶
+                let _ = ShowWindow(self.top.hwnd.0, SW_HIDE);
+                if let Some(m) = self.mid.borrow().as_ref() { park(m.hwnd.0); }
+            }
+        }
+        // 即使未成功上屏（例如拖动因 UIPI 提前退出或托盘窗口提前消失），只要交换链已提交过画面，
+        // 仍须清空并重置脏矩形状态，避免下次复用同一 GPU 启动置顶动画时闪出残留帧
+        self.clear();
+        let presented = {
+            let f = self.face.borrow();
+            unsafe {
+                if self.loose.replace(false) {
+                    self.chain_first(&f)
+                } else {
+                    f.chain.Present(0, DXGI_PRESENT(0)).ok()
+                }
+            }
+        };
+        if presented.is_ok() { self.dirty.set(false); }
         self.drawn.set(None);
         self.last.set(None);
         self.whole.set(true);
+        presented
+    }
+    /// 闲着：放掉画布，只留设备和取景的捕获（见 Studio），下次要画时 cover 会重新建
+    fn slim(&self) {
+        let (l, t) = (self.desk.left, self.desk.top);
+        let small = RECT { left: l, top: t, right: l + 16, bottom: t + 16 };
+        if self.face.borrow().area == small { return; }
+        let Ok(new) = Face::new(&self.dev, small) else { return };
+        unsafe {
+            // 先确认 DComp 视觉节点已成功切到小画布，再更新本地状态；绑定失败时保留原状态以待下次恢复
+            if self.hang_active(&new).is_err() { return; }
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+            aim(&self.ctx, small);
+            *self.face.borrow_mut() = new;
+            self.ctx.Flush();
+        }
+        self.need.set(RECT::default());
+        self.loose.set(false);
+        self.whole.set(true);
+        self.dirty.set(false);
     }
     /// 将刚通过 WGC 捕获到的窗口 GPU 纹理直接缩存为最小化预览帧（避免最小化瞬间抓不到或与动画抢时机）
     fn save_shot(&self, h: HWND, cap: &Cap) {
@@ -1917,54 +2427,161 @@ fn blit(b: Box4) -> Option<(i32, i32, Vec<u8>)> {
     }
 }
 
-/// 实时捕获
-struct Live { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession, asked: SizeInt32 }
-/// 关掉捕获要等系统几十毫秒，交给后台线程，不占动画的时间
-impl Drop for Live {
-    fn drop(&mut self) {
-        type Old = Ship<(GraphicsCaptureSession, Direct3D11CaptureFramePool)>;
-        static TX: std::sync::OnceLock<Sender<Old>> = std::sync::OnceLock::new();
-        let tx = TX.get_or_init(|| {
-            let (tx, rx) = channel::<Old>();
-            let _ = std::thread::Builder::new().name("capend".into()).spawn(move || { for x in rx { let (a, b) = x.out(); let _ = a.Close(); let _ = b.Close(); } });
-            tx
-        });
-        if let Err(e) = tx.send(Ship((self.session.clone(), self.pool.clone()))) { let (a, b) = e.0.out(); let _ = a.Close(); let _ = b.Close(); }
+/// 取景窗口：一个谁也看不见的窗口，要谁的画面就用系统缩略图把谁映进来，再捕获它自己。
+/// 整个程序只有这一个捕获，建好就不关、不改大小：每关一次捕获、换一次大小，系统记在我们名下的显存占用就多一帧画面，
+/// 再也不降（系统自己记错了，并没有真的占着），4K 屏上用几个小时就显示占了十几 GB。
+/// 缩略图不用窗口配合，藏起来的、最小化的也映得出来，换一个窗口只要一两帧
+struct Studio {
+    host: HWND,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    /// 装得下最大的那块屏
+    size: (i32, i32),
+    thumb: Cell<isize>,
+    /// 轮到谁在用（0 = 没人），上一个发出去的号
+    who: Cell<u64>, last: Cell<u64>,
+    /// 现在这位什么时候开始用的，拿到画面没有
+    at: Cell<Instant>, fed: Cell<bool>,
+    /// 映出来多大
+    fit: Cell<(i32, i32)>,
+    /// 记号：底边外多留的一条里的小黑块，也是一个缩略图。每次换窗口、改大小之后挪一次位置，
+    /// 系统按先后处理，画面里记号到位了，前面的也就到位了。画面上记的时间靠不住：那是预计上屏的时间，正在合成的旧画面也会算成新的
+    dot: HWND, dot_thumb: isize,
+    /// 记号该在右边那格；看到它到位了没有
+    right: Cell<bool>, sure: Cell<bool>,
+    /// 读记号用
+    peek: ID3D11Texture2D,
+}
+/// 底边外多留几像素；记号占 DOT×DOT，左格从 0 开始，右格从 2×DOT 开始
+const DOT: i32 = 8;
+/// 装进取景窗口要多大：放得下就原样，放不下按比例缩小
+fn shrink_to((w, h): (i32, i32), (mw, mh): (i32, i32)) -> (i32, i32) {
+    let k = (mw as f32 / w as f32).min(mh as f32 / h as f32).min(1.0);
+    (((w as f32 * k).round() as i32).clamp(1, mw), ((h as f32 * k).round() as i32).clamp(1, mh))
+}
+impl Studio {
+    fn new(d3d: &ID3D11Device, dev: &IDirect3DDevice, desk: RECT) -> Result<Studio> {
+        let size = monitors().iter().fold((0, 0), |a: (i32, i32), m| (a.0.max(m.right - m.left), a.1.max(m.bottom - m.top)));
+        let size = if size.0 > 0 && size.1 > 0 { size } else { (desk.right - desk.left, desk.bottom - desk.top) };
+        let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        unsafe {
+            let d = D3D11_TEXTURE2D_DESC { Width: DOT as u32 * 3, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
+            let mut peek = None;
+            d3d.CreateTexture2D(&d, None, Some(&mut peek))?;
+            let peek = peek.ok_or_else(windows::core::Error::empty)?;
+            let host = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, desk.left, desk.top, size.0, size.1 + DOT, None, None, None, None)?;
+            let dot = match CreateWindowExW(ex & !WS_EX_NOREDIRECTIONBITMAP, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, desk.left, desk.top, DOT, DOT, None, None, None, None) { Ok(h) => h, Err(e) => { let _ = DestroyWindow(host); return Err(e); } };
+            let make = || -> Result<(isize, Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
+                // 先藏好再显示：合成器照样画它们，只是不上屏幕
+                let on = BOOL::from(true);
+                for h in [host, dot] {
+                    SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA)?;
+                    DwmSetWindowAttribute(h, DWMWA_CLOAK, &on as *const _ as _, 4)?;
+                    let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+                // 涂黑，不然是透明的
+                let dc = GetDC(Some(dot));
+                let _ = PatBlt(dc, 0, 0, DOT, DOT, BLACKNESS);
+                ReleaseDC(Some(dot), dc);
+                let mark = DwmRegisterThumbnail(host, dot)?;
+                let item: GraphicsCaptureItem = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForWindow(host)?;
+                // 只要一张缓冲：拿到就复制走，不攒着
+                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(dev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, SizeInt32 { Width: size.0, Height: size.1 + DOT })?;
+                let session = pool.CreateCaptureSession(&item)?;
+                let _ = session.SetIsCursorCaptureEnabled(false);
+                let _ = session.SetIsBorderRequired(false);
+                session.StartCapture()?;
+                Ok((mark, pool, session))
+            };
+            let (dot_thumb, pool, session) = match make() { Ok(x) => x, Err(e) => { let _ = DestroyWindow(host); let _ = DestroyWindow(dot); return Err(e); } };
+            Ok(Studio { host, pool, session, size, thumb: Cell::new(0), who: Cell::new(0), last: Cell::new(0), at: Cell::new(Instant::now()), fed: Cell::new(false), fit: Cell::new((0, 0)), dot, dot_thumb, right: Cell::new(false), sure: Cell::new(false), peek })
+        }
+    }
+    /// 换窗口 h 来用，返回号码；前一位刚来还没拿到画面，就让它先拿（None = 等会儿再来）
+    fn take(&self, h: HWND) -> Result<Option<u64>> {
+        if self.who.get() != 0 && !self.fed.get() && self.at.get().elapsed() < Duration::from_millis(150) { return Ok(None); }
+        self.free();
+        self.thumb.set(unsafe { DwmRegisterThumbnail(self.host, h)? });
+        self.last.set(self.last.get() + 1);
+        self.who.set(self.last.get());
+        self.at.set(Instant::now());
+        self.fed.set(false);
+        if let Err(e) = self.fit() { self.free(); return Err(e); }
+        Ok(Some(self.who.get()))
+    }
+    fn free(&self) {
+        let t = self.thumb.replace(0);
+        if t != 0 { unsafe { let _ = DwmUnregisterThumbnail(t); } }
+        self.who.set(0);
+        self.fit.set((0, 0));
+    }
+    /// 窗口多大就映多大，改了大小跟着变
+    fn fit(&self) -> Result<()> {
+        unsafe {
+            let z = DwmQueryThumbnailSourceSize(self.thumb.get())?;
+            if z.cx < 1 || z.cy < 1 { return Err(windows::core::Error::empty()); }
+            let d = shrink_to((z.cx, z.cy), self.size);
+            if d == self.fit.get() { return Ok(()); }
+            DwmUpdateThumbnailProperties(self.thumb.get(), &DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY, rcDestination: RECT { left: 0, top: 0, right: d.0, bottom: d.1 }, opacity: 255, fVisible: true.into(), ..Default::default() })?;
+            // 紧跟着挪记号，次序不能反
+            let right = !self.right.get();
+            let x = if right { DOT * 2 } else { 0 };
+            DwmUpdateThumbnailProperties(self.dot_thumb, &DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY, rcDestination: RECT { left: x, top: self.size.1, right: x + DOT, bottom: self.size.1 + DOT }, opacity: 255, fVisible: true.into(), ..Default::default() })?;
+            self.right.set(right);
+            self.sure.set(false);
+            self.fit.set(d);
+        }
+        Ok(())
+    }
+    /// 最新的一帧。换窗口、改大小之前合成的不算
+    fn frame(&self, ctx: &ID3D11DeviceContext) -> Result<Option<(Direct3D11CaptureFrame, ID3D11Texture2D)>> {
+        let mut new: Option<Direct3D11CaptureFrame> = None;
+        while let Ok(f) = self.pool.TryGetNextFrame() { if let Some(o) = new.replace(f) { let _ = o.Close(); } }
+        let Some(f) = new else { return Ok(None) };
+        let a: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
+        let t: ID3D11Texture2D = unsafe { a.GetInterface()? };
+        if !self.sure.get() {
+            if !self.marked(ctx, &t)? { let _ = f.Close(); return Ok(None); }
+            self.sure.set(true);
+        }
+        self.fed.set(true);
+        Ok(Some((f, t)))
+    }
+    /// 画面里的记号在不在该在的那格
+    fn marked(&self, ctx: &ID3D11DeviceContext, t: &ID3D11Texture2D) -> Result<bool> {
+        unsafe {
+            let y = (self.size.1 + DOT / 2) as u32;
+            ctx.CopySubresourceRegion(&self.peek, 0, 0, 0, 0, t, 0, Some(&D3D11_BOX { left: 0, top: y, front: 0, right: DOT as u32 * 3, bottom: y + 1, back: 1 }));
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&self.peek, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let on = |x: i32| *(m.pData as *const [u8; 4]).add(x as usize);
+            let (l, r) = (on(DOT / 2)[3] > 127, on(DOT * 5 / 2)[3] > 127);
+            ctx.Unmap(&self.peek, 0);
+            Ok(l != r && r == self.right.get())
+        }
     }
 }
-/// 交给别的线程。里面的捕获对象、显卡设备都允许跨线程使用（上下文另开了多线程保护）
-struct Ship<T>(T);
-unsafe impl<T> Send for Ship<T> {}
-impl<T> Ship<T> { fn out(self) -> T { self.0 } }
-type Coming = Receiver<Ship<Result<Cap>>>;
+impl Drop for Studio {
+    fn drop(&mut self) {
+        self.free();
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+        unsafe { let _ = DwmUnregisterThumbnail(self.dot_thumb); let _ = DestroyWindow(self.host); let _ = DestroyWindow(self.dot); }
+    }
+}
+/// 占着取景窗口的凭据；id 是 0 = 还没轮到
+struct Live { st: Rc<Studio>, id: u64 }
+impl Drop for Live { fn drop(&mut self) { if self.id != 0 && self.st.who.get() == self.id { self.st.free(); } } }
 
-/// 一个窗口的画面。Windows 10 去不掉实时捕获的黄色边框，那里没有 live，只拍一张
+/// 一个窗口的画面。live：还想要新的；取景窗口被别的窗口换走后就停在最后一张。
+/// Windows 10 去不掉实时捕获的黄色边框，那里没有 live，只拍一张
 /// fresh：窗口刚露面，可能还没画好，还能再等几次
 /// trim：顶上、底下各有几行是空着的（见 seam.rs），画的时候换成紧挨着的那行内容，免得动画带出一条白线
 struct Cap { hwnd: HWND, fresh: u32, live: Option<Live>, tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>, size: (i32, i32), trim: (i32, i32) }
 impl Cap {
-    /// 在后台线程上建立捕获：一次要几十毫秒，放在动画线程上会让正在播的画面掉帧
-    fn order(g: &Gpu, h: HWND) -> Coming {
-        let (tx, rx) = channel();
-        let (dev, tx2) = (Ship((g.winrt.clone(), h)), tx.clone());
-        let job = move || { let (d, h) = dev.out(); let _ = tx.send(Ship(Cap::open(&d, h))); };
-        if std::thread::Builder::new().name("cap".into()).spawn(job).is_err() { let _ = tx2.send(Ship(Cap::new(g, h))); }
-        rx
-    }
-    fn new(g: &Gpu, h: HWND) -> Result<Cap> { Cap::open(&g.winrt, h) }
-    fn open(dev: &IDirect3DDevice, h: HWND) -> Result<Cap> {
-        if crate::sys::win10() { return Ok(Cap::blank(h)); }
-        let f = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { f.CreateForWindow(h)? };
-        let asked = item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(dev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, asked)?;
-        let session = pool.CreateCaptureSession(&item)?;
-        let _ = session.SetIsCursorCaptureEnabled(false);
-        // 去不掉黄色边框的旧系统上不做动画，免得难看
-        session.SetIsBorderRequired(false)?;
-        session.StartCapture()?;
-        Ok(Cap { hwnd: h, fresh: 0, live: Some(Live { pool, session, asked }), tex: None, size: (0, 0), trim: (0, 0) })
-    }
+    fn new(g: &Gpu, h: HWND) -> Cap { Cap { live: g.studio.clone().map(|st| Live { st, id: 0 }), ..Cap::blank(h) } }
+    /// 在排队等取景窗口
+    fn queued(&self) -> bool { self.live.as_ref().is_some_and(|l| l.id == 0) }
     /// 还没开始取
     fn blank(h: HWND) -> Cap { Cap { hwnd: h, fresh: 0, live: None, tex: None, size: (0, 0), trim: (0, 0) } }
     /// 拍一张静态画面，裁到看得见的边框
@@ -1995,31 +2612,29 @@ impl Cap {
         if there(self.hwnd) { self.trim = crate::seam::blanks(self.hwnd); }
         if self.live.is_none() && self.tex.is_none() { self.still(g)?; }
         let Some(l) = &mut self.live else { return Ok(self.tex.is_some()) };
-        while let Ok(f) = l.pool.TryGetNextFrame() {
-            let n = f.ContentSize()?;
-            let a: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
-            unsafe {
-                let t: ID3D11Texture2D = a.GetInterface()?;
-                let mut d = D3D11_TEXTURE2D_DESC::default();
-                t.GetDesc(&mut d);
-                if self.tex.as_ref().is_none_or(|x| (x.2, x.3) != (d.Width, d.Height)) {
-                    (d.BindFlags, d.MiscFlags, d.Usage, d.CPUAccessFlags) = (D3D11_BIND_SHADER_RESOURCE.0 as u32, 0, D3D11_USAGE_DEFAULT, 0);
-                    let (mut c, mut v) = (None, None);
-                    g.dev.CreateTexture2D(&d, None, Some(&mut c))?;
-                    let c = c.ok_or_else(windows::core::Error::empty)?;
-                    g.dev.CreateShaderResourceView(&c, None, Some(&mut v))?;
-                    self.tex = Some((c, v.ok_or_else(windows::core::Error::empty)?, d.Width, d.Height));
-                }
-                if let Some(x) = &self.tex { g.ctx.CopyResource(&x.0, &t); }
-                self.size = (n.Width.min(d.Width as i32).max(1), n.Height.min(d.Height as i32).max(1));
-            }
-            let _ = f.Close();
-            if (n.Width, n.Height) != (l.asked.Width, l.asked.Height) && n.Width > 0 && n.Height > 0 {
-                l.asked = n;
-                l.pool.Recreate(&g.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, n)?;
-            }
+        if l.id == 0 || l.st.who.get() != l.id {
+            if self.tex.is_some() { self.live = None; return Ok(true); }
+            l.id = 0;
+            let Some(id) = l.st.take(self.hwnd)? else { return Ok(false) };
+            l.id = id;
         }
-        Ok(self.tex.is_some())
+        let _ = l.st.fit();
+        let Some((f, t)) = l.st.frame(&g.ctx)? else { return Ok(self.tex.is_some()) };
+        let (w, h) = l.st.fit.get();
+        unsafe {
+            if self.tex.as_ref().is_none_or(|x| (x.2, x.3) != (w as u32, h as u32)) {
+                let d = D3D11_TEXTURE2D_DESC { Width: w as u32, Height: h as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
+                let (mut c, mut v) = (None, None);
+                g.dev.CreateTexture2D(&d, None, Some(&mut c))?;
+                let c = c.ok_or_else(windows::core::Error::empty)?;
+                g.dev.CreateShaderResourceView(&c, None, Some(&mut v))?;
+                self.tex = Some((c, v.ok_or_else(windows::core::Error::empty)?, w as u32, h as u32));
+            }
+            if let Some(x) = &self.tex { g.ctx.CopySubresourceRegion(&x.0, 0, 0, 0, 0, &t, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w as u32, bottom: h as u32, back: 1 })); }
+        }
+        self.size = (w, h);
+        let _ = f.Close();
+        Ok(true)
     }
 }
 
@@ -2038,7 +2653,7 @@ pub mod probe {
         let _ = unsafe { save(g, n) };
     }
     unsafe fn save(g: &Gpu, n: usize) -> Result<()> {
-        let src: ID3D11Texture2D = g.rtv.GetResource()?.cast()?;
+        let src: ID3D11Texture2D = g.face.borrow().rtv.GetResource()?.cast()?;
         let mut d = D3D11_TEXTURE2D_DESC::default();
         src.GetDesc(&mut d);
         (d.BindFlags, d.MiscFlags, d.Usage, d.CPUAccessFlags) = (0, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
@@ -2104,11 +2719,17 @@ struct Flight {
     dead: bool,
     /// 还在等画面。等的时候别的画面照飞，几个窗口一起还原、一起收起时也各等各的
     wait: Option<Wait>,
-    /// 替身还顶在原处：我们的画面已经画了几帧。上了屏再撤替身、开始收
-    stand: Option<u32>,
+    /// 替身还顶在原处：(替身 host 句柄, 我们的画面已经画了几帧)。上了屏再撤替身、开始收
+    stand: Option<(isize, u32)>,
 }
-/// since：何时开始等；seen：窗口露面、开始取画面的时间；tried：上次去取的时间；src：从哪个窗口取
-struct Wait { since: Instant, seen: Option<Instant>, tried: Option<Instant>, src: HWND, kind: &'static str, coming: Option<Coming>, /** 我们还原它之前谁在前台 */ was: Option<HWND>, /** 什么时候请求的 */ asked: u32 }
+impl Drop for Flight {
+    /// 飞行动画无论正常收尾、启动失败还是 GPU 重置丢弃，仅撤掉它自己实际接管的替身实例
+    fn drop(&mut self) {
+        if let Some((host, _)) = self.stand.take() { leave_host(host); }
+    }
+}
+/// since：何时开始等；seen：窗口露面、开始取画面的时间；tried：上次去取的时间
+struct Wait { since: Instant, seen: Option<Instant>, tried: Option<Instant>, kind: &'static str, /** 我们还原它之前谁在前台 */ was: Option<HWND>, /** 什么时候请求的 */ asked: u32 }
 impl Flight {
     fn new(h: HWND, cap: Cap, b: Box4, s: Spot, rad: f32, back: bool) -> Flight {
         Flight { h, cap, b, s, rad, back, k: 0.0, ms: span(back), last: None, hold: None, shielded: false, faded: false, marked: false, tail: None, iconic: false, pause: false, dead: false, wait: None, stand: None }
@@ -2119,12 +2740,11 @@ impl Flight {
     /// alone：只有它一个在飞。应用正忙时问一声要等上十几毫秒，会让别的画面掉帧，所以有伴时不问、按最长的时间盖
     fn step(&mut self, g: &Gpu, now: Instant, haste: f32, alone: bool) {
         if self.dead || self.wait.is_some() { return; }
-        if let Some(n) = &mut self.stand {
+        if let Some((_, n)) = &mut self.stand {
             *n += 1;
             // 提交的画面要排队，过两三帧才真正上屏；撤早了会空一帧
             if *n <= 4 { return; }
-            self.stand = None;
-            leave(self.h.0 as isize);
+            if let Some((host, _)) = self.stand.take() { leave_host(host); }
         }
         if self.pause { self.last = None; return; }
         if let Some((at, n)) = &mut self.tail {
@@ -2179,6 +2799,10 @@ struct Fx {
     warm: Option<Warm>,
     /// 要预热的窗口（0 = 只要显卡资源），等手上没有命令时办
     want: Option<isize>,
+    /// 闲了一阵，画布已经放掉
+    slim: bool,
+    /// 当前命令自己要画到的范围（在飞的画面另算）
+    room: Option<RECT>,
     /// 收起播完后要留作预览的画面：等没有画面在飞时再从显卡取回，免得卡别的动画一帧
     shots: Vec<(HWND, Cap)>,
     /// 上次用到显卡资源的时间
@@ -2199,6 +2823,7 @@ fn run(rx: Receiver<Cmd>) {
         // 打开程序时处理器往往正忙：高刷新率的屏幕一帧只有几毫秒，排不上队就掉帧。平时都在等刷新，不占处理器
         let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
     }
+    FX_TID.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::SeqCst);
     let mut f = Fx::new(rx);
     loop {
         f.cur = (0, 0);
@@ -2209,15 +2834,25 @@ fn run(rx: Receiver<Cmd>) {
                 let got = if !f.flights.is_empty() {
                     // 没有命令要办：接着画还在飞的画面
                     if let Err(e) = f.paint(|_| Ok(())) { log(&format!("动画中途出错: {e}")); f.reset(); }
-                    if f.flights.is_empty() { if let Some(g) = &f.gpu { g.hide(); } f.idle = Instant::now(); }
+                    if f.flights.is_empty() {
+                        if let Some(g) = &f.gpu { if g.hide().is_err() { f.reset(); } }
+                        f.idle = Instant::now();
+                    }
                     match f.rx.try_recv() { Ok(c) => Some(c), Err(std::sync::mpsc::TryRecvError::Empty) => None, Err(_) => return }
                 } else {
                     f.serve();
-                    if f.gpu.is_some() {
+                    if f.slim && f.gpu.is_some() {
+                        // 什么都不用照看：一直睡到有命令或窗口消息
+                        match f.rx.try_recv() {
+                            Ok(c) => Some(c),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => { unsafe { MsgWaitForMultipleObjectsEx(None, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE); } pump(); None }
+                            Err(_) => return,
+                        }
+                    } else if f.gpu.is_some() {
                         // 覆盖层还在时要继续处理窗口消息，否则会拖慢系统广播
                         match f.rx.recv_timeout(Duration::from_millis(if f.warm.is_some() { 15 } else { 40 })) {
                             Ok(c) => Some(c),
-                            Err(RecvTimeoutError::Timeout) => { pump(); if f.warm.is_none() && f.idle.elapsed() > IDLE { f.reset(); } None }
+                            Err(RecvTimeoutError::Timeout) => { pump(); if f.warm.is_none() && f.idle.elapsed() > IDLE { f.doze(); } None }
                             Err(_) => return,
                         }
                     } else { match f.rx.recv() { Ok(c) => Some(c), Err(_) => return } }
@@ -2227,17 +2862,17 @@ fn run(rx: Receiver<Cmd>) {
         };
         if matches!(c, Cmd::Quit) { return; }
         f.cur = (c.win(), c.kind());
-        f.began = Instant::now();
+        (f.began, f.slim) = (Instant::now(), false);
         // 屏幕布局变了：重建覆盖层
-        if f.gpu.as_ref().is_some_and(|g| g.area != screen()) { f.reset(); }
+        if f.gpu.as_ref().is_some_and(|g| g.desk != screen()) { f.reset(); }
         if f.gpu.is_none() {
-            match Gpu::new() { Ok(g) => f.gpu = Some(g), Err(e) => { log(&format!("动画不可用: {e}")); plain(&c); continue; } }
+            match Gpu::new(hw(c.win())) { Ok(g) => f.gpu = Some(g), Err(e) => { log(&format!("动画不可用: {e}")); plain(&c); continue; } }
         }
         let mut done = false;
         let r = f.play(&c, &mut done);
         // 出错：在飞的画面全部放下，藏着的真窗口随之恢复
         if let Err(e) = r { let _ = skip(&c, &format!("中途出错 {e}")); f.reset(); }
-        else if f.flights.is_empty() { if let Some(g) = &f.gpu { g.hide(); } }
+        else if f.flights.is_empty() { if let Some(g) = &f.gpu { if g.hide().is_err() { f.reset(); } } }
         // 无论动画成败，主人要的操作必须执行，且只执行一次
         if !done { plain(&c); }
         f.idle = Instant::now();
@@ -2246,15 +2881,20 @@ fn run(rx: Receiver<Cmd>) {
 
 impl Fx {
     fn new(rx: Receiver<Cmd>) -> Fx {
-        Fx { rx, queue: Default::default(), cur: (0, 0), began: Instant::now(), flights: vec![], haste: 1.0, warm: None, want: None, shots: vec![], idle: Instant::now(), gpu: None }
+        Fx { rx, queue: Default::default(), cur: (0, 0), began: Instant::now(), flights: vec![], haste: 1.0, warm: None, want: None, slim: false, room: None, shots: vec![], idle: Instant::now(), gpu: None }
     }
-    /// 放下所有显卡资源。在飞的画面带着的守卫随之恢复各自的真窗口
+    /// 放下所有显卡资源。在飞的画面带着的守卫随之恢复各自的真窗口，Flight::drop 仅撤掉各自实际接管的替身实例
     fn reset(&mut self) {
         self.flights.clear();
         FLYING.store(0, Ordering::Relaxed);
         self.warm = None;
+        self.slim = false;
         self.shots.clear();
         self.gpu = None;
+    }
+    /// 闲够久了：能放的都放掉。Windows 10 上没有常驻的捕获，全部放下
+    fn doze(&mut self) {
+        match &self.gpu { Some(g) if g.studio.is_some() => { g.slim(); self.slim = true; } _ => self.reset() }
     }
     /// 新来的命令要不要。不要的：同一个窗口的重复操作
     /// （连点 Dock 时前台窗口还没更新，会再发一次最小化；最小化、关闭途中又按到它的标题栏）
@@ -2283,14 +2923,16 @@ impl Fx {
     /// 手上没有命令、也没有画面在飞时：办预热，照看预先取着的画面，留预览
     fn serve(&mut self) {
         if let Some(h) = self.want.take() {
-            if self.gpu.as_ref().is_some_and(|g| g.area != screen()) { self.reset(); }
-            if self.gpu.is_none() { self.gpu = Gpu::new().ok(); }
-            self.idle = Instant::now();
+            if self.gpu.as_ref().is_some_and(|g| g.desk != screen()) { self.reset(); }
+            if self.gpu.is_none() { self.gpu = Gpu::new(hw(h)).ok(); }
+            (self.idle, self.slim) = (Instant::now(), false);
+            // 画布也先建好
+            if let Some(g) = &self.gpu { let _ = g.cover(home(hw(h))); }
             if h != 0 && !crate::sys::win10() {
                 if self.warm.as_ref().is_some_and(|w| w.h.0 as isize == h) {
                     if let Some(w) = &mut self.warm { w.at = Instant::now(); }
                 } else if let Some(g) = &self.gpu {
-                    self.warm = if there(hw(h)) { Cap::new(g, hw(h)).ok().map(|cap| Warm { h: hw(h), cap, at: Instant::now() }) } else { None };
+                    self.warm = there(hw(h)).then(|| Warm { h: hw(h), cap: Cap::new(g, hw(h)), at: Instant::now() });
                 }
             }
         }
@@ -2322,13 +2964,7 @@ impl Fx {
                     #[cfg(feature = "shot")]
                     let was = if crate::shot::real().is_some() { was } else { h };
                     if was != h && tasks::left_behind(h.0 as isize, was.0 as isize, w.asked) { tasks::front(h.0 as isize); } }
-                let rx = w.coming.get_or_insert_with(|| Cap::order(g, w.src));
-                match rx.try_recv().map(Ship::out) {
-                    Ok(Ok(c)) => f.cap = c,
-                    Ok(Err(e)) => { fail(&format!("取不了画面 {e}")); f.dead = true; continue; }
-                    Err(std::sync::mpsc::TryRecvError::Empty) if w.since.elapsed() < Duration::from_millis(1000) => continue,
-                    Err(_) => { fail("迟迟取不了画面"); f.dead = true; continue; }
-                }
+                f.cap = Cap::new(g, h);
                 if f.back { f.cap.fresh = 6; }
                 w.seen = Some(now);
             }
@@ -2337,6 +2973,8 @@ impl Fx {
             let got = f.cap.poll(g);
             w.tried = Some(Instant::now());
             if !matches!(got, Ok(true)) {
+                // 好几个窗口一起来，一个个取：排队的时间不算
+                if f.cap.queued() && w.since.elapsed() < Duration::from_millis(1400) { w.seen = Some(Instant::now()); }
                 if w.seen.is_some_and(|t| t.elapsed() > Duration::from_millis(300)) { fail("300 毫秒内没拿到窗口画面"); f.dead = true; }
                 continue;
             }
@@ -2356,13 +2994,15 @@ impl Fx {
                 }
             } else { peek(h.0 as isize); }
             f.wait = None;
+            // 收起的已经定格，把取景窗口让给下一个
+            if !f.back { f.cap.live = None; }
             // 它的画面还在往图标里收（刚最小化就又还原）：从现在的形状原路展开，不必等它收完再从图标重来
             if !f.back { continue; }
             if let Some(j) = self.flights.iter().position(|x| !x.back && x.h == h && !x.dead && x.wait.is_none()) {
                 self.flights[j].dead = true;
                 self.flights[j].iconic = false;
                 let t = self.flights[j].t();
-                leave(h.0 as isize);
+                if let Some((host, _)) = self.flights[j].stand.take() { leave_host(host); }
                 self.flights[i].k = 1.0 - t.clamp(0.0, 1.0).powf(1.0 / 1.6);
             }
         }
@@ -2375,12 +3015,13 @@ impl Fx {
         let (now, haste) = (Instant::now(), self.haste);
         let alone = self.flights.len() == 1;
         for f in &mut self.flights { f.step(g, now, haste, alone); }
+        if let Some(n) = self.flights.iter().filter(|f| !f.dead && f.wait.is_none()).map(|f| path(f.b, f.s)).chain(self.room).reduce(both) { g.cover(n)?; }
         g.clear();
         for f in self.flights.iter().filter(|f| !f.dead && f.wait.is_none()) { f.lay(g)?; }
         own(g)?;
         g.present()?;
         // 有画面在飞时覆盖层必须在最上面
-        if !self.flights.is_empty() { g.place(None); }
+        if !self.flights.is_empty() { g.place(Layer::Top(None)).map_err(PlaceErr::into_error)?; }
         self.reap();
         Ok(())
     }
@@ -2397,29 +3038,41 @@ impl Fx {
                 }
             }
             if !f.dead { i += 1; continue; }
-            if !f.back { leave(f.h.0 as isize); }
-            let Flight { h, cap, back, tail, hold, iconic, .. } = self.flights.remove(i);
+            let mut done_flight = self.flights.remove(i);
+            if let Some((host, _)) = done_flight.stand.take() { leave_host(host); }
             FLYING.store(self.flights.len(), Ordering::Relaxed);
+            let (h, back, tail, hold, iconic) = (done_flight.h, done_flight.back, done_flight.tail, done_flight.hold.take(), done_flight.iconic);
             if back {
                 // 我们展开完的窗口马上接着照看；先照看再放开系统过渡的守卫，过渡就一直关着
                 if tail.is_some() { adopt(h); }
                 drop(hold);
                 if tail.is_some() && tasks::shots_enabled() { tasks::shoot(h.0 as isize); }
             } else if iconic && tasks::shots_enabled() && unsafe { IsIconic(h) }.as_bool() {
+                let cap = std::mem::replace(&mut done_flight.cap, Cap::blank(h));
                 self.shots.push((h, cap));
             }
         }
     }
-    fn launch(&mut self, mut f: Flight) {
+    fn launch(&mut self, mut f: Flight) -> Result<()> {
         // 往图标里收的画面已经定格，停掉实时捕获，把显卡让给动画
         if !f.back && f.wait.is_none() { f.cap.live = None; }
+        // 每次都重新置顶：这期间别的线程可能刚铺了背景遮罩，要盖在它上面
+        if let Some(g) = &self.gpu {
+            g.show(Layer::Top(None)).map_err(PlaceErr::into_error)?;
+        }
         self.flights.push(f);
         FLYING.store(self.flights.len(), Ordering::Relaxed);
-        // 每次都重新置顶：这期间别的线程可能刚铺了背景遮罩，要盖在它上面
-        if let Some(g) = &self.gpu { g.show(None); }
+        Ok(())
     }
-    /// 覆盖层垫到指定窗口下面（None = 置顶）；有画面在飞时一律置顶
-    fn place(&self, below: Option<HWND>) { if let Some(g) = &self.gpu { g.place(if self.flights.is_empty() { below } else { None }); } }
+    /// 按显式层级放置覆盖画布；有飞行动画共用置顶画布时不把画布移到别的置顶窗口后方，普通层绝不隐式升级为置顶
+    fn place(&self, layer: Layer) -> std::result::Result<(), PlaceErr> {
+        let effective = match layer {
+            Layer::Top(Some(_)) if !self.flights.is_empty() => Layer::Top(None),
+            other => other,
+        };
+        if let Some(g) = &self.gpu { g.place(effective)?; }
+        Ok(())
+    }
     /// 等一小会儿；有画面在飞就接着画，不让它们停顿
     fn rest(&mut self, ms: u64) -> Result<()> {
         if self.flights.is_empty() { std::thread::sleep(Duration::from_millis(ms)); Ok(()) } else { self.paint(|_| Ok(())) }
@@ -2427,19 +3080,6 @@ impl Fx {
     /// 等合成器刷新一次；有画面在飞就画一帧（同样是等一次刷新）
     fn beat(&mut self, own: impl FnOnce(&Gpu) -> Result<()>) -> Result<()> {
         if self.flights.is_empty() { unsafe { let _ = DwmFlush(); } Ok(()) } else { self.paint(own) }
-    }
-    /// 开始取一个窗口的画面；有画面在飞就在后台建立，边等边画
-    fn grab(&mut self, h: HWND) -> Result<Cap> {
-        let g = self.gpu.as_ref().unwrap();
-        if self.flights.is_empty() { return Cap::new(g, h); }
-        let (rx, t) = (Cap::order(g, h), Instant::now());
-        loop {
-            match rx.try_recv().map(Ship::out) {
-                Ok(c) => return c,
-                Err(std::sync::mpsc::TryRecvError::Empty) if t.elapsed() < Duration::from_millis(500) => self.rest(2)?,
-                Err(_) => return Err(windows::core::Error::empty()),
-            }
-        }
     }
     /// 等窗口的第一帧画面
     fn wait(&mut self, cap: &mut Cap, ms: u64) -> Result<bool> {
@@ -2461,6 +3101,12 @@ impl Fx {
     }
 
     fn play(&mut self, c: &Cmd, done: &mut bool) -> Result<()> {
+        self.room = None;
+        let r = self.act(c, done);
+        self.room = None;
+        r
+    }
+    fn act(&mut self, c: &Cmd, done: &mut bool) -> Result<()> {
         match c {
             Cmd::Min(h, s) | Cmd::Close(h, s) | Cmd::Press(h, s) | Cmd::TrayHide(h, s, _) => self.vanish(c, hw(*h), *s, done),
             Cmd::Restore(h, s) | Cmd::Open(h, s) => self.appear(c, hw(*h), *s, done),
@@ -2473,6 +3119,13 @@ impl Fx {
     /// 已经最小化的窗口：从替身取画面，一起收进各自的图标。Win+D 时一下来好几个
     fn shrink(&mut self, c: &Cmd) -> Result<()> {
         let Cmd::Shrink(h, s) = c else { return Ok(()) };
+        /// 批量启动中途若因显卡/定位错误提前退出，仅按实际接管的替身 host 句柄撤掉未交接给 Flight 的替身
+        struct BatchGuard(Vec<isize>);
+        impl Drop for BatchGuard {
+            fn drop(&mut self) { for host in self.0.drain(..) { leave_host(host); } }
+        }
+        let find_host = |win: isize| STAND.lock().unwrap().iter().find(|x| x.win == win && !x.done).map(|x| x.host);
+        let mut pending = BatchGuard(find_host(*h).into_iter().collect());
         let (mut all, mut fly) = (vec![(*h, *s)], Vec::<Flight>::new());
         let t = Instant::now();
         // 每个替身都会有一条命令跟着来，等齐了一起飞
@@ -2480,7 +3133,14 @@ impl Fx {
             self.hurry();
             let (more, rest): (Vec<_>, Vec<_>) = self.queue.drain(..).partition(|c| matches!(c, Cmd::Shrink(..)));
             self.queue = rest.into();
-            for c in more { if let Cmd::Shrink(h, s) = c { if !all.iter().any(|x| x.0 == h) { all.push((h, s)); } } }
+            for c in more {
+                if let Cmd::Shrink(h, s) = c {
+                    if !all.iter().any(|x| x.0 == h) {
+                        all.push((h, s));
+                        if let Some(host) = find_host(h) { pending.0.push(host); }
+                    }
+                }
+            }
             let due = STAND.lock().unwrap().iter().filter(|s| !s.done && !all.iter().any(|x| x.0 == s.win)).count();
             if !crate::sys::win10() || due == 0 || !self.queue.is_empty() || t.elapsed() > Duration::from_millis(80) { break; }
             self.rest(3)?;
@@ -2488,26 +3148,34 @@ impl Fx {
         // Windows 10 上直接拍屏幕：先让还在飞的画面落地，免得一起拍进去
         if crate::sys::win10() { self.beat(|_| Ok(()))?; self.rush()?; }
         for (h, s) in all {
-            let Some((host, b, flat)) = STAND.lock().unwrap().iter().find(|x| x.win == h && !x.done).map(|x| (hw(x.host), x.b, x.flat)) else { continue };
+            let Some((host, b, flat)) = STAND.lock().unwrap().iter().find(|x| x.win == h && !x.done).map(|x| (hw(x.host), x.b, x.flat)) else {
+                continue;
+            };
             // 刚展开到一半又被收起：展开的那份让开，替身接手
             if let Some(f) = self.flights.iter_mut().find(|f| f.back && f.h.0 as isize == h) { f.dead = true; }
             let mut f = Flight::new(hw(h), Cap::blank(host), b, s, if flat || crate::sys::win10() { 0.0 } else { Self::radius(hw(h)) }, false);
-            (f.iconic, f.stand) = (true, Some(0));
+            (f.iconic, f.stand) = (true, Some((host.0 as isize, 0)));
+            pending.0.retain(|x| *x != host.0 as isize);
             if crate::sys::win10() {
                 // 先把它的替身提到最前，免得拍到别的替身
                 unsafe { let _ = SetWindowPos(host, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); let _ = DwmFlush(); let _ = DwmFlush(); }
                 let shot = blit(b);
-                let Some((w, t, px)) = shot else { leave(h); continue };
+                let Some((w, t, px)) = shot else {
+                    // f 离开作用域自动按 host 撤掉对应替身
+                    continue;
+                };
                 f.cap.put(self.gpu.as_ref().unwrap(), (w, t), &px)?;
                 peek(h);
                 fly.push(f);
                 continue;
             }
-            f.wait = Some(Wait { since: Instant::now(), seen: None, tried: None, src: host, kind: "最小化", coming: None, was: None, asked: 0 });
-            self.launch(f);
+            f.wait = Some(Wait { since: Instant::now(), seen: None, tried: None, kind: "最小化", was: None, asked: 0 });
+            self.launch(f)?;
         }
         // Windows 10：全部拍完再一起飞，免得把先飞的拍进去
-        for f in fly { self.launch(f); }
+        for f in fly {
+            self.launch(f)?;
+        }
         Ok(())
     }
     fn radius(h: HWND) -> f32 { if crate::sys::win10() || unsafe { IsZoomed(h) }.as_bool() { 0.0 } else { 8.0 * unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0 } }
@@ -2528,7 +3196,7 @@ impl Fx {
         if !quiet(h, true) { return skip(c, "关不掉系统动画"); }
         let _q = Quiet(h);
         // 鼠标停在按钮上时已经在取它的画面了：直接用，不必从头等第一帧
-        let mut cap = match self.warm.take().filter(|w| w.h == h) { Some(w) => w.cap, None => self.grab(h)? };
+        let mut cap = match self.warm.take().filter(|w| w.h == h) { Some(w) => w.cap, None => Cap::new(self.gpu.as_ref().unwrap(), h) };
         if !self.wait(&mut cap, 250)? { return skip(c, "250 毫秒内没拿到窗口画面"); }
         // 点标题栏按钮时窗口何时收起由应用决定。备好之前它就收起了：系统动画已经播了一段，
         // 这时再盖上完整的画面播我们的，看起来就是先缩了一下又闪回来，所以不播
@@ -2540,19 +3208,32 @@ impl Fx {
         if gone(h) { return skip(c, &format!("备好画面用了 {} 毫秒，窗口已先一步收起", self.began.elapsed().as_millis())); }
         let fg_now = unsafe { GetForegroundWindow() };
         let put_top = is_min || (tray_hide && (fg_now == h || (tray_fg && crate::taskbar::pid_of(fg_now) == std::process::id())));
-        // 最小化（以及前台窗口点托盘收起）不会弹出「是否保存」对话框：直接把静止画面置顶盖住真窗口并等合成器刷新，
-        // 窗口消失与动画开始之间完全无缝、不切换 Z 序
-        let still = |g: &Gpu, cap: &Cap| g.lay(cap, mesh(s), 2.0, rad, 0.0, 1.0, |u, v| genie(b, s, 0.0, u, v));
-        self.paint(|g| still(g, &cap))?;
-        let vis_now = !gone(h);
-        if !vis_now && tray_hide { return Ok(()); }
         // 画面垫在谁下面；None = 置顶。
         // 按在标题栏按钮上的从一开始就盖在最上面：松手到收起往往只有两三毫秒，来不及再换位置；而窗口一收起，
         // 系统就把下一个窗口提到最前，垫着的画面会被它挡住几帧，看着就是闪一下。画面是实时的、鼠标点得穿，盖着看不出来
-        let mut under = if put_top || press { None } else { Some(h) };
+        let mut under = if put_top || press { Layer::Top(None) } else { below_layer(h) };
+        // 必须在首次 paint() 写入共享交换链之前处理与置顶画布的冲突，避免后台窗口画面闪到前台或干扰并行飞行动画
+        match wait_canvas_action(under, !self.flights.is_empty(), self.gpu.as_ref().is_some_and(Gpu::showing_top)) {
+            WaitAction::Skip => return skip(c, "有动画在飞，保留原生操作"),
+            WaitAction::HideTopFirst => { if let Some(g) = &self.gpu { g.hide()?; } }
+            WaitAction::Proceed => {}
+        }
+        // 最小化（以及前台窗口点托盘收起）不会弹出「是否保存」对话框：直接把静止画面置顶盖住真窗口并等合成器刷新，
+        // 窗口消失与动画开始之间完全无缝、不切换 Z 序
+        let still = |g: &Gpu, cap: &Cap| g.lay(cap, mesh(s), 2.0, rad, 0.0, 1.0, |u, v| genie(b, s, 0.0, u, v));
+        self.room = Some(path(b, s));
+        self.paint(|g| still(g, &cap))?;
+        let vis_now = !gone(h);
+        if !vis_now && tray_hide { return Ok(()); }
         if vis_now {
-            self.place(under);
-            if put_top || tray_hide { self.beat(|g| still(g, &cap))?; }
+            match self.place(under) {
+                Ok(()) => if put_top || tray_hide { self.beat(|g| still(g, &cap))?; }
+                // 真正的图形/合成故障无论目标窗口是否同时消失都必须向上传播并触发 reset()
+                Err(PlaceErr::Fatal(e)) => return Err(e),
+                Err(PlaceErr::UipiDenied) if !gone(h) => return skip(c, "目标权限更高，保留原生操作"),
+                Err(PlaceErr::TargetGone) if !gone(h) => return skip(c, "目标层级已变化，保留原生操作"),
+                Err(PlaceErr::UipiDenied | PlaceErr::TargetGone) => {}
+            }
         }
         *done = true;
         plain(c);
@@ -2569,9 +3250,17 @@ impl Fx {
             if press && stage == 0 && !held() {
                 (stage, lid) = (1, Instant::now());
             } else if stage == 1 && lid.elapsed() > Duration::from_millis(150) {
-                (stage, under) = (2, Some(h));
+                let next = below_layer(h);
+                if !self.flights.is_empty() && !matches!(next, Layer::Top(None)) { return Ok(()); }
+                (stage, under) = (2, next);
             }
-            self.place(under);
+            match self.place(under) {
+                Ok(()) => {}
+                Err(PlaceErr::Fatal(e)) => return Err(e),
+                Err(PlaceErr::UipiDenied | PlaceErr::TargetGone) if gone(h) => break,
+                Err(PlaceErr::UipiDenied) => return if press { Ok(()) } else { skip(c, "目标权限更高，保留原生操作") },
+                Err(PlaceErr::TargetGone) => return if press { Ok(()) } else { skip(c, "目标层级已变化，保留原生操作") },
+            }
             // 弹出「是否保存」、取消点击、移动了窗口：都不做动画。按标题栏却没点按钮是常事，不记日志
             if (press || tray_hide) && held() { free = Instant::now(); }
             if free.elapsed() > Duration::from_millis(if tray_hide { 450 } else { 1200 }) || t.elapsed() > Duration::from_secs(5) { return if press { Ok(()) } else { skip(c, "窗口迟迟没有消失") }; }
@@ -2601,7 +3290,7 @@ impl Fx {
         let s = if minimized { peek(h.0 as isize); s } else { s.sunk() };
         let mut f = Flight::new(h, cap, b, s, rad, false);
         f.iconic = minimized;
-        self.launch(f);
+        self.launch(f)?;
         Ok(())
     }
 
@@ -2671,18 +3360,19 @@ impl Fx {
         // 露面、取画面都由画面自己等（见 ready），这里马上去办下一条命令：一次还原十来个窗口也能一起展开
         let mut f = Flight::new(h, Cap::blank(h), Box4 { l: 0.0, t: 0.0, r: 1.0, b: 1.0 }, s, 0.0, true);
         (f.shielded, f.faded) = (shielded, faded);
-        f.wait = Some(Wait { since: Instant::now(), seen: None, tried: None, src: h, kind: if open { "打开" } else { "还原" }, coming: None, was: (!open).then_some(was), asked });
+        f.wait = Some(Wait { since: Instant::now(), seen: None, tried: None, kind: if open { "打开" } else { "还原" }, was: (!open).then_some(was), asked });
         // 真窗口的恢复交给画面：播完时先恢复它，画面再盖一会儿才撤，最后撤遮罩
         f.hold = Some(Hold { fade: Some(fd), shield, _quiet: q });
-        self.launch(f);
+        self.launch(f)?;
         Ok(())
     }
 
     fn drag(&mut self, h: HWND) -> Result<()> {
-        if !there(h) || layered(h) { return Ok(()); }
+        // 有飞行动画占据置顶交换链时跳过果冻拖动，保留原生拖动，避免把拖动画布强行提到置顶层压住顶栏/Dock
+        if !self.flights.is_empty() || !there(h) || layered(h) || topmost(h) { return Ok(()); }
         let Some(b0) = frame(h) else { return Ok(()) };
         let zoomed = unsafe { IsZoomed(h) }.as_bool();
-        let mut cap = self.grab(h)?;
+        let mut cap = Cap::new(self.gpu.as_ref().unwrap(), h);
         // 等到确实在移动；只改大小的不处理
         let mut b = loop {
             if !moving(h) || self.hurry() != Hurry::No { return Ok(()); }
@@ -2700,16 +3390,28 @@ impl Fx {
         let soft = 22.0 * unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0;
         let quieted = quiet(h, true).then(|| Quiet(h));
         let paint = |g: &Gpu, cap: &Cap, j: &Jelly| g.lay(cap, (COLS * 2, ROWS * 2), soft, Self::radius(h), 0.28, 1.0, |u, v| j.pos(u, v));
+        // 阴影也要画得下
+        let room = |b: Box4| Some(RECT { left: (b.l - soft) as i32, top: (b.t - soft) as i32, right: (b.r + soft) as i32, bottom: (b.b + soft) as i32 });
+        // 若置顶画布仍处于显示状态，先隐藏并清屏再写入普通层拖动画面
+        if let Some(g) = &self.gpu { if g.showing_top() { g.hide()?; } }
+        self.room = room(b);
         self.paint(|g| paint(g, &cap, &j))?;
-        // 不置顶，紧贴在被拖动的窗口上方：Dock 和顶栏仍在最上面
-        let above = Some(unsafe { GetWindow(h, GW_HWNDPREV) }.ok().filter(|p| unsafe { GetWindowLongW(*p, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 == 0).unwrap_or(HWND_TOP));
-        self.place(above);
+        // 严格留在普通层，紧贴在被拖动窗口上方；若上方紧邻高权限 UIPI 窗口无法精确定位，则退出本次特效保留原生拖动，不越过其他窗口
+        let above = drag_above(h, self.gpu.as_ref().and_then(Gpu::mid_hwnd));
+        if let Some(g) = &self.gpu {
+            match g.place_drag(h, above) {
+                Ok(()) => {}
+                Err(PlaceErr::UipiDenied | PlaceErr::TargetGone) => return Ok(()),
+                Err(PlaceErr::Fatal(e)) => return Err(e),
+            }
+        }
         if !fade(h, true) { return Ok(()); }
         let fd = Fade(h);
         let (mut last, mut free) = (Instant::now(), None);
+        let mut z_aborted = false;
         loop {
             if !there(h) || self.hurry() != Hurry::No { break; }
-            if let Some(n) = frame(h) { b = n; }
+            if let Some(n) = frame(h) { b = n; self.room = room(b); }
             let now = Instant::now();
             let calm = j.step(b, (now - last).as_secs_f32());
             last = now;
@@ -2718,11 +3420,21 @@ impl Fx {
                 if calm || t.elapsed() > Duration::from_millis(900) { break; }
             }
             let _ = cap.poll(self.gpu.as_ref().unwrap());
-            self.place(above);
+            // 每帧核实普通层前驱与相邻关系，避免旧前驱置顶/销毁或窗口重排后误命中缓存；
+            // 若上方出现高权限/UIPI 窗口或前驱失效，立即恢复真窗口并退出果冻，不越过遮挡窗口且保留常驻 Studio
+            let above = drag_above(h, self.gpu.as_ref().and_then(Gpu::mid_hwnd));
+            if let Some(g) = &self.gpu {
+                match g.place_drag(h, above) {
+                    Ok(()) => {}
+                    Err(PlaceErr::UipiDenied | PlaceErr::TargetGone) => { z_aborted = true; break; }
+                    Err(PlaceErr::Fatal(e)) => return Err(e),
+                }
+            }
             self.paint(|g| paint(g, &cap, &j))?;
         }
         drop(fd);
         drop(quieted);
+        if z_aborted { return Ok(()); }
         // 真窗口恢复后画面再盖一会儿，等它重画好；按时间算，高刷新率的屏幕上也够
         let (t, mut n) = (Instant::now(), 0);
         while n < 2 || t.elapsed() < LINGER { self.beat(|g| paint(g, &cap, &j))?; n += 1; }
@@ -2733,11 +3445,17 @@ impl Fx {
 /// 实机测试用（见 seam.rs）：和动画途中一样藏起、放出窗口
 #[cfg(test)]
 pub fn live_fade(h: HWND, on: bool) { assert!(fade(h, on) == on); }
+/// 串行化涉及全局 Z-order 的回归测试，避免并行创建测试窗口互相插入前驱
+#[cfg(test)]
+pub(crate) fn z_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// 把窗口的画面原样盖在它自己上面，各看一次屏幕：(不去空边, 去掉空边)
 #[cfg(test)]
 pub fn live_canvas<T>(h: HWND, look: &dyn Fn() -> T) -> (T, T) {
-    let g = Gpu::new().unwrap();
-    let mut c = Cap::new(&g, h).unwrap();
+    let g = Gpu::new(h).unwrap();
+    let mut c = Cap::new(&g, h);
     let t = Instant::now();
     while !c.poll(&g).unwrap() { assert!(t.elapsed() < Duration::from_secs(2), "没拿到画面"); pump(); std::thread::sleep(Duration::from_millis(5)); }
     let (b, trim) = (frame(h).unwrap(), c.trim);
@@ -2748,7 +3466,7 @@ pub fn live_canvas<T>(h: HWND, look: &dyn Fn() -> T) -> (T, T) {
             g.clear();
             g.lay(&c, mesh(Spot { x: 0.0, y: 0.0, w: 0.0, side: 0, off: 0.0 }), 2.0, 0.0, 0.0, 1.0, |u, v| (b.l + b.w() * u, b.t + b.h() * v)).unwrap();
             g.present().unwrap();
-            g.place(None);
+            g.place(Layer::Top(None)).unwrap();
         }
         std::thread::sleep(Duration::from_millis(100));
         look()
@@ -2762,6 +3480,149 @@ mod tests {
     const W: Box4 = Box4 { l: 200.0, t: 100.0, r: 1000.0, b: 700.0 };
     const S: Spot = Spot { x: 1300.0, y: 1400.0, w: 60.0, side: 0, off: 0.0 };
 
+    #[test]
+    fn canvas_covers_touched_screens() {
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        // 主屏 4K，右边一块 1080p
+        let (a, b) = (r(0, 0, 3840, 2400), r(3840, 0, 5760, 1080));
+        let m = [a, b];
+        // 只在一块屏上动：画布就那块屏那么大，另一块屏不占显存
+        assert_eq!((touched(&m, r(100, 100, 900, 2390)), touched(&m, r(4000, 50, 5000, 1070))), (Some(a), Some(b)));
+        // 最大化的窗口压着边、伸出屏幕外的都不算碰到隔壁
+        assert_eq!(touched(&m, r(-8, -8, 3842, 2408)), Some(a));
+        // 跨屏的两块都盖住；完全在外面的没有
+        assert_eq!(touched(&m, r(3000, 100, 4200, 900)), Some(r(0, 0, 5760, 2400)));
+        assert_eq!(touched(&m, r(9000, 0, 9900, 500)), None);
+        // 从窗口到图标一路都算；落到屏幕底边的图标还算在这块屏上
+        let (w, s) = (Box4 { l: 4000.0, t: 100.0, r: 5000.0, b: 700.0 }, Spot { x: 4800.0, y: 1080.0, w: 60.0, side: 0, off: 0.0 });
+        assert_eq!(touched(&m, path(w, s)), Some(b));
+        assert_eq!(touched(&m, path(w, Spot { x: 1900.0, y: 2350.0, ..s })), Some(r(0, 0, 5760, 2400)));
+        assert!(inside(b, r(0, 0, 5760, 2400)) && !inside(a, b));
+    }
+    #[test]
+    fn studio_keeps_size_when_it_fits() {
+        assert_eq!(shrink_to((1200, 700), (3840, 2400)), (1200, 700));
+        assert_eq!(shrink_to((3840, 2400), (3840, 2400)), (3840, 2400));
+        // 横跨两块屏的窗口按比例缩小
+        assert_eq!(shrink_to((5760, 1200), (3840, 2400)), (3840, 800));
+        assert_eq!(shrink_to((1, 9000), (3840, 2400)), (1, 2400));
+    }
+    /// 两个颜色不同的窗口轮流取，第一帧就必须是对的那个；中途缩小画布再用也一样：cargo test live_studio -- --ignored --nocapture
+    #[test] #[ignore]
+    fn live_studio() {
+        unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe {
+                if m == WM_ERASEBKGND {
+                    let mut r = RECT::default();
+                    let _ = GetClientRect(h, &mut r);
+                    let b = CreateSolidBrush(COLORREF(GetWindowLongPtrW(h, GWLP_USERDATA) as u32));
+                    FillRect(HDC(w.0 as _), &r, b);
+                    let _ = DeleteObject(b.into());
+                    return LRESULT(1);
+                }
+                DefWindowProcW(h, m, w, l)
+            }
+        }
+        unsafe {
+            windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            for c in [crate::GLASS_CLASS, w!("DeskGlazeStudio")] { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), lpszClassName: c, ..Default::default() }); }
+            let mk = |x, w, h, c: isize| {
+                let n = CreateWindowExW(WS_EX_NOACTIVATE, w!("DeskGlazeStudio"), w!("DeskGlazeStudio"), WS_OVERLAPPEDWINDOW, x, 160, w, h, None, None, None, None).unwrap();
+                SetWindowLongPtrW(n, GWLP_USERDATA, c);
+                let _ = ShowWindow(n, SW_SHOWNOACTIVATE);
+                let _ = InvalidateRect(Some(n), None, true);
+                n
+            };
+            // BGR：红、蓝，大小不一样；再来一个和红的一样大的绿
+            let all = [(mk(100, 900, 600, 0x0000E0), 0xE00000u32), (mk(500, 700, 500, 0xE00000), 0x0000E0), (mk(300, 900, 600, 0x00E000), 0x00E000)];
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(600) { pump(); std::thread::sleep(Duration::from_millis(5)); }
+            let g = Gpu::new(all[0].0).unwrap();
+            let mid = |c: &Cap| -> u32 {
+                let (src, _, w, h) = c.tex.as_ref().unwrap();
+                let d = D3D11_TEXTURE2D_DESC { Width: 1, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
+                let mut st = None;
+                g.dev.CreateTexture2D(&d, None, Some(&mut st)).unwrap();
+                let st = st.unwrap();
+                g.ctx.CopySubresourceRegion(&st, 0, 0, 0, 0, src, 0, Some(&D3D11_BOX { left: w / 2, top: h / 2, front: 0, right: w / 2 + 1, bottom: h / 2 + 1, back: 1 }));
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                g.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                let v = *(m.pData as *const u32) & 0xffffff;
+                g.ctx.Unmap(&st, 0);
+                v
+            };
+            let (mut sum, mut max, mut wrong) = (0.0, 0.0f64, 0);
+            const N: usize = 300;
+            for i in 0..N {
+                let (h, want) = all[i % 3];
+                // 一半是藏起来取的
+                let hide = i % 2 == 0;
+                if hide { assert!(fade(h, true)); }
+                let (mut c, t) = (Cap::new(&g, h), Instant::now());
+                while !c.poll(&g).unwrap() { assert!(t.elapsed() < Duration::from_millis(500), "第 {i} 次没拿到画面"); pump(); std::thread::sleep(Duration::from_millis(1)); }
+                let k = t.elapsed().as_secs_f64() * 1000.0;
+                (sum, max) = (sum + k, max.max(k));
+                let b = frame(h).unwrap();
+                assert_eq!(c.size, (b.w() as i32, b.h() as i32));
+                if mid(&c) != want { wrong += 1; }
+                if hide { fade(h, false); }
+                if i % 50 == 49 { drop(c); g.slim(); g.cover(home(h)).unwrap(); }
+                pump();
+            }
+            println!("平均 {:.1}ms 最长 {max:.1}ms 拿错 {wrong}/{N}", sum / N as f64);
+            assert_eq!(wrong, 0);
+            // 一起要：先来的拿到了才轮到下一个，最后都有
+            let (mut v, t): (Vec<Cap>, _) = (all.iter().map(|a| Cap::new(&g, a.0)).collect(), Instant::now());
+            while !v.iter_mut().map(|c| c.poll(&g).unwrap()).fold(true, |a, b| a & b) { assert!(t.elapsed() < Duration::from_millis(1000)); pump(); std::thread::sleep(Duration::from_millis(1)); }
+            println!("三个一起 {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+            assert!(v.iter().zip(&all).all(|(c, a)| mid(c) == a.1));
+            for a in all { let _ = DestroyWindow(a.0); }
+        }
+    }
+    #[test]
+    fn walled_means_higher_rights() {
+        assert!(walled(E_ACCESSDENIED, true) && walled(E_HANDLE, true));
+        // 窗口已经没了、别的错误：和权限无关
+        assert!(!walled(E_HANDLE, false) && !walled(E_ACCESSDENIED, false) && !walled(E_FAIL, true));
+    }
+    /// 收起来再显示，每次都要真的置顶：cargo test live_top -- --ignored --nocapture
+    #[test] #[ignore]
+    fn live_top() {
+        unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
+        unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), lpszClassName: crate::GLASS_CLASS, ..Default::default() }); }
+        let g = Gpu::new(HWND::default()).unwrap();
+        // 主程序里系统会给它挂一个输入法窗口，这里照样挂一个
+        unsafe { let _ = CreateWindowExW(Default::default(), w!("IME"), PCWSTR::null(), WS_POPUP | WS_DISABLED, 0, 0, 0, 0, Some(g.top.hwnd.0), None, None, None).unwrap(); }
+        let mut v = vec![];
+        for i in 0..8 {
+            if i % 3 == 2 { g.slim(); }
+            g.show(Layer::Top(None)).unwrap();
+            v.push(style(g.top.hwnd.0) as u32 & WS_EX_TOPMOST.0 != 0);
+            pump();
+            g.hide().unwrap();
+        }
+        assert!(v.iter().all(|x| *x), "{v:?}");
+    }
+    /// 真的跨屏换画布：cargo test live_cover -- --ignored
+    #[test] #[ignore]
+    fn live_cover() {
+        unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
+        unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), lpszClassName: crate::GLASS_CLASS, ..Default::default() }); }
+        let g = Gpu::new(HWND::default()).unwrap();
+        let one = g.face.borrow().area;
+        let n = |a: RECT| RECT { left: a.left + 50, top: a.top + 50, right: a.right - 50, bottom: a.bottom - 50 };
+        g.cover(n(one)).unwrap();
+        assert!(!g.loose.get() && g.face.borrow().area == one);
+        // 假装画布原来在别处：换过去、挂上、接着提交都不出错
+        for _ in 0..30 {
+            g.face.borrow_mut().area = RECT { left: one.left - 640, top: one.top, right: one.left, bottom: one.top + 480 };
+            g.need.set(RECT::default());
+            g.cover(n(one)).unwrap();
+            assert!(g.loose.get() && g.face.borrow().area == one);
+            for _ in 0..3 { g.clear(); g.present().unwrap(); assert!(!g.loose.get()); }
+        }
+    }
     #[test]
     fn sifts_repeats() {
         let f = Fx { cur: (7, Cmd::Min(7, S).kind()), ..Fx::new(channel().1) };
@@ -3019,7 +3880,6 @@ mod tests {
     fn hidden_canvas_leaves_app_windows() {
         let make = |ex| unsafe { CreateWindowExW(ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
         let (app, canvas) = (make(WINDOW_EX_STYLE(0)), make(WS_EX_TOPMOST));
-        let topmost = |h| style(h) as u32 & WS_EX_TOPMOST.0 != 0;
         assert!(topmost(canvas));
         park(canvas);
         let (mut h, mut below) = (app, false);
@@ -3028,6 +3888,238 @@ mod tests {
         unsafe { let _ = DestroyWindow(canvas); let _ = DestroyWindow(app); }
         assert!(below, "画布还排在应用窗口前面");
         assert_eq!(flags, (false, false, false));
+    }
+    /// 完全不依赖硬件 GPU 或真实窗口句柄的纯层级决策、冲突拦截与拖动缓存校验测试
+    #[test]
+    fn layer_decisions_and_drag_above_rules() {
+        let (app, mid, top_w, above, intr) = (HWND(11 as _), HWND(22 as _), HWND(33 as _), HWND(44 as _), HWND(55 as _));
+
+        // 1. 冲突拦截：完整覆盖普通层、垫在置顶窗口后与绝对置顶的全部布尔组合
+        assert_eq!(wait_canvas_action(Layer::Mid(app), true, true), WaitAction::Skip);
+        assert_eq!(wait_canvas_action(Layer::Mid(app), true, false), WaitAction::Skip);
+        assert_eq!(wait_canvas_action(Layer::Mid(app), false, true), WaitAction::HideTopFirst);
+        assert_eq!(wait_canvas_action(Layer::Mid(app), false, false), WaitAction::Proceed);
+        assert_eq!(wait_canvas_action(Layer::Top(Some(top_w)), true, true), WaitAction::Skip);
+        assert_eq!(wait_canvas_action(Layer::Top(Some(top_w)), true, false), WaitAction::Skip);
+        assert_eq!(wait_canvas_action(Layer::Top(Some(top_w)), false, true), WaitAction::HideTopFirst);
+        assert_eq!(wait_canvas_action(Layer::Top(Some(top_w)), false, false), WaitAction::Proceed);
+        for (has_flights, showing_top) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(wait_canvas_action(Layer::Top(None), has_flights, showing_top), WaitAction::Proceed);
+        }
+        // SetWindowPos 错误分流：严格区分 UIPI 权限拒绝、目标句柄失效与图形致命错误
+        assert!(is_uipi_denied(&windows::core::Error::from(E_ACCESSDENIED)));
+        assert!(!is_uipi_denied(&windows::core::Error::from(E_FAIL)));
+        assert!(is_target_invalid(&windows::core::Error::from(ERROR_INVALID_WINDOW_HANDLE)));
+        assert!(!is_target_invalid(&windows::core::Error::from(E_ACCESSDENIED)));
+        assert!(!is_target_invalid(&windows::core::Error::empty()));
+
+        // 1b. Flight::drop / leave_host 仅撤掉自己接管的真实离屏替身实例，不误伤同一应用的下一轮新替身
+        {
+            let _lock = z_test_lock();
+            let mk = || unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), PCWSTR::null(), WS_POPUP, -30000, -30000, 4, 4, None, None, None, None) }.unwrap();
+            let (win_h, old_h, new_h) = (mk(), mk(), mk());
+            let (win_id, old_host, new_host) = (win_h.0 as isize, old_h.0 as isize, new_h.0 as isize);
+            {
+                let mut v = STAND.lock().unwrap();
+                v.push(Stand { win: win_id, host: old_host, thumb: 0, b: W, flat: false, at: Instant::now(), done: false });
+                v.push(Stand { win: win_id, host: new_host, thumb: 0, b: W, flat: false, at: Instant::now(), done: false });
+            }
+            {
+                let mut f = Flight::new(win_h, Cap::blank(old_h), W, S, 0.0, false);
+                f.stand = Some((old_host, 0));
+            }
+            {
+                let mut v = STAND.lock().unwrap();
+                assert!(v.iter().find(|s| s.host == old_host).unwrap().done);
+                assert!(!v.iter().find(|s| s.host == new_host).unwrap().done);
+                v.retain(|s| s.win != win_id);
+            }
+            unsafe { for h in [win_h, old_h, new_h] { let _ = DestroyWindow(h); } }
+        }
+
+        // 2. 缓存键与自身句柄归一化
+        assert_eq!(Gpu::normalize_layer(Layer::Mid(mid), Some(mid)), Layer::Mid(HWND_TOP));
+        assert_eq!(Gpu::normalize_layer(Layer::Mid(app), Some(mid)), Layer::Mid(app));
+        assert_eq!(Gpu::cache_key(Layer::Mid(HWND_TOP)), (false, 0));
+        assert_eq!(Gpu::cache_key(Layer::Top(None)), (true, HWND_TOPMOST.0 as isize));
+
+        // 3. drag_above_with 前驱解析
+        let top_only = |w: HWND| w == top_w;
+        // top_w -> mid -> app：跳过 mid 后遇到置顶窗口，退回 HWND_TOP
+        let chain1 = |w: HWND| if w == app { Some(mid) } else if w == mid { Some(top_w) } else { None };
+        assert_eq!(drag_above_with(app, Some(mid), chain1, top_only), HWND_TOP);
+        // above -> mid -> app：跳过 mid 命中普通窗口 above
+        let chain2 = |w: HWND| if w == app { Some(mid) } else if w == mid { Some(above) } else { None };
+        assert_eq!(drag_above_with(app, Some(mid), chain2, top_only), above);
+        // above 中途升为置顶：立即退回 HWND_TOP
+        assert_eq!(drag_above_with(app, Some(mid), chain2, |w| w == top_w || w == above), HWND_TOP);
+        // intr 插入 mid 与 app 之间：返回 intr
+        let chain3 = |w: HWND| if w == app { Some(intr) } else if w == intr { Some(mid) } else { None };
+        assert_eq!(drag_above_with(app, Some(mid), chain3, top_only), intr);
+        // 前驱链表为空：返回 HWND_TOP
+        assert_eq!(drag_above_with(app, Some(mid), |_| None, top_only), HWND_TOP);
+
+        // 4. 拖动缓存校验：相同 above 缓存键下，[above -> mid -> app] 命中，但重排成 [above -> app -> mid] 必须失效
+        assert!(Gpu::drag_cache_valid(true, false, above.0 as isize, above, Some(mid), Some(mid)));
+        assert!(!Gpu::drag_cache_valid(true, false, above.0 as isize, above, Some(above), Some(mid)));
+        assert!(!Gpu::drag_cache_valid(true, false, 0, HWND_TOP, Some(top_w), Some(mid)));
+        assert!(!Gpu::drag_cache_valid(false, false, above.0 as isize, above, Some(mid), Some(mid)));
+        assert!(!Gpu::drag_cache_valid(true, true, above.0 as isize, above, Some(mid), Some(mid)));
+    }
+    /// 模拟 vanish / drag 把画布放进普通层后又切回置顶播动画，再按 Win+D 恢复：
+    /// 两个阶段的窗口句柄必须隔离，应用窗口照旧排在普通层，绝不会被带成置顶；
+    /// 刚建好的置顶画布切到 HWND_TOP（果冻拖动最前窗口）时也必须落在普通层；
+    /// 普通层遇到失效或已置顶的目标句柄必须返回 Err，不能静默升为置顶
+    #[test]
+    fn gpu_top_and_mid_stages_stay_isolated() {
+        let _lock = z_test_lock();
+        unsafe {
+            unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), lpszClassName: crate::GLASS_CLASS, ..Default::default() });
+            // 该测试仅验证双阶段画布的 Z 序隔离与交换链清理，不依赖 WGC 捕获会话（无头 CI 环境不可创建 WGC）
+            let g = Gpu::new_with_studio(HWND::default(), false).expect("Gpu::new_with_studio 应能在当前桌面环境初始化");
+            let make = |ex| CreateWindowExW(ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), PCWSTR::null(), WS_POPUP, -30000, -30000, 10, 10, None, None, None, None).unwrap();
+            let (app1, app2, pinned) = (make(WINDOW_EX_STYLE(0)), make(WINDOW_EX_STYLE(0)), make(WS_EX_TOPMOST));
+            let swp = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            SetWindowPos(app1, Some(HWND_TOP), 0, 0, 0, 0, swp).unwrap();
+            SetWindowPos(app2, Some(app1), 0, 0, 0, 0, swp).unwrap();
+            SetWindowPos(pinned, Some(HWND_TOPMOST), 0, 0, 0, 0, swp).unwrap();
+
+            // 1. 刚建好就 drag 最前窗口（HWND_TOP）：必须切到普通层画布，不能带着 WS_EX_TOPMOST 压住顶栏和 Dock
+            assert_eq!(below_layer(app1), Layer::Mid(app1));
+            assert_eq!(below_layer(pinned), Layer::Top(Some(pinned)));
+            assert_eq!(Gpu::normalize_layer(Layer::Top(Some(app1)), None), Layer::Top(Some(app1)));
+            assert_eq!(Gpu::normalize_layer(Layer::Top(Some(pinned)), None), Layer::Top(Some(pinned)));
+            // 1a. 相对置顶（Layer::Top(Some(h))）在目标取消置顶或为普通窗口时必须拒绝并隐藏画布，绝不升级为绝对 HWND_TOPMOST
+            assert!(matches!(g.place(Layer::Top(Some(app1))), Err(PlaceErr::TargetGone)));
+            assert!(!g.up.get() && !IsWindowVisible(g.top.hwnd.0).as_bool());
+            g.place(Layer::Top(Some(pinned))).unwrap();
+            assert!(g.up.get() && g.on_top.get() && topmost(g.top.hwnd.0) && IsWindowVisible(g.top.hwnd.0).as_bool());
+            SetWindowPos(pinned, Some(HWND_NOTOPMOST), 0, 0, 0, 0, swp).unwrap();
+            assert!(!topmost(pinned));
+            assert!(matches!(g.place(Layer::Top(Some(pinned))), Err(PlaceErr::TargetGone)));
+            assert!(!g.up.get() && topmost(g.top.hwnd.0) && !IsWindowVisible(g.top.hwnd.0).as_bool());
+            SetWindowPos(pinned, Some(HWND_TOPMOST), 0, 0, 0, 0, swp).unwrap();
+            assert!(topmost(pinned));
+            g.clear();
+            g.present().unwrap();
+            g.place_drag(app1, HWND_TOP).unwrap();
+            let mid_hwnd = g.mid_hwnd().expect("普通层画布未建立");
+            assert_ne!(mid_hwnd, g.top.hwnd.0);
+            assert!(topmost(g.top.hwnd.0) && !IsWindowVisible(g.top.hwnd.0).as_bool());
+            assert!(!topmost(mid_hwnd) && IsWindowVisible(mid_hwnd).as_bool());
+
+            // 1b. 若系统把 app2 重排到 mid_hwnd 前面（[app1 -> app2 -> mid_hwnd]，above 缓存键仍为 app1），
+            // place_drag 必须因实际相邻关系失效而重排回 [app1 -> mid_hwnd -> app2]
+            g.place_drag(app2, app1).unwrap();
+            assert_eq!(GetWindow(app2, GW_HWNDPREV).unwrap(), mid_hwnd);
+            SetWindowPos(app2, Some(app1), 0, 0, 0, 0, swp).unwrap();
+            SetWindowPos(mid_hwnd, Some(app2), 0, 0, 0, 0, swp).unwrap();
+            assert_eq!(drag_above(app2, Some(mid_hwnd)), app1);
+            g.place_drag(app2, app1).unwrap();
+            assert_eq!(GetWindow(app2, GW_HWNDPREV).unwrap(), mid_hwnd);
+
+            // 1c. 若上方恰好存在 UIPI/高权限普通窗口，place_drag 必须如实返回 PlaceErr::UipiDenied 并藏起普通层画布，
+            // 绝不能越过该窗口或升格为置顶；若上方是同权限窗口/到顶则正常定位且保持非置顶
+            let above_top = drag_above(app1, Some(mid_hwnd));
+            match g.place_drag(app1, above_top) {
+                Ok(()) => assert!(!topmost(mid_hwnd) && IsWindowVisible(mid_hwnd).as_bool()),
+                Err(PlaceErr::UipiDenied) => {
+                    assert!(!topmost(mid_hwnd) && !IsWindowVisible(mid_hwnd).as_bool());
+                }
+                Err(e) => panic!("place_drag 返回非预期错误: {e:?}"),
+            }
+
+            // 2. 模拟 vanish(Layer::Mid(app1))：普通层画布紧贴在 app1 后面、app2 前面
+            SetWindowPos(app1, Some(HWND_TOP), 0, 0, 0, 0, swp).unwrap();
+            SetWindowPos(app2, Some(app1), 0, 0, 0, 0, swp).unwrap();
+            g.place(Layer::Mid(app1)).unwrap();
+            let recorded_prev = GetWindow(app2, GW_HWNDPREV).unwrap();
+            assert_eq!(recorded_prev, mid_hwnd);
+            assert!(!topmost(recorded_prev));
+
+            // 3. 切回置顶播 Win+D 收起/恢复动画：置顶画布上屏，普通层画布沉底且保持非置顶
+            g.show(Layer::Top(None)).unwrap();
+            assert!(topmost(g.top.hwnd.0) && IsWindowVisible(g.top.hwnd.0).as_bool());
+            assert!(!topmost(mid_hwnd) && !IsWindowVisible(mid_hwnd).as_bool());
+
+            // 4. 模拟 Win+D 恢复：系统按当时记下的前驱句柄（recorded_prev）放回 app2，SetWindowPos 必须成功且 app2 不变置顶
+            SetWindowPos(app2, Some(recorded_prev), 0, 0, 0, 0, swp).unwrap();
+            assert!(!topmost(app2), "app2 被普通层画布切置顶带偏了");
+
+            // 5. 普通层收到已置顶目标或已销毁目标必须返回 PlaceErr::TargetGone，不静默切置顶、也不污染缓存状态
+            assert!(matches!(g.place(Layer::Mid(pinned)), Err(PlaceErr::TargetGone)));
+            assert!(g.on_top.get());
+            let dead = make(WINDOW_EX_STYLE(0));
+            let _ = DestroyWindow(dead);
+            assert!(matches!(g.place(Layer::Mid(dead)), Err(PlaceErr::TargetGone)));
+            assert!(matches!(g.place_drag(dead, HWND_TOP), Err(PlaceErr::TargetGone)));
+            assert!(g.on_top.get() && g.up.get());
+
+            // 6. hide() 后两块画布都隐藏，且各自保持层级不变；已隐藏状态下相对置顶收到失效句柄不得把画布升为置顶显示
+            g.hide().unwrap();
+            assert!(topmost(g.top.hwnd.0) && !IsWindowVisible(g.top.hwnd.0).as_bool());
+            assert!(!topmost(mid_hwnd) && !IsWindowVisible(mid_hwnd).as_bool());
+            assert!(!g.dirty.get() && g.whole.get() && g.last.get().is_none());
+            assert!(matches!(g.place(Layer::Top(Some(dead))), Err(PlaceErr::TargetGone)));
+            assert!(g.on_top.get() && !g.up.get() && topmost(g.top.hwnd.0) && !IsWindowVisible(g.top.hwnd.0).as_bool());
+
+            // 7. 模拟已向共享交换链提交画面后定位失败（如拖动首帧或中途遇 UIPI 拒绝，up == false 但 dirty == true）：
+            // hide() 仍必须透明清屏并重置脏矩形状态，随后复用同一 Gpu 启动置顶动画不残留旧画面状态
+            let sample = RECT { left: 0, top: 0, right: 24, bottom: 24 };
+            // 7a. 首帧未上屏（up 原本就是 false）即失败
+            g.clear();
+            g.drawn.set(Some(sample));
+            g.present().unwrap();
+            assert!(g.dirty.get() && !g.up.get() && !g.whole.get() && g.last.get() == Some(sample));
+            assert!(g.place_drag(app1, dead).is_err());
+            assert!(!g.up.get() && g.dirty.get());
+            g.hide().unwrap();
+            assert!(!g.dirty.get() && g.whole.get() && g.last.get().is_none() && g.drawn.get().is_none());
+            // 7b. 中途定位失败（show 将 up 置 false 但交换链仍有脏帧）后 hide 再复用同一 Gpu 切置顶
+            g.place_drag(app2, app1).unwrap();
+            g.clear();
+            g.drawn.set(Some(sample));
+            g.present().unwrap();
+            assert!(g.up.get() && !g.on_top.get() && g.dirty.get());
+            assert!(g.place_drag(app2, dead).is_err());
+            assert!(!g.up.get() && g.dirty.get() && !IsWindowVisible(mid_hwnd).as_bool());
+            g.hide().unwrap();
+            assert!(!g.dirty.get() && g.whole.get() && g.last.get().is_none() && g.drawn.get().is_none());
+            g.show(Layer::Top(None)).unwrap();
+            assert!(g.up.get() && g.on_top.get() && !g.dirty.get() && topmost(g.top.hwnd.0) && IsWindowVisible(g.top.hwnd.0).as_bool());
+            g.hide().unwrap();
+
+            // 8. 空闲缩容 slim()、扩容 cover() 与 dirty && loose 下直接 hide() 均须正确重绑并保持句柄隔离
+            g.place_drag(app2, app1).unwrap();
+            g.hide().unwrap();
+            g.slim();
+            let slim_area = g.face.borrow().area;
+            assert_eq!((slim_area.right - slim_area.left, slim_area.bottom - slim_area.top), (16, 16));
+            assert!(!g.dirty.get() && !g.loose.get() && g.whole.get());
+            assert!(topmost(g.top.hwnd.0) && !topmost(mid_hwnd));
+            let mon = home(app1);
+            g.cover(mon).unwrap();
+            assert!(g.loose.get() && g.face.borrow().area == mon);
+            g.clear();
+            g.present().unwrap();
+            assert!(!g.loose.get());
+            g.show(Layer::Top(None)).unwrap();
+            assert!(topmost(g.top.hwnd.0) && IsWindowVisible(g.top.hwnd.0).as_bool() && !topmost(mid_hwnd) && !IsWindowVisible(mid_hwnd).as_bool());
+            g.hide().unwrap();
+            // 8b. dirty == true && loose == true 时直接 hide()：必须把清屏后的新 Face 挂上并清零 loose/dirty
+            g.slim();
+            g.clear();
+            g.drawn.set(Some(sample));
+            g.present().unwrap();
+            assert!(g.dirty.get() && !g.up.get());
+            g.cover(mon).unwrap();
+            assert!(g.dirty.get() && g.loose.get());
+            g.hide().unwrap();
+            assert!(!g.dirty.get() && !g.loose.get() && g.whole.get() && g.last.get().is_none());
+
+            for w in [app1, app2, pinned] { let _ = DestroyWindow(w); }
+        }
     }
     #[test]
     fn hold_decisions() {

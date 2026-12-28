@@ -1050,15 +1050,71 @@ impl Surface {
     pub fn follow(&self) {
         if !self.deep.get() || !self.shown.get() { return; }
         unsafe {
+            let is_top = |w: HWND| GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            // 若内容层或玻璃层意外带上置顶，先强制退回普通层，避免 desk==None 提前返回或 HWND_TOP 留住置顶
+            let mut demoted = false;
+            for w in self.under().into_iter().chain([self.hwnd]) {
+                if is_top(w) {
+                    let _ = SetWindowPos(w, Some(HWND_NOTOPMOST), 0, 0, 0, 0, f);
+                    demoted = true;
+                }
+            }
             let (mut h, mut desk) = (self.hwnd, None);
             while let Ok(p) = GetWindow(h, GW_HWNDPREV) {
                 if IsWindowVisible(p).as_bool() && matches!(crate::tasks::class_of(p).as_str(), "Progman" | "WorkerW") { desk = Some(p); }
                 h = p;
             }
-            let Some(d) = desk else { return };
-            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            let _ = SetWindowPos(self.hwnd, Some(GetWindow(d, GW_HWNDPREV).unwrap_or(HWND_TOP)), 0, 0, 0, 0, f);
-            if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
+            let Some(d) = desk else {
+                if demoted { self.raise(); }
+                return;
+            };
+            let Some(after) = (IsWindowVisible(d).as_bool()).then(|| follow_after(prev_window_checked(d), is_top)).flatten() else {
+                self.raise();
+                return;
+            };
+            let ok = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, f).is_ok();
+            // 定位失败或极窄竞态下意外带入置顶：先清除置顶，仅在确认桌面仍可见且居普通层最前（无非置顶前驱且查询未出错）时放到 HWND_TOP；
+            // 查询异常或无法确认安全位置时退回底部（self.raise），绝不把桌面插件盖到普通应用前面
+            if !ok || is_top(self.hwnd) {
+                if is_top(self.hwnd) {
+                    let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, f);
+                }
+                let desk_at_top = IsWindowVisible(d).as_bool()
+                    && follow_after(prev_window_checked(d), is_top) == Some(HWND_TOP);
+                // 提交 HWND_TOP 后再核实 self.hwnd 与桌面 d 之间没有插进可见普通应用窗口（跳过自身伴随玻璃层与不可见辅助窗）
+                let still_above_desk = || {
+                    let under = self.under();
+                    let mut cur = GetWindow(d, GW_HWNDPREV).ok();
+                    for _ in 0..64 {
+                        let Some(w) = cur else { return false };
+                        if w == self.hwnd { return true; }
+                        if under != Some(w)
+                            && !is_top(w)
+                            && IsWindowVisible(w).as_bool()
+                            && crate::tasks::cloaked(w) == 0
+                        {
+                            return false;
+                        }
+                        cur = GetWindow(w, GW_HWNDPREV).ok();
+                    }
+                    false
+                };
+                let recovered = desk_at_top
+                    && SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, f).is_ok()
+                    && !is_top(self.hwnd)
+                    && still_above_desk();
+                if !recovered {
+                    self.raise();
+                    return;
+                }
+            }
+            if !is_top(self.hwnd) {
+                if let Some(g) = self.under() {
+                    if is_top(g) { let _ = SetWindowPos(g, Some(HWND_NOTOPMOST), 0, 0, 0, 0, f); }
+                    let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f);
+                }
+            }
         }
     }
     /// 提到同层最前，玻璃紧跟在内容后面
@@ -1785,6 +1841,29 @@ pub fn lay(px: &mut [u8], (w, h): (i32, i32), (x, y, n): (i32, i32, i32), size: 
 #[allow(dead_code)]
 pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
 
+/// 区分「正常到顶（无前驱）」与「Win32 查询失败（如桌面窗口正在重建或句柄失效）」
+unsafe fn prev_window_checked(h: HWND) -> Result<Option<HWND>> {
+    SetLastError(WIN32_ERROR(0));
+    match GetWindow(h, GW_HWNDPREV) {
+        Ok(p) if !p.0.is_null() => Ok(Some(p)),
+        Ok(_) => Ok(None),
+        Err(e) if e.code().0 == 0 => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// 根据桌面窗口 `d` 的前驱查询结果决定桌面层插件的插入位置：
+/// - 查询成功且前驱非置顶：插在该前驱之后
+/// - 查询成功且前驱置顶，或确认正常到顶：允许放到普通层 `HWND_TOP`
+/// - 查询异常：返回 `None`，由调用方安全沉回 `HWND_BOTTOM`
+fn follow_after(prev: Result<Option<HWND>>, is_top: impl Fn(HWND) -> bool) -> Option<HWND> {
+    match prev {
+        Ok(Some(p)) if !is_top(p) => Some(p),
+        Ok(Some(_)) | Ok(None) => Some(HWND_TOP),
+        Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1984,5 +2063,52 @@ mod tests {
         let orig = pm;
         premultiply_if_straight(&mut pm);
         assert_eq!(pm, orig);
+    }
+
+    #[test]
+    fn deep_surface_follow_demotes_accidental_topmost() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: crate::GLASS_CLASS, ..Default::default() });
+            let g = Gfx::new(0).expect("gfx");
+            let mut s = Surface::new(&g, crate::GLASS_CLASS, false, 1.0).expect("surface");
+            // 直接挂接真实伴随玻璃窗口，消除对系统透明效果注册表偏好的依赖，确保 s.under() 去置顶路径稳定覆盖
+            if s.under().is_none() {
+                let under_hwnd = glass_window(hi).expect("伴随玻璃窗口创建失败");
+                s.acrylic = Some(Acrylic { hwnd: under_hwnd, last: RefCell::new((vec![], 255)), lifted: Default::default() });
+            }
+            s.place(-24000, -24000, 16, 16);
+            s.sink();
+            s.show(true);
+            let under = s.under().expect("伴随玻璃层窗口应存在");
+            let is_top = |w: HWND| GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            // 人为模拟竞态把内容层和玻璃层都带进了置顶层
+            SetWindowPos(s.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, f).unwrap();
+            SetWindowPos(under, Some(HWND_TOPMOST), 0, 0, 0, 0, f).unwrap();
+            assert!(is_top(s.hwnd) && is_top(under));
+            s.follow();
+            assert!(!is_top(s.hwnd), "deep 内容层 follow() 后仍残留 WS_EX_TOPMOST");
+            assert!(!is_top(under), "deep 玻璃层 follow() 后仍残留 WS_EX_TOPMOST");
+            s.show(false);
+        }
+    }
+
+    #[test]
+    fn follow_after_distinguishes_top_from_query_error() {
+        let (normal, top_w) = (HWND(101 as _), HWND(202 as _));
+        let is_top = |w: HWND| w == top_w;
+        assert_eq!(follow_after(Ok(Some(normal)), is_top), Some(normal));
+        assert_eq!(follow_after(Ok(Some(top_w)), is_top), Some(HWND_TOP));
+        assert_eq!(follow_after(Ok(None), is_top), Some(HWND_TOP));
+        assert_eq!(follow_after(Err(windows::core::Error::from(ERROR_INVALID_WINDOW_HANDLE)), is_top), None);
+        // 真实已销毁句柄：prev_window_checked 必须返回 Err，不能误判成「已到顶」
+        unsafe {
+            let dead = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), PCWSTR::null(), WS_POPUP, -30000, -30000, 4, 4, None, None, None, None).unwrap();
+            let _ = DestroyWindow(dead);
+            assert!(prev_window_checked(dead).is_err());
+        }
     }
 }

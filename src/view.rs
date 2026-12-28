@@ -117,6 +117,13 @@ pub fn work_of(m: isize) -> Option<RECT> {
     unsafe { GetMonitorInfoW(HMONITOR(m as _), &mut i) }.as_bool().then_some(i.rcWork)
 }
 
+/// 整块屏，和去掉任务栏、顶栏占位之后的部分
+pub fn area_of(m: isize) -> Option<(RECT, RECT)> {
+    let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(HMONITOR(m as _), &mut i) }.as_bool().then_some((i.rcMonitor, i.rcWork))
+}
+pub fn mon_at(x: i32, y: i32) -> isize { unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }.0 as isize }
+
 /// 主位放在哪块屏：设置里指定的，没接上时用系统主屏
 pub fn pick_home(all: &[Info], want: &str) -> usize {
     all.iter().position(|i| !want.is_empty() && i.id == want).or_else(|| all.iter().position(|i| i.primary)).unwrap_or(0)

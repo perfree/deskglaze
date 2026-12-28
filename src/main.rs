@@ -28,6 +28,7 @@ mod fx;
 mod gear;
 mod glance;
 mod gfx;
+mod hang;
 mod glide;
 mod helper;
 mod iconset;
@@ -424,6 +425,12 @@ pub fn watch_windows(genie: bool, wobble: bool) {
     if genie { if let Some(c) = APP_CTL.get() { fx::eye(HWND(*c as _)); } } else { fx::blind(); }
 }
 static APP_CTL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+
+/// 向主线程投递一次异步白边遮缝补刷通知（不依赖神奇效果是否开启），返回是否投递成功
+pub fn notify_seam() -> bool {
+    let Some(&ctl) = APP_CTL.get() else { return false };
+    unsafe { PostMessageW(Some(HWND(ctl as _)), WM_NOTE, WPARAM(NOTE_SEAM), LPARAM(0)).is_ok() }
+}
 
 fn find_ctl() -> Option<HWND> {
     unsafe { FindWindowW(CTL_CLASS, w!("main")).ok().filter(|h| !h.0.is_null()) }

@@ -1502,12 +1502,33 @@ pub fn shoot(h: isize) {
     });
     let _ = tx.send(h);
 }
-/// 同步抓一帧并写入缓存（无动画最小化前调用，避免后台线程与最小化竞态）
-pub fn capture_now(h: isize) -> bool {
+/// 正在为哪些窗口留最后一帧
+static LAST_LOOK: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+/// 留最后一帧最多等多久，等不到就直接收起
+const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+/// 先留一帧预览再最小化。抓帧要等那个窗口自己画，它没响应就一直等下去，所以全在后台做，界面不等
+pub fn minimize_shot(h: isize) {
+    if !shots_enabled() { return minimize(h); }
+    {
+        let mut v = LAST_LOOK.lock().unwrap();
+        // 上一次还卡在它那里，别再搭进去一个线程
+        if v.contains(&h) { drop(v); return minimize(h); }
+        v.push(h);
+    }
+    let done = |h: isize| LAST_LOOK.lock().unwrap().retain(|x| *x != h);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let new = || std::thread::Builder::new().stack_size(512 * 1024);
+    if new().spawn(move || { capture_now(h); done(h); let _ = tx.send(()); }).is_err() { done(h); return minimize(h); }
+    if new().spawn(move || { let _ = rx.recv_timeout(LOOK_WAIT); minimize(h); }).is_err() { minimize(h); }
+}
+/// 抓一帧并写入缓存。要等那个窗口自己画，不能在界面线程上调用
+fn capture_now(h: isize) -> bool {
     if !shots_enabled() { return false; }
     let w = hw(h);
     if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) { return false; }
     let Some(s) = snapshot(h) else { return false };
+    // 等的时候已经收起了，抓到的多半不是原来的样子
+    if unsafe { IsIconic(w) }.as_bool() { return false; }
     let mut g = SHOTS.lock().unwrap();
     if !shots_enabled() { return false; }
     g.get_or_insert_with(HashMap::new).insert(h, s);
@@ -2059,6 +2080,31 @@ mod tests {
         std::fs::write(&cache, b"stale-when-none").unwrap();
         save_shots_to(&cache);
         assert!(!cache.exists(), "SHOTS 为 None 时 save_shots 也应删掉残留旧文件");
+
+        // 窗口没响应时：照样马上返回，不卡住调用的一方；抓帧卡着的时候再来一次也一样
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t = std::thread::spawn(move || unsafe {
+                let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("DeskGlazeShotPrivacyFixture"), w!("deskglaze shot stuck fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 320, 240, None, None, None, None).unwrap();
+                tx.send(h.0 as isize).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                let mut m = MSG::default();
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                while std::time::Instant::now() < end && !IsIconic(h).as_bool() {
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let ok = IsIconic(h).as_bool();
+                let _ = DestroyWindow(h);
+                ok
+            });
+            let stuck = rx.recv().unwrap();
+            let at = std::time::Instant::now();
+            minimize_shot(stuck);
+            minimize_shot(stuck);
+            assert!(at.elapsed().as_millis() < 100, "{:?}", at.elapsed());
+            assert!(t.join().unwrap(), "恢复响应后要收起来");
+        }
 
         // 5. 运行中由开转关：清空内存缓存且退出不再写盘
         assert!(capture_now(id));

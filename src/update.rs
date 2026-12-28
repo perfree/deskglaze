@@ -39,10 +39,12 @@ pub const NOTE_SEE: u32 = u32::MAX - 1;
 pub const NOTE_HELP: u32 = u32::MAX - 3;
 /// 装着的插件有更新
 pub const NOTE_PLUGS: u32 = u32::MAX - 4;
+/// 液态玻璃崩溃过，已经关掉
+pub const NOTE_LENS: u32 = u32::MAX - 5;
 /// 多久在后台看一次插件目录（秒）
 const PLUGS_EVERY: u64 = 6 * 3600;
 /// 是不是我们自己的横幅
-pub fn own_note(id: u32) -> bool { matches!(id, NOTE_GET | NOTE_SEE | NOTE_HELP | NOTE_PLUGS) }
+pub fn own_note(id: u32) -> bool { matches!(id, NOTE_GET | NOTE_SEE | NOTE_HELP | NOTE_PLUGS | NOTE_LENS) }
 /// 助手的提醒：每天最多一次，同一个助手版本一共提醒几天
 const HELP_DAYS: u32 = 3;
 /// 这个版本自带的其他文件。磁盘上的与它一字不差（主人没改过）才会随更新替换
@@ -754,6 +756,7 @@ impl App {
         }
         self.open_prefs();
         if id == NOTE_PLUGS { return self.in_prefs(|a| { a.setting(Act::Tab(crate::settings::PLUG)); a.setting(Act::PlugKind(store::UP.into())); }); }
+        if id == NOTE_LENS { return self.in_prefs(|a| a.setting(Act::Tab(crate::settings::GLASS))); }
         self.in_prefs(|a| a.setting(Act::Tab(crate::settings::UPDATE)));
         if id == NOTE_GET { self.update_do(1, true); }
     }

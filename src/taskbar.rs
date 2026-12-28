@@ -279,17 +279,21 @@ fn watch(main: HWND) {
     }
 }
 
-/// 主进程的某个窗口是否还在处理消息；没有这个窗口也算正常
-pub(crate) fn alive(pid: u32, class: PCWSTR) -> bool {
+fn window_of(pid: u32, class: PCWSTR) -> Option<HWND> {
     let mut after: Option<HWND> = None;
     for _ in 0..64 {
-        let Ok(h) = (unsafe { FindWindowExW(None, after, class, None) }) else { return true };
-        if h.0.is_null() { return true; }
-        if pid_of(h) == pid { return unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK, 2000, None) }.0 != 0; }
+        let h = unsafe { FindWindowExW(None, after, class, None) }.ok().filter(|h| !h.0.is_null())?;
+        if pid_of(h) == pid { return Some(h); }
         after = Some(h);
     }
-    true
+    None
 }
+/// 主进程的某个窗口是否还在处理消息；没有这个窗口也算正常
+pub(crate) fn alive(pid: u32, class: PCWSTR) -> bool {
+    window_of(pid, class).is_none_or(|h| unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK, 2000, None) }.0 != 0)
+}
+/// 退出码是不是系统给的异常代码：崩溃了，不是自己退出，也不是被结束
+pub(crate) fn crashed(code: u32) -> bool { code >= 0xC000_0000 }
 
 /// 卡死后由守护进程重新启动的
 pub const AGAIN: &str = "--recovered";
@@ -310,8 +314,15 @@ pub fn watchdog(pid: u32, recovered: bool) {
             // 按次数而不是时长判断，睡眠期间不会误计
             while WaitForSingleObject(h, 10_000) == WAIT_TIMEOUT {
                 tray = if alive(pid, w!("Shell_TrayWnd")) { 0 } else { tray + 1 };
+                let was = ui;
                 ui = if alive(pid, crate::CTL_CLASS) { 0 } else { ui + 1 };
-                if ui == 3 { crate::config::log("界面线程长时间没有回应"); }
+                if was >= 3 && ui == 0 { crate::config::log("界面线程恢复了回应"); }
+                // 趁它还卡着，记下停在哪里
+                if ui == 3 {
+                    crate::config::log("界面线程长时间没有回应");
+                    if let Some(w) = window_of(pid, crate::CTL_CLASS) { crate::hang::note(pid, w, "界面"); }
+                }
+                if tray == 2 { if let Some(w) = window_of(pid, w!("Shell_TrayWnd")) { crate::hang::note(pid, w, "托盘"); } }
                 if stuck(tray, ui) {
                     // 停在断点上的不算卡死
                     let mut debug = windows::core::BOOL(0);
@@ -323,6 +334,12 @@ pub fn watchdog(pid: u32, recovered: bool) {
                     revive &= WaitForSingleObject(h, 5000) == WAIT_OBJECT_0;
                     break;
                 }
+            }
+            // 液态玻璃崩的：下次启动会先关掉它，可以放心再开
+            let mut code = 0;
+            if GetExitCodeProcess(h, &mut code).is_ok() && crashed(code) {
+                crate::config::log(&format!("主进程崩溃，退出码 {code:08X}"));
+                revive |= crate::lens::fell();
             }
             let _ = CloseHandle(h);
         }

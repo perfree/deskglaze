@@ -1977,7 +1977,7 @@ pub fn run() {
             "pull" => {
                 let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                 let mut q = None;
-                with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(&|a| match a { popup::Act::WinMove => n[0] == 0, popup::Act::WinSize(e) => *e as i32 == n[0], _ => false }) { q = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h.min(6.0) / 2.0) * a.scale) as i32)); } });
+                with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(&|a| match a { popup::Act::WinMove => n[0] == 0, popup::Act::WinSize(e) => *e as i32 == n[0], _ => false }) { q = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + if n[0] == 0 { r.h / 2.0 } else { r.h.min(6.0) / 2.0 }) * a.scale) as i32)); } });
                 let state = || { let mut s = String::new(); with(|a| if let Some(p) = &a.prefs { s = format!("位置 {},{} 大小 {}x{} 存 {:?} 最大化 {}", p.surf.x, p.surf.y, p.surf.w, p.surf.h, a.cfg.win, p.zoom); }); s };
                 let Some((h, x, y)) = q else { return say("没有这条边".into()) };
                 let was = state();
@@ -1985,6 +1985,14 @@ pub fn run() {
                 with(|a| if let Some(p) = &mut a.prefs { p.grab.0 -= n[1]; p.grab.1 -= n[2]; });
                 emit(Ev::Move(h, x, y)); emit(Ev::Up(h, 0, x, y)); pump(100);
                 say(format!("拖 {v}: {was} → {}", state()));
+            }
+            // 点开设置窗口里的第一个下拉菜单，看它出现在哪
+            "setdrop" => {
+                let mut q = None;
+                with(|a| if let Some(p) = &a.prefs { q = p.find(&|a| matches!(a, popup::Act::Drop(..))).map(|r| (p.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); });
+                let Some((h, x, y)) = q else { return say("这一页没有下拉菜单".into()) };
+                emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(200);
+                with(|a| say(format!("下拉菜单: 按钮在 {:?} 菜单在 {:?}", a.prefs.as_ref().map(|p| (p.surf.x + x, p.surf.y + y)), a.sub.as_ref().map(|p| (p.surf.x, p.surf.y, p.surf.w, p.surf.h)))));
             }
             // 按键送到设置窗口：keys:^F abc 等。↓↑⏎⎋⌫ 是方向键、回车、Esc、退格，^ 是 Ctrl+F
             "keys" => {
