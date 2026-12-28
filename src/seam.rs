@@ -80,16 +80,47 @@ fn front(mon: isize) -> Option<HWND> {
     None
 }
 
-struct Seam { mon: isize, low: bool, win: isize, hwnd: HWND, thumb: isize, at: RECT, from: RECT }
+struct Seam { mon: isize, low: bool, win: isize, hwnd: HWND, thumb: isize, at: RECT, from: RECT, fallback: bool }
 impl Drop for Seam {
     fn drop(&mut self) { unsafe { if self.thumb != 0 { let _ = DwmUnregisterThumbnail(self.thumb); } let _ = DestroyWindow(self.hwnd); } }
 }
+/// 尝试把置顶遮缝条放到首选置顶前驱 `first` 之后；若 `first` 因 UIPI 拒绝访问则沿置顶链向上找可用前驱，
+/// 仅全部不可达时回退到 `HWND_TOPMOST`。返回 `Ok(exact)`：`true` 表示落到首选位置，`false` 表示次优/兜底位置需后续重试。
+/// 若任意定位调用导致 `own` 掉出置顶层，立即报错而不原地升回置顶。
+fn place_topmost_with(
+    first: HWND,
+    own: HWND,
+    mut prev: impl FnMut(HWND) -> Option<HWND>,
+    mut is_top: impl FnMut(HWND) -> bool,
+    mut put: impl FnMut(HWND) -> Result<()>,
+) -> Result<bool> {
+    if first == HWND_TOPMOST {
+        put(HWND_TOPMOST)?;
+        if !is_top(own) { return Err(windows::core::Error::empty()); }
+        return Ok(true);
+    }
+    let mut cur = first;
+    for _ in 0..32 {
+        if cur == HWND_TOPMOST { break; }
+        if cur != own && put(cur).is_ok() {
+            if !is_top(own) { return Err(windows::core::Error::empty()); }
+            return Ok(cur == first);
+        }
+        let Some(p) = prev(cur).filter(|p| is_top(*p)) else { break };
+        cur = p;
+    }
+    put(HWND_TOPMOST)?;
+    if !is_top(own) { return Err(windows::core::Error::empty()); }
+    Ok(false)
+}
+
 impl Seam {
-    fn new(mon: isize, low: bool, win: HWND) -> Result<Seam> {
+    fn new(mon: isize, low: bool, win: HWND, top: bool) -> Result<Seam> {
         unsafe {
-            let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+            let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+            if top { ex |= WS_EX_TOPMOST; }
             let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 1, 1, None, None, None, None)?;
-            let mut s = Seam { mon, low, win: win.0 as isize, hwnd, thumb: 0, at: RECT::default(), from: RECT::default() };
+            let mut s = Seam { mon, low, win: win.0 as isize, hwnd, thumb: 0, at: RECT::default(), from: RECT::default(), fallback: false };
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
             let on: i32 = 1;
             for k in [DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_EXCLUDED_FROM_PEEK] { let _ = DwmSetWindowAttribute(hwnd, k, &on as *const _ as _, 4); }
@@ -100,8 +131,19 @@ impl Seam {
     /// 盖到 r 上，映出内容区的 from。
     /// 没有别的窗口挡着时放进置顶窗口的最底下（仍在 Dock、顶栏下面）：点一下目标窗口，它会再提到最前，
     /// 只贴在它上方的话就被压住，等我们收到通知再盖回去，中间已经闪了一下。
-    /// 有窗口挡着时才紧贴在目标上方，让那个窗口照样挡住这一条
-    fn place(&mut self, r: RECT, from: RECT, mine: &[HWND]) -> Result<()> {
+    /// 有窗口挡着时才紧贴在目标上方，让那个窗口照样挡住这一条。
+    /// 切层时重建目标层新句柄再销毁旧句柄，避免曾贴在应用窗口前的普通层句柄被升格成置顶
+    fn place(&mut self, r: RECT, from: RECT, mine: &[HWND], want_top: bool) -> Result<()> {
+        let win = hw(self.win);
+        if want_top != topmost(self.hwnd) {
+            let mut fresh = Seam::new(self.mon, self.low, win, want_top)?;
+            fresh.place_in_band(r, from, mine, want_top)?;
+            *self = fresh;
+            return Ok(());
+        }
+        self.place_in_band(r, from, mine, want_top)
+    }
+    fn place_in_band(&mut self, r: RECT, from: RECT, mine: &[HWND], want_top: bool) -> Result<()> {
         let (w, h, win) = (r.right - r.left, r.bottom - r.top, hw(self.win));
         unsafe {
             let same = self.at == r && self.from == from;
@@ -113,22 +155,44 @@ impl Seam {
                 })?;
             }
             let put = |z| SetWindowPos(self.hwnd, Some(z), r.left, r.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            if !hidden(win, r, mine) {
-                // 系统的次序偶尔会乱，带着置顶标记却排到了目标下面，也要重放
-                if !same || !topmost(self.hwnd) || below(self.hwnd, win) {
-                    // 普通窗口直接插到最后一个置顶窗口后面，仍然是普通窗口：先置顶，再放下去
-                    if !topmost(self.hwnd) { put(HWND_TOPMOST)?; }
-                    put(crate::fx::shield_after(self.hwnd, self.win))?;
+            if want_top {
+                // 系统的次序偶尔会乱，带着置顶标记却排到了目标下面，或上次只落到了次优/兜底位置，都要重放
+                if !same || !topmost(self.hwnd) || self.fallback || below(self.hwnd, win) {
+                    if !topmost(self.hwnd) { return Err(windows::core::Error::empty()); }
+                    // 优先放到置顶组最底；若最底部置顶窗口是高权限/UIPI 窗口返回拒绝访问，
+                    // 沿置顶链表向上找最近的同权限置顶前驱（如 Dock/顶栏），仅全不可达时回退到 HWND_TOPMOST；
+                    // 只要未落到首选前驱，均保留 fallback 标记以便后续事件机会恢复到最底置顶位置
+                    let first = crate::fx::shield_after(self.hwnd, self.win);
+                    let exact = place_topmost_with(
+                        first,
+                        self.hwnd,
+                        |w| GetWindow(w, GW_HWNDPREV).ok(),
+                        topmost,
+                        put,
+                    )?;
+                    self.fallback = !exact;
                 }
             } else {
+                self.fallback = false;
                 // 上下两条都贴着同一个窗口，隔着另一条也算紧挨着
                 let mut prev = GetWindow(win, GW_HWNDPREV).ok();
                 while let Some(p) = prev.filter(|p| *p != self.hwnd && mine.contains(p) && !topmost(*p)) { prev = GetWindow(p, GW_HWNDPREV).ok(); }
-                if !same || topmost(self.hwnd) || prev != Some(self.hwnd) {
-                    // 跟在普通窗口后面，自己也就不再置顶
-                    let prev = GetWindow(win, GW_HWNDPREV).ok().filter(|p| *p != self.hwnd && !topmost(*p));
-                    if prev.is_none() { put(HWND_NOTOPMOST)?; }
-                    put(prev.unwrap_or(HWND_TOP))?;
+                if prev == Some(self.hwnd) && !topmost(self.hwnd) {
+                    // 已经排在正确位置、仅几何变化：只改位置大小，不动 Z 序，避免越过上方遮挡窗口
+                    if !same {
+                        SetWindowPos(self.hwnd, None, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+                    }
+                } else {
+                    // 需要重排：跳过自身与同类非置顶条，插在 win 上方真正的普通层前驱后面
+                    let mut anchor = GetWindow(win, GW_HWNDPREV).ok();
+                    while let Some(p) = anchor.filter(|p| *p == self.hwnd || (mine.contains(p) && !topmost(*p))) {
+                        anchor = GetWindow(p, GW_HWNDPREV).ok();
+                    }
+                    put(anchor.filter(|p| !topmost(*p)).unwrap_or(HWND_TOP))?;
+                    if topmost(self.hwnd) {
+                        // 极窄竞态：anchor 刚好升为置顶把本条带了上去，直接报错移除，不保留受污染句柄
+                        return Err(windows::core::Error::empty());
+                    }
                 }
             }
         }
@@ -145,6 +209,10 @@ thread_local! {
     static HOOKS: Cell<[isize; 2]> = const { Cell::new([0; 2]) };
     /// 只听前台窗口那个线程的位置、前后次序变化：(线程, 两个钩子)
     static NEAR: Cell<(u32, [isize; 2])> = const { Cell::new((0, [0; 2])) };
+    /// refresh 重入时记下待补刷，免得丢掉紧接而来的最小化通知
+    static AGAIN: Cell<bool> = const { Cell::new(false) };
+    /// 同步补刷达上限后是否已向主线程投递过一次合并的异步 NOTE_SEAM
+    static POSTED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn unhook(k: isize) { if k != 0 { unsafe { let _ = UnhookWinEvent(HWINEVENTHOOK(k as _)); } } }
@@ -163,9 +231,16 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32,
     if ev == EVENT_OBJECT_REORDER { if h == unsafe { GetDesktopWindow() } { refresh(); } return; }
     if h.0.is_null() || obj != 0 || child != 0 { return; }
     // 拖动窗口、移动控件时一秒来上百次，只管最大化着的、正盖着的，和刚拖到置顶的那一条上的
-    if ev == EVENT_OBJECT_LOCATIONCHANGE && !unsafe { IsZoomed(h) }.as_bool() && !SEAMS.with(|s| s.try_borrow().is_ok_and(|s| s.iter().any(|s| {
-        s.win == h.0 as isize || s.hwnd != h && topmost(s.hwnd) && !topmost(h) && meets(h, s.at) && unsafe { GetAncestor(h, GA_ROOT) } == h
-    }))) { return; }
+    if ev == EVENT_OBJECT_LOCATIONCHANGE && !unsafe { IsZoomed(h) }.as_bool() {
+        let care = SEAMS.with(|s| match s.try_borrow() {
+            Ok(s) => s.iter().any(|s| {
+                s.win == h.0 as isize || s.hwnd != h && topmost(s.hwnd) && !topmost(h) && meets(h, s.at) && unsafe { GetAncestor(h, GA_ROOT) } == h
+            }),
+            // 正在刷新时重入：无法判断是不是相关窗口，记下待补刷以免漏掉位置/遮挡变化
+            Err(_) => { AGAIN.set(true); false }
+        });
+        if !care { return; }
+    }
     refresh();
 }
 
@@ -184,7 +259,10 @@ pub fn sync(mons: Vec<(isize, bool)>) {
     refresh();
 }
 /// 每秒核对一次：别的程序（包括我们自己）替它调整次序时，上面的通知听不到
-pub fn check() { if HOOKS.get() != [0; 2] { refresh(); } }
+pub fn check() {
+    POSTED.set(false);
+    if HOOKS.get() != [0; 2] { refresh(); }
+}
 
 /// 最大化没有专门的通知，靠前台窗口的位置变化发现
 fn follow() {
@@ -195,28 +273,52 @@ fn follow() {
     near(pid, tid);
 }
 
+/// 同步补刷达上限后的异步补刷合并调度：仅在投递成功后置位 posted，投递失败允许后续重试
+fn schedule_async_retry(posted: &Cell<bool>, notify: impl FnOnce() -> bool) -> bool {
+    if posted.get() { return false; }
+    if notify() { posted.set(true); true } else { false }
+}
+
 fn refresh() {
-    follow();
-    let mons = MONS.with(|m| m.borrow().clone());
-    // 建、挪窗口时系统可能又送来事件，正忙着就算了
-    SEAMS.with(|s| {
-        let Ok(mut v) = s.try_borrow_mut() else { return };
-        v.retain(|s| mons.iter().any(|m| m.0 == s.mon && (m.1 || s.low)));
-        for (m, top) in mons {
-            let win = front(m).filter(|h| !topmost(*h));
-            for low in [false, true] {
-                let want = win.filter(|_| low || top).and_then(|h| gap_of(h, low).map(|g| (h, g)));
-                v.retain(|s| s.mon != m || s.low != low || want.is_some_and(|w| w.0 == hw(s.win)));
-                let Some((h, (r, from))) = want else { continue };
-                let i = match v.iter().position(|s| s.mon == m && s.low == low) {
-                    Some(i) => i,
-                    None => { let Ok(s) = Seam::new(m, low, h) else { continue }; v.push(s); v.len() - 1 }
-                };
-                let mine: Vec<HWND> = v.iter().map(|s| s.hwnd).collect();
-                if v[i].place(r, from, &mine).is_err() { v.remove(i); }
+    for i in 0..4 {
+        follow();
+        let mons = MONS.with(|m| m.borrow().clone());
+        // 建、挪窗口时系统可能又送来事件：先记下待补刷，退出借用后再跑一轮，避免丢掉 Win+D 最小化通知
+        let busy = SEAMS.with(|s| {
+            let Ok(mut v) = s.try_borrow_mut() else { AGAIN.set(true); return true; };
+            AGAIN.set(false);
+            v.retain(|s| mons.iter().any(|m| m.0 == s.mon && (m.1 || s.low)));
+            for (m, top) in mons {
+                let win = front(m).filter(|h| !topmost(*h));
+                for low in [false, true] {
+                    let want = win.filter(|_| low || top).and_then(|h| gap_of(h, low).map(|g| (h, g)));
+                    v.retain(|s| s.mon != m || s.low != low || want.is_some_and(|w| w.0 == hw(s.win)));
+                    let Some((h, (r, from))) = want else { continue };
+                    let mut mine: Vec<HWND> = v.iter().map(|s| s.hwnd).collect();
+                    let want_top = !hidden(h, r, &mine);
+                    let idx = match v.iter().position(|s| s.mon == m && s.low == low) {
+                        Some(idx) => idx,
+                        None => {
+                            let Ok(s) = Seam::new(m, low, h, want_top) else { continue };
+                            mine.push(s.hwnd);
+                            v.push(s);
+                            v.len() - 1
+                        }
+                    };
+                    // 切层失败时旧条已处于错误层级，直接移除比留着误盖其他窗口更安全
+                    if v[idx].place(r, from, &mine, want_top).is_err() { v.remove(idx); }
+                }
             }
+            false
+        });
+        if busy || !AGAIN.get() { return; }
+        if i == 3 {
+            // 同步补刷达上限仍收到新事件：经主线程 APP_CTL 合并投递一次异步 NOTE_SEAM（不依赖神奇效果开关）
+            POSTED.with(|p| { schedule_async_retry(p, crate::notify_seam); });
+            return;
         }
-    });
+        AGAIN.set(false);
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +344,138 @@ mod tests {
         assert_eq!(strip(f, rc(0, 39, 0, 39)), None);
         // 副屏在左边，坐标是负的
         assert_eq!(strip(rc(-1920, 30, 0, 1023), rc(-1920, 31, 0, 1023)), Some(rc(-1920, 30, 0, 31)));
+    }
+
+    /// 遮缝条句柄生命周期与普通层位置保持测试：
+    /// 1. 已被遮挡且仅几何更新时，绝不能越过上方遮挡窗口跳到 HWND_TOP；
+    /// 2. 遮挡消失切回置顶时必须重建新句柄并销毁旧普通层句柄，不原地升格旧句柄
+    #[test]
+    fn seam_band_switch_replaces_hwnd() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), lpszClassName: crate::GLASS_CLASS, ..Default::default() });
+            // 与 fx 测试错开离屏坐标，避免并行执行时 hidden() 互相命中
+            let mk = |y, h| CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, crate::GLASS_CLASS, w!(""), WS_POPUP | WS_VISIBLE, -26000, y, 200, h, None, None, None, None).unwrap();
+            let win = mk(-26000, 200);
+            let over = mk(-26000, 60);
+            let swp = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            SetWindowPos(over, Some(HWND_TOP), 0, 0, 0, 0, swp).unwrap();
+            SetWindowPos(win, Some(over), 0, 0, 0, 0, swp).unwrap();
+            let r = rc(-26000, -26000, -25800, -25999);
+            let r2 = rc(-26000, -25998, -25800, -25997);
+            let from = rc(0, 0, 200, 1);
+
+            let order = |x: HWND| { let (mut n, mut h) = (0, GetTopWindow(None).ok()); while let Some(w) = h { if w == x { return n; } n += 1; h = GetWindow(w, GW_HWNDNEXT).ok(); } -1 };
+            let mut s = Seam::new(0, false, win, false).unwrap();
+            let mid_hwnd = s.hwnd;
+            assert!(hidden(win, r, &[mid_hwnd]));
+            s.place(r, from, &[mid_hwnd], false).unwrap();
+            assert_eq!(s.hwnd, mid_hwnd);
+            assert!(!topmost(mid_hwnd));
+            assert!(order(over) < order(mid_hwnd) && order(mid_hwnd) < order(win));
+
+            // 仍被 over 遮挡且仅几何变化时：必须继续留在 over 下方、win 上方，不能跳到 over 前面
+            s.place(r2, from, &[mid_hwnd], false).unwrap();
+            assert_eq!(s.hwnd, mid_hwnd);
+            assert!(!topmost(mid_hwnd));
+            assert!(order(over) < order(mid_hwnd) && order(mid_hwnd) < order(win));
+
+            // 遮挡窗口消失后切回置顶：必须换新句柄且旧普通层句柄已彻底销毁
+            let _ = DestroyWindow(over);
+            assert!(!hidden(win, r, &[mid_hwnd]));
+            s.place(r, from, &[mid_hwnd], true).unwrap();
+            let top_hwnd = s.hwnd;
+            assert_ne!(top_hwnd, mid_hwnd);
+            assert!(topmost(top_hwnd));
+            assert!(!IsWindow(Some(mid_hwnd)).as_bool());
+
+            // 再次出现遮挡切回普通层：同样换新句柄、不降级原置顶句柄
+            let over2 = mk(-26000, 60);
+            SetWindowPos(over2, Some(HWND_TOP), 0, 0, 0, 0, swp).unwrap();
+            SetWindowPos(win, Some(over2), 0, 0, 0, 0, swp).unwrap();
+            s.place(r, from, &[top_hwnd], false).unwrap();
+            let mid_hwnd2 = s.hwnd;
+            assert_ne!(mid_hwnd2, top_hwnd);
+            assert!(!topmost(mid_hwnd2));
+            assert!(!IsWindow(Some(top_hwnd)).as_bool());
+            assert!(order(over2) < order(mid_hwnd2) && order(mid_hwnd2) < order(win));
+
+            drop(s);
+            let _ = DestroyWindow(over2);
+            let _ = DestroyWindow(win);
+        }
+    }
+
+    #[test]
+    fn reentrant_refresh_sets_again_flag() {
+        AGAIN.set(false);
+        POSTED.set(false);
+        SEAMS.with(|s| {
+            let _guard = s.borrow_mut();
+            refresh();
+            assert!(AGAIN.get(), "重入 refresh 遇到借用冲突时应标记 AGAIN");
+        });
+        // 异步补刷调度：投递失败不锁定 posted 允许重试；成功后合并重复请求，check 清位后可再投递
+        let posted = Cell::new(false);
+        let mut calls = 0;
+        assert!(!schedule_async_retry(&posted, || { calls += 1; false }));
+        assert!(!posted.get() && calls == 1);
+        assert!(schedule_async_retry(&posted, || { calls += 1; true }));
+        assert!(posted.get() && calls == 2);
+        assert!(!schedule_async_retry(&posted, || { calls += 1; true }));
+        assert_eq!(calls, 2);
+        posted.set(false);
+        assert!(schedule_async_retry(&posted, || { calls += 1; true }));
+        assert_eq!(calls, 3);
+
+        AGAIN.set(false);
+        POSTED.set(false);
+    }
+
+    #[test]
+    fn topmost_placement_handles_uipi_and_fallback() {
+        let (own, uipi1, uipi2, dock, normal) = (HWND(10 as _), HWND(20 as _), HWND(30 as _), HWND(40 as _), HWND(50 as _));
+        let denied = || Err(windows::core::Error::from(E_ACCESSDENIED));
+        let top_set = |w: HWND| w == own || w == uipi1 || w == uipi2 || w == dock;
+
+        // 1. 无其他置顶前驱（HWND_TOPMOST）：视为精确就位，不置 fallback
+        let mut placed = None;
+        assert!(place_topmost_with(HWND_TOPMOST, own, |_| None, top_set, |z| { placed = Some(z); Ok(()) }).unwrap());
+        assert_eq!(placed, Some(HWND_TOPMOST));
+
+        // 2. 首选置顶前驱可访问：精确就位（exact = true）
+        placed = None;
+        assert!(place_topmost_with(dock, own, |_| None, top_set, |z| { placed = Some(z); Ok(()) }).unwrap());
+        assert_eq!(placed, Some(dock));
+
+        // 3. 首选及次级置顶前驱均因 UIPI 返回 E_ACCESSDENIED，向上找到 dock：返回 exact = false 保留后续恢复机会
+        let chain = |w: HWND| if w == uipi1 { Some(uipi2) } else if w == uipi2 { Some(dock) } else { None };
+        let mut tried = Vec::new();
+        let exact = place_topmost_with(uipi1, own, chain, top_set, |z| {
+            tried.push(z);
+            if z == uipi1 || z == uipi2 { denied() } else { Ok(()) }
+        }).unwrap();
+        assert!(!exact);
+        assert_eq!(tried, [uipi1, uipi2, dock]);
+
+        // 4. 向上遍历遇到非置顶窗口或前驱消失：回退到 HWND_TOPMOST 且返回 exact = false
+        let broken = |w: HWND| if w == uipi1 { Some(normal) } else { None };
+        let mut tried = Vec::new();
+        let exact = place_topmost_with(uipi1, own, broken, top_set, |z| {
+            tried.push(z);
+            if z == uipi1 { denied() } else { Ok(()) }
+        }).unwrap();
+        assert!(!exact);
+        assert_eq!(tried, [uipi1, HWND_TOPMOST]);
+
+        // 5. 极窄竞态下 put(cur) 反而把 own 带出了置顶层：立即返回 Err，绝不原地升回置顶
+        let own_top = Cell::new(true);
+        let res = place_topmost_with(dock, own, |_| None, |w| if w == own { own_top.get() } else { top_set(w) }, |_| {
+            own_top.set(false);
+            Ok(())
+        });
+        assert!(res.is_err());
     }
 
     /// 真的建一个最大化的窗口（会在屏幕上闪一下），只动自己的窗口：cargo test live_seam -- --ignored --nocapture
@@ -311,16 +545,18 @@ mod tests {
                 assert!(v.0 < v.2 && v.1 < v.2, "{v:?}");
             }
             println!("提到最前五次，一直盖着");
-            // 别的窗口挡到这两条上：退回它下面，不在它身上画线；它走了再回去
+            // 别的窗口挡到这两条上：退回它下面，不在它身上画线；它走了再回去（切层须换新句柄，绝不原地升回置顶）
             let mk = |y| CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("DGSeamSrc"), w!("over"), WS_POPUP | WS_VISIBLE, r.left + 100, y, 200, 60, None, None, None, None).unwrap();
             let over = [mk(r.top), mk(d.bottom - 60)];
             refresh();
-            let v = (over.map(order), order(own), order(low), order(src));
+            let (mid_own, mid_low) = SEAMS.with(|s| (s.borrow()[0].hwnd, s.borrow()[1].hwnd));
+            let v = (over.map(order), order(mid_own), order(mid_low), order(src));
             println!("（挡着的两个, 顶, 底, 窗口）{v:?}");
-            assert!(!topmost(own) && !topmost(low) && v.0.iter().all(|o| *o < v.1 && *o < v.2) && v.1 < v.3 && v.2 < v.3);
+            assert!(!topmost(mid_own) && !topmost(mid_low) && v.0.iter().all(|o| *o < v.1 && *o < v.2) && v.1 < v.3 && v.2 < v.3);
             for o in over { let _ = DestroyWindow(o); }
             refresh();
-            assert!(topmost(own) && topmost(low));
+            let (own, low) = SEAMS.with(|s| (s.borrow()[0].hwnd, s.borrow()[1].hwnd));
+            assert!(topmost(own) && topmost(low) && own != mid_own && low != mid_low);
             // 鼠标穿过去，还是点到原来的窗口
             assert_eq!(WindowFromPoint(POINT { x: a, y: r.top }), src);
             // 展开动画途中真窗口透明着：不能先冒出一条线；露出来后再盖上
