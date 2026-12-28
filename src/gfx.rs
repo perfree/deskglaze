@@ -1063,12 +1063,35 @@ impl Surface {
     }
     /// 提到同层最前，玻璃紧跟在内容后面
     pub fn raise(&self) {
+        let _ = self.raise_checked();
+    }
+    /// 提到同层最前并返回 SetWindowPos 是否成功
+    pub fn raise_checked(&self) -> bool {
         #[cfg(feature = "shot")]
-        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return false; }
         let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(if self.deep.get() { HWND_BOTTOM } else if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f);
-            if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
+            let ok = SetWindowPos(self.hwnd, Some(if self.deep.get() { HWND_BOTTOM } else if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f).is_ok();
+            if ok {
+                if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
+            }
+            ok
+        }
+    }
+    /// 紧跟在同层前窗 anchor 之后提顶（若被系统摘掉了置顶标记则先恢复置顶带再定位到 anchor 后，保证从前到后链式恢复不倒置次序）
+    pub fn raise_behind(&self, anchor: HWND) -> bool {
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+        let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            if self.lost_topmost() && SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, f).is_err() {
+                return false;
+            }
+            let ok = SetWindowPos(self.hwnd, Some(anchor), 0, 0, 0, 0, f).is_ok();
+            if ok {
+                if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
+            }
+            ok
         }
     }
     pub fn bounds(&self) -> RECT {

@@ -270,21 +270,9 @@ impl Icons {
             (t, max_dim)
         })
     }
-    fn pic_request(&self, key: &str, tail: &str, file: &str, size: i32) -> Option<ID2D1Bitmap> {
-        if let Some(b) = self.map.borrow().get(key) { return b.clone(); }
-        {
-            let mut m = self.map.borrow_mut();
-            trim_pic_versions(&mut m, tail, key, size, false, MAX_PIC_SIZES_PER_FILE);
-            m.insert(key.into(), None);
-        }
-        let _ = self.tx.send((key.into(), file.into(), 0, size, false));
-        None
-    }
+    /// 取图片并在新档位解码期间复用同文件既有已解码位图，避免面板、岛屿与图层切换尺寸时短暂空白或卡住旧帧
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
-        let (t, max_dim) = self.pic_stamp(file);
-        let size = size.min(max_dim);
-        let tail = format!("{t}:{file}");
-        self.pic_request(&format!("{PIC}{size}:{tail}"), &tail, file, size)
+        self.pic_for_layer(file, size).0
     }
     /// 图层取图：返回 (位图, 是否已达目标清晰度)。新档位解码期间优先复用同一文件的既有已解码位图，避免缩放动画停留在旧帧
     pub fn pic_for_layer(&self, file: &str, size: i32) -> (Option<ID2D1Bitmap>, bool) {
@@ -292,7 +280,7 @@ impl Icons {
         let size = size.min(max_dim);
         let tail = format!("{t}:{file}");
         let key = format!("{PIC}{size}:{tail}");
-        if let Some(b) = self.pic_request(&key, &tail, file, size) {
+        if let Some(b) = self.get(&key, file, 0, size) {
             return (Some(b), true);
         }
         let fallback = self.map.borrow().iter()
@@ -356,16 +344,8 @@ impl Icons {
             let b = p.and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(n, &px) } else if let Some((l, _)) = card_look(&k) { g.bitmap(n, &crate::tile::tone_as(&px, l)) } else { g.bitmap(n, &crate::tile::tone(&px)) });
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else if k.strip_prefix(PIC).and_then(|k| k.splitn(3, ':').nth(2)).is_some_and(crate::store::is_pic) { r.2 = true } else { r.1 = true }
             if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
-            let pic_loaded = b.is_some().then(|| pic_key_parts(&k).map(|(sz, tl)| (sz, tl.to_string()))).flatten();
-            // 已不需要的（面板关了或被单文件尺寸上限淘汰）直接丢弃
-            let mut m = self.map.borrow_mut();
-            if let Some(e) = m.get_mut(&k) {
-                *e = b;
-                if let Some((sz, tail)) = pic_loaded {
-                    trim_pic_versions(&mut m, &tail, &k, sz, true, MAX_PIC_SIZES_PER_FILE);
-                }
-            }
-            drop(m);
+            // 已不需要的（面板关了）直接丢弃
+            if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
             if t0.elapsed().as_micros() > 3000 { break; }
         }
         let rest: Vec<_> = all.collect();
@@ -592,34 +572,12 @@ impl Drop for App {
     }
 }
 
-/// 同一图片文件最多保留的尺寸缓存档数（防止连续缩放导致位图缓存无限膨胀）
-const MAX_PIC_SIZES_PER_FILE: usize = 4;
+/// 界面线程探测 JPEG 段头时允许读取的最大总字节数（防止异常文件同步扫描阻塞界面）
+const JPEG_PROBE_LIMIT: usize = 64 * 1024;
 
 fn pic_key_parts(key: &str) -> Option<(i32, &str)> {
     let (sz, tail) = key.strip_prefix(PIC)?.split_once(':')?;
     Some((sz.parse().ok()?, tail))
-}
-
-fn trim_pic_versions<V>(
-    map: &mut HashMap<String, Option<V>>,
-    tail: &str,
-    keep_key: &str,
-    target_size: i32,
-    ready: bool,
-    limit: usize,
-) {
-    let mut keys: Vec<(i32, String)> = map.iter()
-        .filter(|(k, v)| k.as_str() != keep_key && v.is_some() == ready)
-        .filter_map(|(k, _)| {
-            let (sz, tl) = pic_key_parts(k)?;
-            (tl == tail).then_some((sz, k.clone()))
-        })
-        .collect();
-    if keys.len() < limit { return; }
-    keys.sort_by_key(|(sz, _)| (*sz - target_size).abs());
-    for (_, k) in keys.into_iter().skip(limit.saturating_sub(1)) {
-        map.remove(&k);
-    }
 }
 
 /// 解析 PNG / BMP / WebP 文件头中的原生最大边长（仅读取前 32 字节，零解码开销）
@@ -667,34 +625,27 @@ fn img_header_max_dim(b: &[u8]) -> Option<i32> {
     None
 }
 
-/// 沿 JPEG 段头查找 SOFn 帧尺寸，不解压缩像素数据
-fn jpeg_max_dim<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<i32> {
-    use std::io::SeekFrom;
-    r.seek(SeekFrom::Start(2)).ok()?;
-    let mut byte = [0u8; 1];
+/// 在严格有界的内存前缀中沿 JPEG 段头查找 SOFn 帧尺寸，不触发逐字节磁盘读取
+fn jpeg_max_dim(b: &[u8]) -> Option<i32> {
+    if b.len() < 4 || b[0] != 0xFF || b[1] != 0xD8 { return None; }
+    let mut i = 2usize;
     for _ in 0..64 {
-        loop {
-            r.read_exact(&mut byte).ok()?;
-            if byte[0] == 0xFF { break; }
-        }
-        let m = loop {
-            r.read_exact(&mut byte).ok()?;
-            if byte[0] != 0xFF { break byte[0]; }
-        };
+        while i < b.len() && b[i] != 0xFF { i += 1; }
+        while i < b.len() && b[i] == 0xFF { i += 1; }
+        if i >= b.len() { return None; }
+        let m = b[i];
+        i += 1;
         if matches!(m, 0x00 | 0xD9 | 0xDA) { return None; }
         if m == 0x01 || (0xD0..=0xD8).contains(&m) { continue; }
-        let mut lb = [0u8; 2];
-        r.read_exact(&mut lb).ok()?;
-        let len = u16::from_be_bytes(lb) as usize;
-        if len < 2 { return None; }
+        if i + 2 > b.len() { return None; }
+        let len = u16::from_be_bytes([b[i], b[i + 1]]) as usize;
+        if len < 2 || i + len > b.len() { return None; }
         if matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && len >= 7 {
-            let mut sof = [0u8; 5];
-            r.read_exact(&mut sof).ok()?;
-            let h = u16::from_be_bytes([sof[1], sof[2]]) as u32;
-            let w = u16::from_be_bytes([sof[3], sof[4]]) as u32;
+            let h = u16::from_be_bytes([b[i + 3], b[i + 4]]) as u32;
+            let w = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
             return (w > 0 && h > 0).then(|| (w.max(h) as i32).clamp(64, 4096));
         }
-        r.seek(SeekFrom::Current((len - 2) as i64)).ok()?;
+        i += len;
     }
     None
 }
@@ -707,7 +658,10 @@ fn img_max_dim(file: &str) -> i32 {
     let n = f.read(&mut b).unwrap_or(0);
     if let Some(dim) = img_header_max_dim(&b[..n]) { return dim; }
     if n >= 2 && b[0] == 0xFF && b[1] == 0xD8 {
-        if let Some(dim) = jpeg_max_dim(&mut f) { return dim; }
+        let mut buf = Vec::with_capacity(4096);
+        buf.extend_from_slice(&b[..n]);
+        let _ = f.take(JPEG_PROBE_LIMIT.saturating_sub(n) as u64).read_to_end(&mut buf);
+        if let Some(dim) = jpeg_max_dim(&buf) { return dim; }
     }
     4096
 }
@@ -1875,7 +1829,19 @@ impl App {
                 return false;
             }
             if let Some((ref z, dr, drect)) = desk_z {
-                if z.get(&w.hwnd).copied().unwrap_or(usize::MAX) > dr && crate::gfx::overlaps(r, drect) {
+                let on_mon = RECT {
+                    left: r.left.max(self.screen.left),
+                    top: r.top.max(self.screen.top),
+                    right: r.right.min(self.screen.right),
+                    bottom: r.bottom.min(self.screen.bottom),
+                };
+                let hidden_here = on_mon.left < on_mon.right
+                    && on_mon.top < on_mon.bottom
+                    && on_mon.left >= drect.left
+                    && on_mon.top >= drect.top
+                    && on_mon.right <= drect.right
+                    && on_mon.bottom <= drect.bottom;
+                if z.get(&w.hwnd).copied().unwrap_or(usize::MAX) > dr && hidden_here {
                     return false;
                 }
             }
@@ -3289,32 +3255,17 @@ mod tests {
         webp_v[28..30].copy_from_slice(&1920u16.to_le_bytes());
         assert_eq!(super::img_header_max_dim(&webp_v), Some(2880));
 
-        // JPEG SOF0 3840x2160 after APP0
+        // JPEG SOF0 3840x2160 after APP0，以及异常纯零前缀快速终止
         let jpeg = [
             0xFF, 0xD8,
             0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
             0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x08, 0x70, 0x0F, 0x00, 0x01, 0x01, 0x11, 0x00,
             0xFF, 0xD9,
         ];
-        assert_eq!(super::jpeg_max_dim(&mut std::io::Cursor::new(&jpeg)), Some(3840));
-    }
-
-    #[test]
-    fn trim_pic_versions_caps_entries_per_file() {
-        let mut map: HashMap<String, Option<u32>> = HashMap::new();
-        let tail = "12345:C:\\plug\\a.png";
-        let other = format!("{}256:12345:C:\\plug\\b.png", super::PIC);
-        map.insert(other.clone(), Some(99));
-        for sz in [128, 192, 256, 320, 384, 512, 640, 768, 896, 1024] {
-            let k = format!("{}{sz}:{tail}", super::PIC);
-            map.insert(k.clone(), Some(sz as u32));
-            super::trim_pic_versions(&mut map, tail, &k, sz, true, super::MAX_PIC_SIZES_PER_FILE);
-        }
-        let a_sizes: Vec<i32> = map.keys()
-            .filter_map(|k| super::pic_key_parts(k).filter(|(_, tl)| *tl == tail).map(|(sz, _)| sz))
-            .collect();
-        assert_eq!(a_sizes.len(), super::MAX_PIC_SIZES_PER_FILE);
-        assert!(a_sizes.contains(&1024));
-        assert!(map.contains_key(&other));
+        assert_eq!(super::jpeg_max_dim(&jpeg), Some(3840));
+        let mut bad_jpeg = vec![0u8; super::JPEG_PROBE_LIMIT];
+        bad_jpeg[0] = 0xFF;
+        bad_jpeg[1] = 0xD8;
+        assert_eq!(super::jpeg_max_dim(&bad_jpeg), None);
     }
 }

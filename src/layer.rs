@@ -114,6 +114,26 @@ fn release_drag_cursor(hwnd: HWND, cursor: u8, release_cap: bool) {
         apply_win_cursor(0);
     }
 }
+/// 隐藏或重建图层前统一结束进行中的按下手势：先向插件补发一次 `up`（若曾按下），再撤销光标权限并清空悬停/按下状态
+fn end_layer_gesture(plugins: &mut crate::plugin::Host, screen: RECT, scale: f32, l: &mut Layer) {
+    let was_down = std::mem::take(&mut l.down);
+    l.over = false;
+    if was_down {
+        let c = crate::dock::cursor_pt();
+        let (x, y) = ((c.0 - screen.left) as f32 / scale, (c.1 - screen.top) as f32 / scale);
+        if l.surf.lift(false) { l.dirty = true; }
+        plugins.layer_event(
+            &l.plug,
+            &format!(
+                "{{\"name\":{},\"type\":\"up\",\"x\":{:.1},\"y\":{:.1},\"button\":0}}",
+                crate::live::quote(&l.name),
+                x - l.off.0,
+                y - l.off.1,
+            ),
+        );
+    }
+    revoke_surf_cursor(l.surf.hwnd);
+}
 
 pub struct Layer {
     pub plug: String, pub name: String, pub surf: Surface, pub at: (f32, f32), size: (f32, f32), draw: Vec<Op>, hit: bool, deep: bool, glass: Option<f32>, near: f32, cursor: u8,
@@ -225,14 +245,16 @@ impl App {
         let mut need_heal = false;
         // 换了缩放：窗口按新的比例重建
         for l in &mut self.layers {
-            if l.surf.scale != scale { l.renew(&self.g, scale); }
+            if l.surf.scale != scale {
+                end_layer_gesture(&mut self.plugins, self.screen, scale, l);
+                l.renew(&self.g, scale);
+            }
             l.surf.follow();
             if !l.deep && l.surf.lost_topmost() { need_heal = true; }
             // 开关了插槽插件，或者顶栏换了高度
             if l.surf.shown.get() && l.surf.h != l.high(scale, tall) { l.dirty = true; }
             if full && l.surf.shown.get() {
-                revoke_surf_cursor(l.surf.hwnd);
-                (l.over, l.down) = (false, false);
+                end_layer_gesture(&mut self.plugins, self.screen, scale, l);
                 l.surf.show(false);
                 l.dirty = true;
             }
@@ -390,7 +412,10 @@ impl App {
             let was = (l.hit, l.deep, l.glass);
             (l.hit, l.deep) = (p.hit.unwrap_or(l.hit), p.deep.unwrap_or(l.deep));
             if let Some(r) = p.glass { l.glass = Some(r).filter(|r| *r >= 0.0).map(|r| r.min(100.0)); }
-            if (was.0, was.1, was.2.is_some()) != (l.hit, l.deep, l.glass.is_some()) { l.renew(&self.g, self.scale); }
+            if (was.0, was.1, was.2.is_some()) != (l.hit, l.deep, l.glass.is_some()) {
+                end_layer_gesture(&mut self.plugins, q, self.scale, l);
+                l.renew(&self.g, self.scale);
+            }
             l.dirty |= was.2 != l.glass;
             l.near = p.near.unwrap_or(l.near).clamp(0.0, 4000.0);
             if let Some(c) = p.cursor.filter(|c| *c != l.cursor) {
@@ -430,8 +455,7 @@ impl App {
             if t0.elapsed().as_micros() > 3000 { self.layer_due = true; break; }
             if l.size.0 < 1.0 || l.size.1 < 1.0 || l.draw.is_empty() && l.glass.is_none() {
                 if l.surf.shown.get() {
-                    revoke_surf_cursor(l.surf.hwnd);
-                    (l.over, l.down) = (false, false);
+                    end_layer_gesture(&mut self.plugins, q, s, l);
                     l.surf.show(false);
                 }
                 l.dirty = false;
@@ -493,22 +517,32 @@ impl App {
         self.layers = v;
         if !newly_shown_top.is_empty() { self.raise_sensors(newly_shown_top); }
     }
-    /// 按插件整组检查临时系统界面避让；同插件任一可见非桌面图层被阻断时整组暂缓，全部安全再按原相对 Z 序整组提顶
+    /// 按插件整组检查临时系统界面避让；通过后按插件从前到后逐层复检避让并链式提顶，即使中途受阻或单窗失败也绝不倒置原有相对 Z 序
     fn raise_top_plugin_groups(&self, mut hit_plugs: Vec<&str>, out: &mut Vec<crate::app::Obstruction>) {
         retain_unblocked_plugs(&mut hit_plugs, |plug| {
             self.layers.iter().any(|l| !l.deep && l.surf.shown.get() && l.plug == plug && l.surf.blocked_by_transient())
         });
         if hit_plugs.is_empty() { return; }
         let ranks = win_z_ranks();
-        let mut order: Vec<(usize, usize)> = self.layers.iter().enumerate()
-            .filter(|(_, l)| !l.deep && l.surf.shown.get() && hit_plugs.contains(&l.plug.as_str()))
-            .map(|(i, l)| (ranks.get(&(l.surf.hwnd.0 as isize)).copied().unwrap_or(usize::MAX), i))
-            .collect();
-        order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (_, idx) in order {
-            let l = &self.layers[idx];
-            l.surf.raise();
-            out.push(crate::app::Obstruction::new(&l.surf));
+        for plug in hit_plugs {
+            let mut order: Vec<(usize, usize)> = self.layers.iter().enumerate()
+                .filter(|(_, l)| !l.deep && l.surf.shown.get() && l.plug == plug)
+                .map(|(i, l)| (ranks.get(&(l.surf.hwnd.0 as isize)).copied().unwrap_or(usize::MAX), i))
+                .collect();
+            // 从最前到最后链式锚定：即使后续某层遇瞬态窗口或 SetWindowPos 失败中止，也绝不会把下层提到上层前面
+            order.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+            let mut anchor: Option<HWND> = None;
+            for (_, idx) in order {
+                let l = &self.layers[idx];
+                if l.surf.blocked_by_transient() { break; }
+                let ok = match anchor {
+                    None => l.surf.raise_checked(),
+                    Some(prev) => l.surf.raise_behind(prev),
+                };
+                if !ok { break; }
+                anchor = Some(l.surf.under_hwnd().unwrap_or(l.surf.hwnd));
+                out.push(crate::app::Obstruction::new(&l.surf));
+            }
         }
     }
     /// 保持非桌面插件图层（如桌面宠物）位于刚提顶的顶栏/Dock 之上
