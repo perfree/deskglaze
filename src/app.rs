@@ -259,18 +259,51 @@ impl Icons {
         self.ask(target);
         AppIcon::Wait
     }
-    pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
+    fn pic_stamp(&self, file: &str) -> (u128, i32) {
         let known = self.stamp.borrow().get(file).filter(|s| s.0.elapsed().as_millis() < 1000).map(|s| (s.1, s.2));
-        let (t, max_dim) = known.unwrap_or_else(|| {
+        known.unwrap_or_else(|| {
             let t = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
             let mut s = self.stamp.borrow_mut();
-            let max_dim = s.get(file).filter(|s| s.1 == t).map_or_else(|| png_max_dim(file), |s| s.2);
+            let max_dim = s.get(file).filter(|s| s.1 == t).map_or_else(|| img_max_dim(file), |s| s.2);
             if s.len() > 256 { s.clear(); }
             s.insert(file.into(), (Instant::now(), t, max_dim));
             (t, max_dim)
-        });
+        })
+    }
+    fn pic_request(&self, key: &str, tail: &str, file: &str, size: i32) -> Option<ID2D1Bitmap> {
+        if let Some(b) = self.map.borrow().get(key) { return b.clone(); }
+        {
+            let mut m = self.map.borrow_mut();
+            trim_pic_versions(&mut m, tail, key, size, false, MAX_PIC_SIZES_PER_FILE);
+            m.insert(key.into(), None);
+        }
+        let _ = self.tx.send((key.into(), file.into(), 0, size, false));
+        None
+    }
+    pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
+        let (t, max_dim) = self.pic_stamp(file);
         let size = size.min(max_dim);
-        self.get(&format!("{PIC}{size}:{t}:{file}"), file, 0, size)
+        let tail = format!("{t}:{file}");
+        self.pic_request(&format!("{PIC}{size}:{tail}"), &tail, file, size)
+    }
+    /// 图层取图：返回 (位图, 是否已达目标清晰度)。新档位解码期间优先复用同一文件的既有已解码位图，避免缩放动画停留在旧帧
+    pub fn pic_for_layer(&self, file: &str, size: i32) -> (Option<ID2D1Bitmap>, bool) {
+        let (t, max_dim) = self.pic_stamp(file);
+        let size = size.min(max_dim);
+        let tail = format!("{t}:{file}");
+        let key = format!("{PIC}{size}:{tail}");
+        if let Some(b) = self.pic_request(&key, &tail, file, size) {
+            return (Some(b), true);
+        }
+        let fallback = self.map.borrow().iter()
+            .filter_map(|(k, v)| {
+                let b = v.as_ref()?;
+                let (sz, tl) = pic_key_parts(k)?;
+                (tl == tail).then_some((sz, b))
+            })
+            .min_by_key(|(sz, _)| (if *sz >= size { 0u8 } else { 1u8 }, (*sz - size).abs()))
+            .map(|(_, b)| b.clone());
+        (fallback, false)
     }
     /// 通知自带的头像：（图片，是否裁成圆形）。没有、还没读好、读不了都是 None，这时画应用图标
     pub fn note(&self, id: u32) -> Option<(ID2D1Bitmap, bool)> {
@@ -316,11 +349,23 @@ impl Icons {
         // 图标一来几十个：一次最多传几毫秒，剩下的下一条消息接着传，中间让动画走一帧
         let (t0, mut all) = (Instant::now(), std::mem::take(&mut *LOADED.lock().unwrap()).into_iter());
         while let Some((k, p)) = all.next() {
+            if k.starts_with(PIC) && !self.map.borrow().contains_key(&k) {
+                if t0.elapsed().as_micros() > 3000 { break; }
+                continue;
+            }
             let b = p.and_then(|(n, px)| if k.starts_with(PIC) || k.starts_with(TIP) { g.bitmap(n, &px) } else if let Some((l, _)) = card_look(&k) { g.bitmap(n, &crate::tile::tone_as(&px, l)) } else { g.bitmap(n, &crate::tile::tone(&px)) });
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else if k.strip_prefix(PIC).and_then(|k| k.splitn(3, ':').nth(2)).is_some_and(crate::store::is_pic) { r.2 = true } else { r.1 = true }
             if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
-            // 已不需要的（面板关了）直接丢弃
-            if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
+            let pic_loaded = b.is_some().then(|| pic_key_parts(&k).map(|(sz, tl)| (sz, tl.to_string()))).flatten();
+            // 已不需要的（面板关了或被单文件尺寸上限淘汰）直接丢弃
+            let mut m = self.map.borrow_mut();
+            if let Some(e) = m.get_mut(&k) {
+                *e = b;
+                if let Some((sz, tail)) = pic_loaded {
+                    trim_pic_versions(&mut m, &tail, &k, sz, true, MAX_PIC_SIZES_PER_FILE);
+                }
+            }
+            drop(m);
             if t0.elapsed().as_micros() > 3000 { break; }
         }
         let rest: Vec<_> = all.collect();
@@ -547,17 +592,124 @@ impl Drop for App {
     }
 }
 
-/// 读取 PNG 文件头 IHDR 获取原生最大边长，避免 1024px 图集在 2048/4096 桶里重复解码
-fn png_max_dim(file: &str) -> i32 {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(file) else { return 2048 };
-    let mut b = [0u8; 24];
-    if f.read_exact(&mut b).is_ok() && &b[0..8] == b"\x89PNG\r\n\x1a\n" && &b[12..16] == b"IHDR" {
+/// 同一图片文件最多保留的尺寸缓存档数（防止连续缩放导致位图缓存无限膨胀）
+const MAX_PIC_SIZES_PER_FILE: usize = 4;
+
+fn pic_key_parts(key: &str) -> Option<(i32, &str)> {
+    let (sz, tail) = key.strip_prefix(PIC)?.split_once(':')?;
+    Some((sz.parse().ok()?, tail))
+}
+
+fn trim_pic_versions<V>(
+    map: &mut HashMap<String, Option<V>>,
+    tail: &str,
+    keep_key: &str,
+    target_size: i32,
+    ready: bool,
+    limit: usize,
+) {
+    let mut keys: Vec<(i32, String)> = map.iter()
+        .filter(|(k, v)| k.as_str() != keep_key && v.is_some() == ready)
+        .filter_map(|(k, _)| {
+            let (sz, tl) = pic_key_parts(k)?;
+            (tl == tail).then_some((sz, k.clone()))
+        })
+        .collect();
+    if keys.len() < limit { return; }
+    keys.sort_by_key(|(sz, _)| (*sz - target_size).abs());
+    for (_, k) in keys.into_iter().skip(limit.saturating_sub(1)) {
+        map.remove(&k);
+    }
+}
+
+/// 解析 PNG / BMP / WebP 文件头中的原生最大边长（仅读取前 32 字节，零解码开销）
+fn img_header_max_dim(b: &[u8]) -> Option<i32> {
+    let clamp_dim = |w: u32, h: u32| -> Option<i32> {
+        (w > 0 && h > 0).then(|| (w.max(h).min(i32::MAX as u32) as i32).clamp(64, 4096))
+    };
+    if b.len() >= 24 && &b[0..8] == b"\x89PNG\r\n\x1a\n" && &b[12..16] == b"IHDR" {
         let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
         let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
-        if w > 0 && h > 0 { return (w.max(h) as i32).clamp(64, 4096); }
+        return clamp_dim(w, h);
     }
-    2048
+    if b.len() >= 26 && &b[0..2] == b"BM" {
+        let dib = u32::from_le_bytes([b[14], b[15], b[16], b[17]]);
+        let (w, h) = if dib == 12 {
+            (u16::from_le_bytes([b[18], b[19]]) as u32, u16::from_le_bytes([b[20], b[21]]) as u32)
+        } else if dib >= 40 {
+            (
+                i32::from_le_bytes([b[18], b[19], b[20], b[21]]).unsigned_abs(),
+                i32::from_le_bytes([b[22], b[23], b[24], b[25]]).unsigned_abs(),
+            )
+        } else {
+            (0, 0)
+        };
+        return clamp_dim(w, h);
+    }
+    if b.len() >= 30 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        let (w, h) = match &b[12..16] {
+            b"VP8X" => (
+                (b[24] as u32 | (b[25] as u32) << 8 | (b[26] as u32) << 16) + 1,
+                (b[27] as u32 | (b[28] as u32) << 8 | (b[29] as u32) << 16) + 1,
+            ),
+            b"VP8L" if b[20] == 0x2f => {
+                let bits = u32::from_le_bytes([b[21], b[22], b[23], b[24]]);
+                ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+            }
+            b"VP8 " if b[23..26] == [0x9d, 0x01, 0x2a] => (
+                (u16::from_le_bytes([b[26], b[27]]) & 0x3fff) as u32,
+                (u16::from_le_bytes([b[28], b[29]]) & 0x3fff) as u32,
+            ),
+            _ => (0, 0),
+        };
+        return clamp_dim(w, h);
+    }
+    None
+}
+
+/// 沿 JPEG 段头查找 SOFn 帧尺寸，不解压缩像素数据
+fn jpeg_max_dim<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<i32> {
+    use std::io::SeekFrom;
+    r.seek(SeekFrom::Start(2)).ok()?;
+    let mut byte = [0u8; 1];
+    for _ in 0..64 {
+        loop {
+            r.read_exact(&mut byte).ok()?;
+            if byte[0] == 0xFF { break; }
+        }
+        let m = loop {
+            r.read_exact(&mut byte).ok()?;
+            if byte[0] != 0xFF { break byte[0]; }
+        };
+        if matches!(m, 0x00 | 0xD9 | 0xDA) { return None; }
+        if m == 0x01 || (0xD0..=0xD8).contains(&m) { continue; }
+        let mut lb = [0u8; 2];
+        r.read_exact(&mut lb).ok()?;
+        let len = u16::from_be_bytes(lb) as usize;
+        if len < 2 { return None; }
+        if matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && len >= 7 {
+            let mut sof = [0u8; 5];
+            r.read_exact(&mut sof).ok()?;
+            let h = u16::from_be_bytes([sof[1], sof[2]]) as u32;
+            let w = u16::from_be_bytes([sof[3], sof[4]]) as u32;
+            return (w > 0 && h > 0).then(|| (w.max(h) as i32).clamp(64, 4096));
+        }
+        r.seek(SeekFrom::Current((len - 2) as i64)).ok()?;
+    }
+    None
+}
+
+/// 读取 PNG / BMP / WebP / JPEG 原生最大边长，避免小图集在高分桶重复解码，同时让非 PNG 4K 图集也能保持 4096 清晰度
+fn img_max_dim(file: &str) -> i32 {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(file) else { return 4096 };
+    let mut b = [0u8; 32];
+    let n = f.read(&mut b).unwrap_or(0);
+    if let Some(dim) = img_header_max_dim(&b[..n]) { return dim; }
+    if n >= 2 && b[0] == 0xFF && b[1] == 0xD8 {
+        if let Some(dim) = jpeg_max_dim(&mut f) { return dim; }
+    }
+    4096
 }
 
 /// 把用不着的内存还给系统。打开一次应用面板要解开两百来个图标，关掉后这些内存已经释放，
@@ -2603,14 +2755,20 @@ impl App {
         self.raise_sensors(raised);
     }
 
-    /// 切窗、Win+D 或每秒检查一次：先修复被普通/置顶窗口或桌面壳层盖住的顶栏、Dock、岛与非桌面插件图层，再恢复感应条与弹层。
+    /// 切窗、Win+D 或每秒检查一次：先修复被普通/置顶窗口或桌面壳层盖住的顶栏、Dock、岛与非桌面插件图层，再保持感应条全量独立扫描，最后合并恢复弹层。
     pub(crate) fn heal_z_order(&self) {
         self.lift_sunk();
-        let mut affected = Vec::new();
+        let mut layer_raised = Vec::new();
         if crate::dock::live_cursor() {
-            self.heal_top_layers(&mut affected);
+            self.heal_top_layers(&mut layer_raised);
         }
+        let mut affected = Vec::new();
         self.repair_sensors(&mut affected);
+        for w in layer_raised {
+            if !affected.iter().any(|a| a.hwnd == w.hwnd) {
+                affected.push(w);
+            }
+        }
         self.raise_overlays(&affected, true);
     }
 
@@ -3079,5 +3237,84 @@ mod tests {
         assert_eq!(prev_match_color(Some((2, 0x202124))), Some(0x202124));
         assert_eq!(prev_match_color(Some((1, 0))), None);
         assert_eq!(prev_match_color(Some((3, 0))), None);
+    }
+
+    #[test]
+    fn image_headers_support_4096_across_formats() {
+        // PNG 1024x512 & 4096x2048
+        let mut png = [0u8; 24];
+        png[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&1024u32.to_be_bytes());
+        png[20..24].copy_from_slice(&512u32.to_be_bytes());
+        assert_eq!(super::img_header_max_dim(&png), Some(1024));
+        png[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        assert_eq!(super::img_header_max_dim(&png), Some(4096));
+
+        // BMP 4096x-3000 (top-down negative height)
+        let mut bmp = [0u8; 26];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&4096i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-3000i32).to_le_bytes());
+        assert_eq!(super::img_header_max_dim(&bmp), Some(4096));
+
+        // WebP VP8X 4096x2048
+        let mut webp_x = [0u8; 30];
+        webp_x[0..4].copy_from_slice(b"RIFF");
+        webp_x[8..12].copy_from_slice(b"WEBP");
+        webp_x[12..16].copy_from_slice(b"VP8X");
+        let (wm1, hm1) = (4095u32, 2047u32);
+        webp_x[24..27].copy_from_slice(&wm1.to_le_bytes()[0..3]);
+        webp_x[27..30].copy_from_slice(&hm1.to_le_bytes()[0..3]);
+        assert_eq!(super::img_header_max_dim(&webp_x), Some(4096));
+
+        // WebP VP8L 3072x1536
+        let mut webp_l = [0u8; 30];
+        webp_l[0..4].copy_from_slice(b"RIFF");
+        webp_l[8..12].copy_from_slice(b"WEBP");
+        webp_l[12..16].copy_from_slice(b"VP8L");
+        webp_l[20] = 0x2f;
+        let bits = (3071u32 & 0x3fff) | ((1535u32 & 0x3fff) << 14);
+        webp_l[21..25].copy_from_slice(&bits.to_le_bytes());
+        assert_eq!(super::img_header_max_dim(&webp_l), Some(3072));
+
+        // WebP VP8 lossy 2880x1920
+        let mut webp_v = [0u8; 30];
+        webp_v[0..4].copy_from_slice(b"RIFF");
+        webp_v[8..12].copy_from_slice(b"WEBP");
+        webp_v[12..16].copy_from_slice(b"VP8 ");
+        webp_v[23..26].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        webp_v[26..28].copy_from_slice(&2880u16.to_le_bytes());
+        webp_v[28..30].copy_from_slice(&1920u16.to_le_bytes());
+        assert_eq!(super::img_header_max_dim(&webp_v), Some(2880));
+
+        // JPEG SOF0 3840x2160 after APP0
+        let jpeg = [
+            0xFF, 0xD8,
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x08, 0x70, 0x0F, 0x00, 0x01, 0x01, 0x11, 0x00,
+            0xFF, 0xD9,
+        ];
+        assert_eq!(super::jpeg_max_dim(&mut std::io::Cursor::new(&jpeg)), Some(3840));
+    }
+
+    #[test]
+    fn trim_pic_versions_caps_entries_per_file() {
+        let mut map: HashMap<String, Option<u32>> = HashMap::new();
+        let tail = "12345:C:\\plug\\a.png";
+        let other = format!("{}256:12345:C:\\plug\\b.png", super::PIC);
+        map.insert(other.clone(), Some(99));
+        for sz in [128, 192, 256, 320, 384, 512, 640, 768, 896, 1024] {
+            let k = format!("{}{sz}:{tail}", super::PIC);
+            map.insert(k.clone(), Some(sz as u32));
+            super::trim_pic_versions(&mut map, tail, &k, sz, true, super::MAX_PIC_SIZES_PER_FILE);
+        }
+        let a_sizes: Vec<i32> = map.keys()
+            .filter_map(|k| super::pic_key_parts(k).filter(|(_, tl)| *tl == tail).map(|(sz, _)| sz))
+            .collect();
+        assert_eq!(a_sizes.len(), super::MAX_PIC_SIZES_PER_FILE);
+        assert!(a_sizes.contains(&1024));
+        assert!(map.contains_key(&other));
     }
 }

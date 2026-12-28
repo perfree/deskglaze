@@ -67,7 +67,11 @@ pub fn parse(s: &str) -> Vec<Op> { s.split(';').filter_map(op).take(MAX).collect
 
 /// 整张动作图要多大的：取整到 2 的幂，忽大忽小时不会每帧重新读一份
 fn sheet([_, _, w, h, c, r, _]: &[f32; 7], k: f32) -> i32 { (((w.abs() * c.floor()).max(h * r.floor()) * k).ceil().clamp(64.0, 4096.0) as u32).next_power_of_two() as i32 }
-fn photo([_, _, w, h, _]: &[f32; 5], k: f32) -> i32 { (w.max(*h) * k).ceil().clamp(8.0, 1024.0) as i32 }
+/// 普通图片尺寸：小图标保持精确像素，大图按档位分桶（65..=512 按 64px、513..=1024 按 128px），避免连续缩放攒出上百份位图缓存
+fn photo([_, _, w, h, _]: &[f32; 5], k: f32) -> i32 {
+    let n = (w.max(*h) * k).ceil().clamp(8.0, 1024.0) as i32;
+    if n <= 64 { n } else if n <= 512 { (n + 63) & !63 } else { (n + 127) & !127 }
+}
 /// 画这些指令要用到的图片：(文件名, 大小)
 pub fn pics(v: &[Op], k: f32, scale: f32) -> impl Iterator<Item = (&str, i32)> {
     v.iter().filter_map(move |o| match o { Op::Img(a, f) if a[2] > 0.0 && a[3] > 0.0 => Some((f.as_str(), photo(a, k * scale))), Op::Sprite(a, f, _) => Some((f.as_str(), sheet(a, k * scale))), _ => None })
@@ -131,6 +135,7 @@ mod tests {
         assert_eq!(parse("sprite 0 0 -20 10 4 2 7 a.png 36000000090"), parse("sprite 0 0 -20 10 4 2 7 a.png 90"));
         assert_eq!(pics(&parse("sprite 0 0 20 10 4 2 7 a.png; rect 0 0 1 1 1 fg; img 0 0 30 20 0 b.png"), 1.0, 1.5).collect::<Vec<_>>(), [("a.png", 128), ("b.png", 45)]);
         assert_eq!(pics(&parse("sprite 0 0 112 97 12 8 0 a.png; sprite 0 0 260 226 12 8 0 b.png"), 1.0, 1.25).collect::<Vec<_>>(), [("a.png", 2048), ("b.png", 4096)]);
+        assert_eq!(pics(&parse("img 0 0 65 40 0 a.png; img 0 0 513 200 0 b.png; img 0 0 900 900 0 c.png"), 1.0, 1.0).collect::<Vec<_>>(), [("a.png", 128), ("b.png", 640), ("c.png", 1024)]);
         // 写错的那条跳过，不影响别的
         assert_eq!(parse("; blob 1; rect 1 2 3; circle NaN 1 1 fg; circle inf 1 1 fg; circle 1 1 1 red; circle 1 1 1 #12; poly 1 fg 1 1 2; poly 1 fg 1 1; text 0 0 1 1 9 l fg ; line 0 0 1 1 1 fg").len(), 1);
         assert_eq!(parse("circle 9e9 -9e9 1 fg"), [Op::Circle([4000.0, -4000.0, 1.0], Ink::Fg)]);
