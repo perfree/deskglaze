@@ -2068,8 +2068,15 @@ impl Gpu {
     fn mid_hwnd(&self) -> Option<HWND> { self.mid.borrow().as_ref().map(|m| m.hwnd.0) }
     fn normalize_layer(layer: Layer, own_mid: Option<HWND>) -> Layer {
         match layer {
-            Layer::Top(after) => Layer::Top(after.filter(|h| topmost(*h))),
+            Layer::Top(after) => Layer::Top(after),
             Layer::Mid(z) => Layer::Mid(if own_mid == Some(z) { HWND_TOP } else { z }),
+        }
+    }
+    fn layer_target_valid(layer: Layer) -> bool {
+        match layer {
+            Layer::Top(None) | Layer::Mid(HWND_TOP) => true,
+            Layer::Top(Some(h)) => topmost(h),
+            Layer::Mid(z) => unsafe { IsWindow(Some(z)) }.as_bool() && !topmost(z),
         }
     }
     fn cache_key(layer: Layer) -> (bool, isize) {
@@ -2082,35 +2089,73 @@ impl Gpu {
     fn drag_cache_valid(up: bool, on_top: bool, cached_z: isize, above: HWND, target_prev: Option<HWND>, own_mid: Option<HWND>) -> bool {
         up && !on_top && cached_z == above.0 as isize && own_mid.is_some() && target_prev == own_mid
     }
-    fn show_top(&self, after: Option<HWND>) -> Result<()> {
+    fn show_top(&self, after: Option<HWND>) -> std::result::Result<(), PlaceErr> {
         // 置顶画布绝不插到普通窗口后面，避免掉进普通层；
-        // 系统会给覆盖层挂隐藏输入法窗口，必须带 SWP_NOOWNERZORDER 避免偶发置顶失效
-        let z = after.filter(|h| topmost(*h)).unwrap_or(HWND_TOPMOST);
+        // 相对置顶（Some(h)）在目标取消置顶/失效/UIPI 拒绝时返回可恢复定位错误，绝不静默升级为绝对 HWND_TOPMOST 盖住其他置顶窗口；
+        // 仅在调用方显式请求绝对置顶（None）时，针对隐藏 IME 窗口导致的偶发置顶失效做 HWND_TOP -> HWND_TOPMOST 重试
         let swp = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let switched = !self.on_top.get();
-        let placed = unsafe {
-            (|| -> Result<HWND> {
-                if switched {
-                    let face = self.face.borrow();
-                    hang(&self.top.vis, &face, self.desk)?;
-                    self.comp.Commit()?;
+        if let Some(h) = after {
+            if h == self.top.hwnd.0 || !topmost(h) {
+                if !switched && self.up.replace(false) {
+                    unsafe { let _ = ShowWindow(self.top.hwnd.0, SW_HIDE); }
                 }
-                let ok = SetWindowPos(self.top.hwnd.0, Some(z), 0, 0, 0, 0, swp | SWP_SHOWWINDOW).is_ok()
-                    && topmost(self.top.hwnd.0)
-                    && IsWindowVisible(self.top.hwnd.0).as_bool();
-                if ok { return Ok(z); }
-                // 目标刚取消置顶或关闭、或隐藏 IME 窗口导致系统偶发未置顶/未显示：先提到前再置顶重试一次
-                let _ = SetWindowPos(self.top.hwnd.0, Some(HWND_TOP), 0, 0, 0, 0, swp | SWP_SHOWWINDOW);
-                SetWindowPos(self.top.hwnd.0, Some(HWND_TOPMOST), 0, 0, 0, 0, swp | SWP_SHOWWINDOW)?;
-                if !topmost(self.top.hwnd.0) || !IsWindowVisible(self.top.hwnd.0).as_bool() {
-                    return Err(windows::core::Error::empty());
+                return Err(PlaceErr::TargetGone);
+            }
+        }
+        if switched {
+            let bound = {
+                let face = self.face.borrow();
+                unsafe { hang(&self.top.vis, &face, self.desk).and_then(|()| self.comp.Commit()) }
+            };
+            if let Err(e) = bound {
+                unsafe {
+                    let _ = self.top.vis.SetContent(None);
+                    let _ = self.comp.Commit();
                 }
-                Ok(HWND_TOPMOST)
-            })()
+                return Err(PlaceErr::Fatal(e));
+            }
+        }
+        let placed: std::result::Result<HWND, PlaceErr> = unsafe {
+            match after {
+                None => {
+                    let ok = SetWindowPos(self.top.hwnd.0, Some(HWND_TOPMOST), 0, 0, 0, 0, swp | SWP_SHOWWINDOW).is_ok()
+                        && topmost(self.top.hwnd.0)
+                        && IsWindowVisible(self.top.hwnd.0).as_bool();
+                    if ok {
+                        Ok(HWND_TOPMOST)
+                    } else {
+                        // 隐藏 IME 窗口导致系统偶发未置顶/未显示：先提到前再置顶重试一次
+                        let _ = SetWindowPos(self.top.hwnd.0, Some(HWND_TOP), 0, 0, 0, 0, swp | SWP_SHOWWINDOW);
+                        match SetWindowPos(self.top.hwnd.0, Some(HWND_TOPMOST), 0, 0, 0, 0, swp | SWP_SHOWWINDOW) {
+                            Ok(()) if topmost(self.top.hwnd.0) && IsWindowVisible(self.top.hwnd.0).as_bool() => Ok(HWND_TOPMOST),
+                            Ok(()) => Err(PlaceErr::Fatal(windows::core::Error::empty())),
+                            Err(e) => Err(PlaceErr::Fatal(e)),
+                        }
+                    }
+                }
+                Some(h) => {
+                    let res = SetWindowPos(self.top.hwnd.0, Some(h), 0, 0, 0, 0, swp | SWP_SHOWWINDOW);
+                    let still_top = topmost(self.top.hwnd.0);
+                    let visible = IsWindowVisible(self.top.hwnd.0).as_bool();
+                    if res.is_ok() && still_top && visible {
+                        Ok(h)
+                    } else {
+                        // 若目标在定位瞬间取消置顶并把 top 拖出置顶层（!still_top），返回 Fatal 由上层重建干净的 top Stage
+                        Err(match res {
+                            Err(e) if still_top && is_uipi_denied(&e) => PlaceErr::UipiDenied,
+                            Err(e) if still_top && (is_target_invalid(&e) || !IsWindow(Some(h)).as_bool() || !topmost(h)) => PlaceErr::TargetGone,
+                            Err(e) => PlaceErr::Fatal(e),
+                            Ok(()) => PlaceErr::Fatal(windows::core::Error::empty()),
+                        })
+                    }
+                }
+            }
         };
         let final_z = match placed {
             Ok(z) => z,
             Err(e) => {
+                unsafe { let _ = ShowWindow(self.top.hwnd.0, SW_HIDE); }
                 if switched {
                     unsafe {
                         let _ = self.top.vis.SetContent(None);
@@ -2131,7 +2176,7 @@ impl Gpu {
                     let _ = m.vis.SetContent(None);
                     let _ = self.comp.Commit();
                     if IsWindowVisible(m.hwnd.0).as_bool() {
-                        return Err(windows::core::Error::empty());
+                        return Err(PlaceErr::Fatal(windows::core::Error::empty()));
                     }
                 }
             }
@@ -2145,9 +2190,12 @@ impl Gpu {
     /// 不静默升级为置顶，也不越过不可访问的普通窗口
     fn show(&self, layer: Layer) -> std::result::Result<(), PlaceErr> {
         match layer {
-            Layer::Top(after) => self.show_top(after).map_err(PlaceErr::Fatal),
+            Layer::Top(after) => self.show_top(after),
             Layer::Mid(raw_z) => {
-                if raw_z != HWND_TOP && topmost(raw_z) {
+                if raw_z != HWND_TOP && (topmost(raw_z) || !unsafe { IsWindow(Some(raw_z)) }.as_bool()) {
+                    if !self.on_top.get() && self.up.replace(false) {
+                        if let Some(m) = self.mid.borrow().as_ref() { park(m.hwnd.0); }
+                    }
                     return Err(PlaceErr::TargetGone);
                 }
                 let mut slot = self.mid.borrow_mut();
@@ -2216,11 +2264,13 @@ impl Gpu {
             }
         }
     }
-    /// 同 show，已经在那个位置就不动
+    /// 同 show，已经在那个位置且目标层级仍有效就不动
     fn place(&self, layer: Layer) -> std::result::Result<(), PlaceErr> {
         let norm = Self::normalize_layer(layer, self.mid_hwnd());
         let (want_top, z) = Self::cache_key(norm);
-        if self.up.get() && self.on_top.get() == want_top && self.z.get() == z { return Ok(()); }
+        if self.up.get() && self.on_top.get() == want_top && self.z.get() == z && Self::layer_target_valid(norm) {
+            return Ok(());
+        }
         self.show(norm)
     }
     /// 拖动专用定位：先确认目标窗口仍有效，再除缓存键外核验普通层画布当前实际紧贴在 target 正前方，避免重排后误命中缓存
@@ -3938,8 +3988,19 @@ mod tests {
             // 1. 刚建好就 drag 最前窗口（HWND_TOP）：必须切到普通层画布，不能带着 WS_EX_TOPMOST 压住顶栏和 Dock
             assert_eq!(below_layer(app1), Layer::Mid(app1));
             assert_eq!(below_layer(pinned), Layer::Top(Some(pinned)));
-            assert_eq!(Gpu::normalize_layer(Layer::Top(Some(app1)), None), Layer::Top(None));
+            assert_eq!(Gpu::normalize_layer(Layer::Top(Some(app1)), None), Layer::Top(Some(app1)));
             assert_eq!(Gpu::normalize_layer(Layer::Top(Some(pinned)), None), Layer::Top(Some(pinned)));
+            // 1a. 相对置顶（Layer::Top(Some(h))）在目标取消置顶或为普通窗口时必须拒绝并隐藏画布，绝不升级为绝对 HWND_TOPMOST
+            assert!(matches!(g.place(Layer::Top(Some(app1))), Err(PlaceErr::TargetGone)));
+            assert!(!g.up.get() && !IsWindowVisible(g.top.hwnd.0).as_bool());
+            g.place(Layer::Top(Some(pinned))).unwrap();
+            assert!(g.up.get() && g.on_top.get() && topmost(g.top.hwnd.0) && IsWindowVisible(g.top.hwnd.0).as_bool());
+            SetWindowPos(pinned, Some(HWND_NOTOPMOST), 0, 0, 0, 0, swp).unwrap();
+            assert!(!topmost(pinned));
+            assert!(matches!(g.place(Layer::Top(Some(pinned))), Err(PlaceErr::TargetGone)));
+            assert!(!g.up.get() && topmost(g.top.hwnd.0) && !IsWindowVisible(g.top.hwnd.0).as_bool());
+            SetWindowPos(pinned, Some(HWND_TOPMOST), 0, 0, 0, 0, swp).unwrap();
+            assert!(topmost(pinned));
             g.clear();
             g.present().unwrap();
             g.place_drag(app1, HWND_TOP).unwrap();
@@ -3993,13 +4054,15 @@ mod tests {
             let _ = DestroyWindow(dead);
             assert!(matches!(g.place(Layer::Mid(dead)), Err(PlaceErr::TargetGone)));
             assert!(matches!(g.place_drag(dead, HWND_TOP), Err(PlaceErr::TargetGone)));
-            assert!(g.on_top.get());
+            assert!(g.on_top.get() && g.up.get());
 
-            // 6. hide() 后两块画布都隐藏，且各自保持层级不变
+            // 6. hide() 后两块画布都隐藏，且各自保持层级不变；已隐藏状态下相对置顶收到失效句柄不得把画布升为置顶显示
             g.hide().unwrap();
             assert!(topmost(g.top.hwnd.0) && !IsWindowVisible(g.top.hwnd.0).as_bool());
             assert!(!topmost(mid_hwnd) && !IsWindowVisible(mid_hwnd).as_bool());
             assert!(!g.dirty.get() && g.whole.get() && g.last.get().is_none());
+            assert!(matches!(g.place(Layer::Top(Some(dead))), Err(PlaceErr::TargetGone)));
+            assert!(g.on_top.get() && !g.up.get() && topmost(g.top.hwnd.0) && !IsWindowVisible(g.top.hwnd.0).as_bool());
 
             // 7. 模拟已向共享交换链提交画面后定位失败（如拖动首帧或中途遇 UIPI 拒绝，up == false 但 dirty == true）：
             // hide() 仍必须透明清屏并重置脏矩形状态，随后复用同一 Gpu 启动置顶动画不残留旧画面状态
