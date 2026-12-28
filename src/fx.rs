@@ -1907,7 +1907,8 @@ unsafe fn aim(ctx: &ID3D11DeviceContext, a: RECT) { ctx.RSSetViewports(Some(&[D3
 
 impl Gpu {
     /// 画布先建在窗口 h 所在的屏上
-    fn new(h: HWND) -> Result<Gpu> {
+    fn new(h: HWND) -> Result<Gpu> { Self::new_with_studio(h, !crate::sys::win10()) }
+    fn new_with_studio(h: HWND, with_studio: bool) -> Result<Gpu> {
         let none = windows::core::Error::empty;
         unsafe {
             let (mut dev, mut ctx) = (None, None);
@@ -1918,7 +1919,6 @@ impl Gpu {
             let dxgi: IDXGIDevice = dev.cast()?;
             // 最多排一帧：跟手，也让「画过几帧」和「上了屏」对得上
             if let Ok(d) = dxgi.cast::<IDXGIDevice1>() { let _ = d.SetMaximumFrameLatency(1); }
-            let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
             // 着色器只编译一次：空闲十几秒就会释放显卡资源，下次动画重建时不必再编译
             static CODE: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
             let (v, p) = match CODE.get() { Some(c) => c, None => { let c = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?); CODE.get_or_init(|| c) } };
@@ -1959,7 +1959,12 @@ impl Gpu {
             ctx.OMSetBlendState(bl.as_ref(), None, u32::MAX);
             ctx.RSSetState(rs.as_ref());
             aim(&ctx, area);
-            let studio = if crate::sys::win10() { None } else { Some(Rc::new(Studio::new(&dev, &winrt, desk)?)) };
+            let studio = if with_studio {
+                let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+                Some(Rc::new(Studio::new(&dev, &winrt, desk)?))
+            } else {
+                None
+            };
             Ok(Gpu { dev, ctx, vb, cb, top, mid: std::cell::RefCell::new(None), face: face.into(), comp, desk, need: Cell::default(), loose: Cell::new(false), studio, up: Cell::new(false), on_top: Cell::new(true), z: Cell::new(0), drawn: Cell::new(None), last: Cell::new(None), whole: Cell::new(true), dirty: Cell::new(false) })
         }
     }
@@ -2218,8 +2223,11 @@ impl Gpu {
         if self.up.get() && self.on_top.get() == want_top && self.z.get() == z { return Ok(()); }
         self.show(norm)
     }
-    /// 拖动专用定位：除缓存键外，必须确认普通层画布当前实际紧贴在 target 正前方，避免重排后误命中缓存
+    /// 拖动专用定位：先确认目标窗口仍有效，再除缓存键外核验普通层画布当前实际紧贴在 target 正前方，避免重排后误命中缓存
     fn place_drag(&self, target: HWND, above: HWND) -> std::result::Result<(), PlaceErr> {
+        if !unsafe { IsWindow(Some(target)) }.as_bool() {
+            return Err(PlaceErr::TargetGone);
+        }
         let own_mid = self.mid_hwnd();
         let norm = if own_mid == Some(above) { HWND_TOP } else { above };
         let target_prev = unsafe { GetWindow(target, GW_HWNDPREV) }.ok();
@@ -3918,7 +3926,8 @@ mod tests {
         unsafe {
             unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), lpszClassName: crate::GLASS_CLASS, ..Default::default() });
-            let g = Gpu::new(HWND::default()).expect("Gpu::new 应能在当前桌面环境初始化");
+            // 该测试仅验证双阶段画布的 Z 序隔离与交换链清理，不依赖 WGC 捕获会话（无头 CI 环境不可创建 WGC）
+            let g = Gpu::new_with_studio(HWND::default(), false).expect("Gpu::new_with_studio 应能在当前桌面环境初始化");
             let make = |ex| CreateWindowExW(ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), PCWSTR::null(), WS_POPUP, -30000, -30000, 10, 10, None, None, None, None).unwrap();
             let (app1, app2, pinned) = (make(WINDOW_EX_STYLE(0)), make(WINDOW_EX_STYLE(0)), make(WS_EX_TOPMOST));
             let swp = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
@@ -3983,6 +3992,7 @@ mod tests {
             let dead = make(WINDOW_EX_STYLE(0));
             let _ = DestroyWindow(dead);
             assert!(matches!(g.place(Layer::Mid(dead)), Err(PlaceErr::TargetGone)));
+            assert!(matches!(g.place_drag(dead, HWND_TOP), Err(PlaceErr::TargetGone)));
             assert!(g.on_top.get());
 
             // 6. hide() 后两块画布都隐藏，且各自保持层级不变

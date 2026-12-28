@@ -1062,9 +1062,28 @@ impl Surface {
                 }
                 let desk_at_top = IsWindowVisible(d).as_bool()
                     && follow_after(prev_window_checked(d), is_top) == Some(HWND_TOP);
+                // 提交 HWND_TOP 后再核实 self.hwnd 与桌面 d 之间没有插进可见普通应用窗口（跳过自身伴随玻璃层与不可见辅助窗）
+                let still_above_desk = || {
+                    let under = self.under();
+                    let mut cur = GetWindow(d, GW_HWNDPREV).ok();
+                    for _ in 0..64 {
+                        let Some(w) = cur else { return false };
+                        if w == self.hwnd { return true; }
+                        if under != Some(w)
+                            && !is_top(w)
+                            && IsWindowVisible(w).as_bool()
+                            && crate::tasks::cloaked(w) == 0
+                        {
+                            return false;
+                        }
+                        cur = GetWindow(w, GW_HWNDPREV).ok();
+                    }
+                    false
+                };
                 let recovered = desk_at_top
                     && SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, f).is_ok()
-                    && !is_top(self.hwnd);
+                    && !is_top(self.hwnd)
+                    && still_above_desk();
                 if !recovered {
                     self.raise();
                     return;
