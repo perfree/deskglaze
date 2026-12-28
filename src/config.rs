@@ -139,7 +139,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
+        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
         desk_ink = false, isle_multi = false, dock_tray = false,
     }

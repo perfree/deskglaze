@@ -78,6 +78,7 @@ pub const T_LAYER: usize = 39;
 /// 音柱两次重画至少隔这么久：高刷新率的屏幕上也只画每秒 60 到 80 次，60 Hz 的屏幕还是逐帧
 const BEAT: std::time::Duration = std::time::Duration::from_millis(12);
 pub const T_UPDATE: usize = 40;
+pub const T_CALDAV: usize = 48;
 pub const T_SAVE: usize = 42;
 /// 收起滚轮调音量时的音量条，见 osd.rs
 pub const T_OSD: usize = 43;
@@ -985,6 +986,8 @@ impl App {
         if a.cfg.tray_host { tray::start(ctl); }
         if a.cfg.admin { admin::start(ctl); }
         a.arts_sync();
+        crate::caldav::restore();
+        if crate::caldav::has_enabled() { crate::caldav::sync(ctl.0 as isize); }
         a.arrange();
         tasks::set_shots_enabled(a.cfg.previews);
         if a.cfg.previews && !cfg!(feature = "shot") { tasks::load_shots(); }
@@ -1006,6 +1009,7 @@ impl App {
         a.timer(T_WARM, 5000);
         a.timer(T_DESK, 3000);
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
+        if crate::caldav::has_enabled() { a.timer(T_CALDAV, 60_000); }
         crate::watch_windows(a.cfg.genie, a.cfg.wobble);
         crate::winkey::set_target(ctl);
         crate::winkey::ui_heartbeat();
@@ -2160,6 +2164,11 @@ impl App {
             });
         }
     }
+    /// 日历：默认自动同步，打开日历面板时也会刷新
+    pub fn calendar_tick(&mut self) {
+        self.timer(T_CALDAV, 900_000);
+        if crate::caldav::has_enabled() { crate::caldav::sync(self.ctl.0 as isize); }
+    }
 
     /// 应用面板的悬浮动画：只在有格子还没停稳时重画
     fn lift_tick(&mut self) {
@@ -2437,6 +2446,7 @@ impl App {
             Ev::Timer(T_PANEL_IN) => self.on_pop(|a| a.panel_input_flush()),
             Ev::Timer(T_BEAT) => self.isle_beat(),
             Ev::Timer(T_UPDATE) => self.update_tick(),
+            Ev::Timer(T_CALDAV) => { self.calendar_tick(); }
             Ev::Timer(T_SAVE) => { self.untimer(T_SAVE); if self.cfg_unsaved { self.save_cfg(); } }
             Ev::Timer(T_ISLE) => { self.untimer(T_ISLE); self.island_settle(); }
             Ev::Timer(T_FLASH) => {
@@ -2910,6 +2920,7 @@ impl App {
             NOTE_SLOT => { self.draw_bar(); self.draw_prefs(); }
             NOTE_PICS => self.prefs_soon(),
             NOTE_UPDATE => self.update_note(),
+            NOTE_CALENDAR => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Clock, .. })) { a.draw_pop(); }),
             // 清单取回来了，或者装好了一个插件
             NOTE_STORE => { self.plug_reload(false); self.draw_prefs(); self.update_note(); }
             NOTE_HOT => {

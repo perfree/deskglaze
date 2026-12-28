@@ -273,7 +273,24 @@ impl Found {
 #[derive(Default)]
 struct Tip { /** 作者 · 版本 */ meta: String, by: String, repo: String, /** 源代码的网页 */ page: String, /** 有更新时是「旧 → 新」 */ ver: String, /** 等着确认时，要确认的事 */ ask: String, /** 更新按钮 */ up: Option<(&'static str, Act)> }
 struct Rows<'a> { g: &'a Gfx, hits: &'a mut Vec<(R, Act)>, m: (f32, f32), y: f32, top: f32, bot: f32, o: Opts, tall: &'a std::cell::RefCell<Vec<f32>>, gi: usize, from: Option<f32>, last: f32, glide: &'a crate::glide::Glide,
-    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry>, /** 插件页选的分类 */ plug: &'a str, /** 上一条说明写到哪 */ noted: f32, /** 正在输入的框 */ focus: Option<&'a str> }
+    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry>, /** 插件页选的分类 */ plug: &'a str, /** 上一条说明写到哪 */ noted: f32, /** 正在输入的框 */ focus: Option<&'a str>, /** 文本框里的内容是否已全选 */ sel: bool, /** 日历页正在编辑的来源和草稿 */ cal_src: &'a str, auth: bool, draft: Option<&'a str>, /** 光标的位置，给输入法候选窗定位用 */ caret: &'a std::cell::Cell<(f32, f32)> }
+fn cal_key(id: &str, field: &str) -> String { format!("cal:{id}:{field}") }
+pub(crate) fn cal_target(key: &str) -> Option<(&str, &str)> {
+    let (id, field) = key.strip_prefix("cal:")?.rsplit_once(':')?;
+    matches!(field, "name" | "url" | "account" | "pass").then_some((id, field))
+}
+/// 日历来源某个字段当前保存的值；密码取自加密的凭据文件
+fn cal_value(id: &str, field: &str) -> String {
+    if field == "pass" { return crate::caldav::secret(id); }
+    crate::caldav::sources().into_iter().find(|s| s.id == id).map(|s| match field {
+        "name" => s.name, "url" => s.url, "account" => s.account, _ => String::new(),
+    }).unwrap_or_default()
+}
+/// 撤销历史里往前或往后走一步，走到头就不动
+fn hist_index(at: usize, len: usize, dir: i32) -> Option<usize> {
+    let to = at as i64 + dir as i64;
+    (to >= 0 && (to as usize) < len).then_some(to as usize)
+}
 impl Rows<'_> {
     fn x(&self) -> f32 { self.cx + 30.0 }
     /// 控件的左、右边缘
@@ -581,8 +598,17 @@ impl Rows<'_> {
         // 太长时显示末尾，光标始终可见
         let mut s = v;
         while g.width(s, 12.5, false) > r.w - 20.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
+        // 全选：把文字垫上一层强调色
+        if on && self.sel && !s.is_empty() {
+            let tw = g.width(s, 12.5, false).min(r.w - 18.0);
+            g.fill(R::new(r.x + 6.0, r.y + 4.0, tw + 6.0, r.h - 8.0), 4.0, C { a: 0.30, ..g.accent });
+        }
         g.text(s, R::new(r.x + 9.0, r.y, r.w - 12.0, r.h), 12.5, false, Al::L, g.fg());
-        if on { g.fill(R::new(r.x + 10.0 + g.width(s, 12.5, false), r.y + 5.0, 1.5, 16.0), 0.0, g.accent); }
+        if on {
+            let cx = r.x + 10.0 + g.width(s, 12.5, false).min(r.w - 20.0);
+            g.fill(R::new(cx, r.y + 5.0, 1.5, 16.0), 0.0, g.accent);
+            if !g.dry.get() { self.caret.set((cx, r.y + 4.0)); }
+        }
         self.hit(r, a);
         self.y += 38.0;
     }
@@ -607,7 +633,11 @@ impl Rows<'_> {
             else { c.next_back(); s = c.as_str(); }
         }
         g.text(s, R::new(r.x + 9.0, r.y, r.w - 12.0, r.h), 12.5, false, Al::L, ink);
-        if on { g.fill(R::new(r.x + 10.0 + g.width(s, 12.5, false), r.y + 5.0, 1.5, 16.0), 0.0, g.accent); }
+        if on {
+            let cx = r.x + 10.0 + g.width(s, 12.5, false);
+            g.fill(R::new(cx, r.y + 5.0, 1.5, 16.0), 0.0, g.accent);
+            if !g.dry.get() { self.caret.set((cx, r.y + 4.0)); }
+        }
         g.fill(b, 7.0, g.track());
         if self.over(b) { g.fill(b, 7.0, g.hover()); }
         g.glyph(0xE70D, b, 9.5, g.fg2());
@@ -711,7 +741,7 @@ impl App {
             let secs = self.secs(tab);
             for sec in 0..secs.len().max(1) {
                 let n = log.borrow().len();
-                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None, plug: "", noted: f32::MIN, focus: None };
+                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None, plug: "", noted: f32::MIN, focus: None, sel: false, cal_src: "", auth: false, draft: None, caret: &self.caret };
                 self.page(&mut r);
                 r.end();
                 if let Some(t) = secs.get(sec) { for f in log.borrow_mut()[n..].iter_mut() { f.path.insert(1, t.to_string()); } }
@@ -747,6 +777,105 @@ impl App {
     }
     /// 提交输入时窗口可能正换在 pop 里，也可能不在
     fn draw_prefs_now(&mut self) { if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.draw_pop() } else { self.draw_prefs() } }
+
+    /// 设置页输入框的光标位置交给输入法：拼写串和候选窗跟着光标，不再跑到窗口左上角
+    pub fn ime_follow(&self, p: &Popup) {
+        if !matches!(p.kind, Kind::Settings) || p.focus.is_none() { return; }
+        let (x, y) = self.caret.get();
+        use windows::Win32::UI::Input::Ime::*;
+        let pt = POINT { x: (x * self.scale) as i32, y: (y * self.scale) as i32 };
+        unsafe {
+            let c = ImmGetContext(p.surf.hwnd);
+            if c.0.is_null() { return; }
+            let _ = ImmSetCompositionWindow(c, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: pt, ..Default::default() });
+            let _ = ImmSetCandidateWindow(c, &CANDIDATEFORM { dwStyle: CFS_CANDIDATEPOS, ptCurrentPos: POINT { y: pt.y + (24.0 * self.scale) as i32, ..pt }, ..Default::default() });
+            let _ = ImmReleaseContext(p.surf.hwnd, c);
+        }
+    }
+
+    /// 当前输入框此刻的文字
+    fn hist_text(&self, key: &str) -> Option<String> {
+        let p = self.prefs_ref()?;
+        if let Some((id, field)) = cal_target(key) {
+            return Some(p.draft.clone().unwrap_or_else(|| cal_value(id, field)));
+        }
+        if key == FIND { return Some(p.find.clone()); }
+        if key == feedback::FOCUS { return Some(feedback::DRAFT.lock().unwrap().text.clone()); }
+        if crate::dav::mine(key) {
+            let s = crate::dav::state().acc;
+            // 密码框显示的是圆点，历史里也只放看得见的那些点，撤销时才不会把真密码露出来
+            return Some(match key { crate::dav::URL => s.url, crate::dav::USER => s.user, _ => "•".repeat(s.pass.chars().count()) });
+        }
+        if p.page.as_deref() == Some(crate::store::PAGE) && key == "find" { return Some(p.query.clone()); }
+        p.draft.clone().or_else(|| {
+            let page = p.page.clone()?;
+            self.cfg.val(&page, key).map(str::to_string)
+        })
+    }
+    /// 把历史里的文字写回当前输入框
+    fn hist_put(&mut self, key: &str, text: String) {
+        if let Some((id, field)) = cal_target(key) {
+            let _ = (id, field);
+            if let Some(p) = self.prefs_mut() { p.draft = Some(text); p.sel_all = false; }
+            return;
+        }
+        if key == FIND {
+            if let Some(p) = self.prefs_mut() { p.find = text; }
+            self.look();
+            return;
+        }
+        if key == feedback::FOCUS { feedback::DRAFT.lock().unwrap().text = text; return; }
+        if crate::dav::mine(key) {
+            // 真密码不跟着圆点走：撤销到原样时保持原来的密码，撤销到空就是清空
+            if key != crate::dav::PASS || text.chars().count() != text.matches('•').count() || text.is_empty() {
+                crate::dav::edit(key, |s| *s = text);
+            }
+            return;
+        }
+        if let Some(p) = self.prefs_mut().filter(|p| p.page.as_deref() == Some(crate::store::PAGE)) {
+            if key == "find" { p.query = text; p.scroll = 0.0; return; }
+        }
+        if let Some(p) = self.prefs_mut() { p.draft = Some(text); p.sel_all = false; }
+    }
+    /// 一次改动后记进撤销历史（连续相同的不重复记）
+    fn hist_note(&mut self) {
+        let Some(key) = self.prefs_mut().and_then(|p| p.focus.clone()) else { return };
+        let Some(text) = self.hist_text(&key) else { return };
+        let Some(p) = self.prefs_mut() else { return };
+        if p.hist_key != key { p.hist_key = key.clone(); p.hist = vec![text.clone()]; p.hist_at = 0; return; }
+        if p.hist.get(p.hist_at) == Some(&text) { return; }
+        p.hist.truncate(p.hist_at + 1);
+        p.hist.push(text);
+        if p.hist.len() > 100 { p.hist.remove(0); }
+        p.hist_at = p.hist.len() - 1;
+    }
+    /// 点进输入框时把当前值作为撤销历史的起点
+    pub(crate) fn hist_begin(&mut self) {
+        // 再点一下同一个框不算重新开始，否则全选后按 Ctrl+Z 就撤不回去了
+        if self.prefs_mut().is_some_and(|p| p.focus.as_deref() == Some(p.hist_key.as_str()) && !p.hist.is_empty()) { return; }
+        let Some(key) = self.prefs_mut().and_then(|p| p.focus.clone()) else { return };
+        let Some(text) = self.hist_text(&key) else { return };
+        let Some(p) = self.prefs_mut() else { return };
+        p.hist_key = key;
+        p.hist = vec![text];
+        p.hist_at = 0;
+    }
+    /// 离开输入框后历史作废：换个字段不该还能撤出上一个字段的内容
+    fn hist_clear(&mut self) {
+        if let Some(p) = self.prefs_mut() { p.hist.clear(); p.hist_key.clear(); p.hist_at = 0; }
+    }
+    /// 撤销（dir = -1）或重做（dir = 1）
+    pub fn hist_step(&mut self, dir: i32) {
+        let Some(p) = self.prefs_mut() else { return };
+        let Some(key) = p.focus.clone() else { return };
+        if p.hist_key != key || p.hist.is_empty() { return; }
+        let Some(at) = hist_index(p.hist_at, p.hist.len(), dir) else { return };
+        p.hist_at = at;
+        let text = p.hist[p.hist_at].clone();
+        p.sel_all = false;
+        self.hist_put(&key, text);
+        self.draw_prefs_now();
+    }
 
     /// 鼠标一秒能报上千次，每次都挪窗口只会让系统忙不过来：Windows 10 上每帧最多一次，漏掉的由定时器补上
     pub fn win_drag_paced(&mut self, a: &Act) {
@@ -865,7 +994,11 @@ impl App {
         let mut s = p.find.as_str();
         while g.width(s, 12.5, false) > t.w - 4.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
         g.text(s, t, 12.5, false, Al::L, g.fg());
-        if on { g.fill(R::new(t.x + if s.is_empty() { -2.0 } else { g.width(s, 12.5, false) + 1.0 }, q.y + 7.0, 1.5, 16.0), 0.0, g.accent); }
+        if on {
+            let cx = t.x + if s.is_empty() { -2.0 } else { g.width(s, 12.5, false) + 1.0 };
+            g.fill(R::new(cx, q.y + 7.0, 1.5, 16.0), 0.0, g.accent);
+            if !g.dry.get() { self.caret.set((cx, q.y + 4.0)); }
+        }
         if !p.find.is_empty() {
             let x = R::new(q.x + q.w - 26.0, q.y + 4.0, 22.0, 22.0);
             if x.has(p.mouse.0, p.mouse.1) { g.fill(x, 11.0, g.hover()); }
@@ -960,7 +1093,7 @@ impl App {
         if k < 1.0 { g.sheer(view, k); }
         g.clip(Some(view));
         let y0 = top - p.scroll;
-        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), plug: &p.plug, noted: f32::MIN, focus: p.focus.as_deref() };
+        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), plug: &p.plug, noted: f32::MIN, focus: p.focus.as_deref(), sel: p.sel_all, cal_src: &p.cal_src, auth: p.cal_auth, draft: p.draft.as_deref(), caret: &self.caret };
         match page {
             Some(x) => self.page_plug(&mut r, x, p),
             _ if store => self.page_store(&mut r, p),
@@ -1419,9 +1552,13 @@ impl App {
             r.switch(t!("set.secs"), t!("set.secs.sub"), self.cfg.secs(), Act::Toggle("secs"));
             r.switch(t!("set.clock_lunar"), "", self.cfg.clock_lunar(), Act::Toggle("clock_lunar"));
             r.switch(t!("set.lunar"), t!("set.lunar.sub"), self.cfg.lunar, Act::Toggle("lunar"));
+            r.switch(t!("set.cal_show"), t!("set.cal_show.sub"), self.cfg.cal_show, Act::Toggle("cal_show"));
             r.flip(t!("set.week_sun"), "week_sun");
             r.note(t!("set.time.pills"));
             r.note(t!("set.time.note"));
+            r.head(t!("cal.sec"));
+            self.calendar_list(r);
+            r.note(t!("cal.foot"));
             return;
         }
         r.head(t!("tab.icons"));
@@ -1767,6 +1904,125 @@ impl App {
         r.note(t!("set.dav.note2"));
     }
 
+    /// 「顶栏 → 时间」小节里的日历来源：列表或某个来源的编辑
+    fn calendar_list(&self, r: &mut Rows) {
+        let g = r.g;
+        let fg = g.fg();
+        let sources = crate::caldav::sources();
+        let (err, _) = crate::caldav::status();
+        if !r.cal_src.is_empty() && sources.iter().any(|s| s.id == r.cal_src) { return self.calendar_edit(r); }
+        if sources.is_empty() {
+            let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, 132.0);
+            r.seen_in(q, t!("cal.empty"), t!("cal.foot"));
+            g.text(t!("cal.empty"), R::new(q.x + 20.0, q.y + 26.0, q.w - 40.0, 40.0), 13.0, false, Al::C, g.fg2());
+            r.hit(q, Act::CalSource(3, String::new()));
+            r.y += q.h + 8.0;
+        }
+        for src in &sources {
+            let kind = if src.kind == "caldav" { t!("cal.kind.caldav") } else { t!("cal.kind.ics") };
+            let sub = if src.account.is_empty() { format!("{kind} · {}", t!("cal.noaccount")) } else { format!("{kind} · {}", src.account) };
+            r.row();
+            r.seen(&src.name, &sub);
+            let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, 56.0);
+            if r.over(q) { g.fill(q.inset(3.0), 9.0, g.hover()); }
+            let b = R::new(r.x() + 2.0, r.y + 11.0, 34.0, 34.0);
+            g.fill(b, 9.0, rgba(if src.kind == "caldav" { 0xFF9500 } else { 0x0A84FF }, 0.18));
+            g.glyph(if src.kind == "caldav" { 0xE787 } else { 0xE774 }, b, 15.0, rgba(if src.kind == "caldav" { 0xFF9500 } else { 0x0A84FF }, 1.0));
+            g.text(&src.name, R::new(b.x + 46.0, r.y + 7.0, r.w - 220.0, 22.0), 13.5, true, Al::L, fg);
+            g.text(&sub, R::new(b.x + 46.0, r.y + 28.0, r.w - 220.0, 18.0), 11.0, false, Al::L, g.fg2());
+            let sw = R::new(r.e() - 42.0, r.y + 56.0 / 2.0 - 10.5, 40.0, 21.0);
+            let k = r.go(&src.name, "开关", src.enabled as u8 as f32);
+            g.fill(sw, 10.5, mix(g.track(), g.accent, k));
+            g.knob(R::new(sw.x + 2.0 + 13.0 * k, sw.y + 2.0, 23.0, 17.0));
+            r.hit(R::new(q.x, q.y, q.w - 52.0, q.h), Act::CalSource(6, src.id.clone()));
+            r.hit(sw, Act::CalSource(5, src.id.clone()));
+            r.y += q.h;
+            let error = crate::caldav::source_error(&src.id);
+            if !error.is_empty() { r.note(&format!("{}: {error}", t!("cal.failed"))); }
+        }
+        r.end();
+        // 添加：主按钮 CalDAV，旁边一个轻量的 ICS 订阅入口
+        let bw = g.width(t!("cal.add.caldav"), 12.5, false) + 46.0;
+        let b = R::new(r.cx + 18.0, r.y + 6.0, bw, 32.0);
+        g.fill(b, 16.0, g.accent);
+        if r.over(b) { g.fill(b, 16.0, rgba(0xFFFFFF, 0.10)); }
+        g.glyph(0xE710, R::new(b.x + 12.0, b.y, 16.0, b.h), 11.0, rgba(0xFFFFFF, 1.0));
+        g.text(t!("cal.add.caldav"), R::new(b.x + 30.0, b.y, b.w - 42.0, b.h), 12.5, true, Al::L, rgba(0xFFFFFF, 1.0));
+        r.seen(t!("cal.add.caldav"), t!("cal.add.ics"));
+        r.hit(b, Act::CalSource(3, String::new()));
+        let t = t!("cal.add.ics");
+        let w = g.width(t, 12.5, false) + 28.0;
+        let b2 = R::new(b.x + b.w + 8.0, b.y, w, 32.0);
+        if r.over(b2) { g.fill(b2, 16.0, g.hover()); }
+        g.text(t, b2, 12.5, false, Al::C, fg);
+        r.hit(b2, Act::CalSource(4, String::new()));
+        r.y += 46.0;
+        if !err.is_empty() { r.note(&err); }
+    }
+    /// 单个日历来源的编辑（在「顶栏 → 时间」小节内展开）
+    fn calendar_edit(&self, r: &mut Rows) {
+        let g = r.g;
+        let fg = g.fg();
+        let sources = crate::caldav::sources();
+        let (err, _) = crate::caldav::status();
+        let Some(src) = sources.into_iter().find(|s| s.id == r.cal_src) else {
+            r.note(t!("cal.empty"));
+            return;
+        };
+        let cur_focus = r.focus.map(str::to_string);
+        let cur_draft = r.draft.map(str::to_string);
+        let open = |field: &str| cur_focus.as_deref().and_then(cal_target).is_some_and(|(id, f)| id == src.id && f == field);
+        let val = |field: &str| -> String {
+            if open(field) {
+                return cur_draft.clone().unwrap_or_default();
+            }
+            cal_value(&src.id, field)
+        };
+        let back = R::new(r.cx + 18.0, r.y, 74.0, 28.0);
+        if r.over(back) { g.fill(back, 8.0, g.hover()); }
+        g.glyph(0xE72B, R::new(back.x + 4.0, back.y, 16.0, back.h), 11.0, g.accent);
+        g.text(t!("cal.back"), R::new(back.x + 24.0, back.y, back.w - 24.0, back.h), 12.5, true, Al::L, g.accent);
+        r.hit(back, Act::CalSource(7, String::new()));
+        let title = if src.kind == "caldav" { t!("cal.kind.caldav") } else { t!("cal.kind.ics") };
+        g.text(title, R::new(back.x + back.w + 4.0, back.y, 180.0, back.h), 12.5, false, Al::L, g.fg2());
+        r.y += 40.0;
+        r.head(t!("cal.sec"));
+        let key = |field: &str| cal_key(&src.id, field);
+        r.field(t!("cal.name"), &val("name"), open("name"), Act::PlugFocus(key("name")));
+        r.field(if src.kind == "caldav" { t!("cal.url.caldav") } else { t!("cal.url.ics") }, &val("url"), open("url"), Act::PlugFocus(key("url")));
+        let auth = r.auth || src.kind == "caldav";
+        if src.kind == "caldav" {
+            r.field(t!("cal.account"), &val("account"), open("account"), Act::PlugFocus(key("account")));
+            let focused = open("pass");
+            let shown = if focused { val("pass") } else if crate::caldav::has_credential(&src.id) { "•".repeat(8) } else { String::new() };
+            r.field(t!("cal.pass"), &shown, focused, Act::PlugFocus(key("pass")));
+        } else if auth {
+            // 订阅地址带账号时，认证信息按需展开
+            r.field(t!("cal.account"), &val("account"), open("account"), Act::PlugFocus(key("account")));
+            let focused = open("pass");
+            let shown = if focused { val("pass") } else if crate::caldav::has_credential(&src.id) { "•".repeat(8) } else { String::new() };
+            r.field(t!("cal.pass.optional"), &shown, focused, Act::PlugFocus(key("pass")));
+        }
+        r.note(if src.kind == "caldav" { t!("cal.note.caldav") } else { t!("cal.note.ics") });
+        let error = crate::caldav::source_error(&src.id);
+        if !error.is_empty() { r.note(&format!("{}: {error}", t!("cal.failed"))); }
+        r.end();
+        r.switch(t!("cal.enabled"), "", src.enabled, Act::CalSource(5, src.id.clone()));
+        r.end();
+        let red = rgba(0xFF3B30, 1.0);
+        let bw = 84.0;
+        let left = r.cx + 18.0;
+        let right = r.cx + r.w - 18.0;
+        r.btn(R::new(left, r.y + 4.0, bw, 30.0), t!("cal.delete"), red, Act::CalSource(2, src.id.clone()));
+        if src.kind == "ics" && !auth {
+            let t = t!("cal.auth");
+            let w = g.width(t, 12.5, false) + 32.0;
+            r.btn(R::new(right - bw - 8.0 - w, r.y + 4.0, w, 30.0), t, fg, Act::CalSource(9, src.id.clone()));
+        }
+        r.btn(R::new(right - bw, r.y + 4.0, bw, 30.0), t!("cal.sync"), fg, Act::CalSource(1, src.id.clone()));
+        r.y += 44.0;
+        if !err.is_empty() { r.note(&err); }
+    }
     fn sec_anim(&self, r: &mut Rows) {
         r.switch(t!("set.panelfx"), t!("set.panelfx.sub"), self.cfg.panel_fx, Act::Toggle("panel_fx"));
         r.switch(t!("set.slide"), t!("set.slide.sub"), self.cfg.slide_fx, Act::Toggle("slide_fx"));
@@ -1986,7 +2242,12 @@ impl App {
         if d.text.is_empty() { g.text(t!("bug.hint"), R::new(x, y, q.w - 28.0, LINE), 13.0, false, Al::L, g.fg2()); }
         let v = &lines[lines.len().saturating_sub(show)..];
         for (i, l) in v.iter().enumerate() { g.text(l, R::new(x, y + i as f32 * LINE, q.w - 20.0, LINE), 13.0, false, Al::L, g.fg()); }
-        if on { g.fill(R::new(x + v.last().map_or(0.0, |l| g.width(l, 13.0, false)) + 1.0, y + (v.len().max(1) - 1) as f32 * LINE + 1.5, 1.5, 16.0), 0.0, g.accent); }
+        if on {
+            let cy = y + (v.len().max(1) - 1) as f32 * LINE + 1.5;
+            let cx = x + v.last().map_or(0.0, |l| g.width(l, 13.0, false)) + 1.0;
+            g.fill(R::new(cx, cy, 1.5, 16.0), 0.0, g.accent);
+            if !g.dry.get() { self.caret.set((cx, cy)); }
+        }
         r.hit(q, Act::PlugFocus(feedback::FOCUS.into()));
         r.y += q.h + 10.0;
         r.shut();
@@ -2806,6 +3067,8 @@ impl App {
     pub fn prefs_moving(&self) -> bool { self.glide.moving() || self.prefs.as_ref().is_some_and(|p| p.carry.as_ref().is_some_and(|c| c.moving())) }
     pub fn is_prefs(&self, h: isize) -> bool { self.prefs.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
     pub fn prefs_mut(&mut self) -> Option<&mut Popup> { if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.pop.as_mut() } else { self.prefs.as_mut().filter(|p| matches!(p.kind, Kind::Settings)) } }
+    /// 设置窗口此刻在哪就用哪个：正在处理它的事件时它在 pop 里
+    fn prefs_ref(&self) -> Option<&Popup> { if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.pop.as_ref() } else { self.prefs.as_ref().filter(|p| matches!(p.kind, Kind::Settings)) } }
 
     /// 打开、还原或切到前台
     pub fn open_prefs(&mut self) {
@@ -2937,7 +3200,34 @@ impl App {
     pub fn commit(&mut self) {
         let Some(p) = self.prefs_mut() else { return };
         let Some(k) = p.focus.take() else { return };
+        p.sel_all = false;
+        p.hist.clear();
+        p.hist_key.clear();
+        p.hist_at = 0;
         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
+        if let Some((id, field)) = cal_target(&k) {
+            let mut src = crate::caldav::sources().into_iter().find(|s| s.id == id);
+            let mut changed = false;
+            if field == "pass" {
+                let pass = p.draft.take().unwrap_or_default();
+                if pass.is_empty() || pass == cal_value(id, "pass") { return self.draw_prefs_now(); }
+                let account = src.as_ref().map(|s| s.account.as_str()).unwrap_or("");
+                if crate::caldav::save_source(id, src.as_ref().map(|s| s.name.as_str()).unwrap_or(""), src.as_ref().map(|s| s.url.as_str()).unwrap_or(""), account, &pass).is_ok() { changed = true; }
+            } else if let (Some(s), Some(v)) = (src.as_mut(), p.draft.take()) {
+                if v == cal_value(id, field) { return self.draw_prefs_now(); }
+                match field {
+                    "name" => s.name = v.trim().into(),
+                    "url" => s.url = v.trim().into(),
+                    "account" => s.account = v.trim().into(),
+                    _ => {}
+                }
+                // 地址或账户变了，保存后立刻同步，不用再找同步按钮
+                changed = matches!(field, "url" | "account");
+                let _ = crate::caldav::save_source(id, &s.name, &s.url, &s.account, "");
+            }
+            if changed { crate::caldav::sync(self.ctl.0 as isize); }
+            return self.draw_prefs_now();
+        }
         // 搜索不改设置，只收起光标
         if k == FIND || k == feedback::FOCUS { return self.draw_prefs_now(); }
         if crate::dav::mine(&k) { crate::dav::save(); return self.draw_prefs_now(); }
@@ -2950,29 +3240,49 @@ impl App {
     /// 编辑当前文本框
     pub fn edit(&mut self, f: impl FnOnce(&mut String)) {
         let Some(p) = self.prefs_mut() else { return };
+        if let Some((id, field)) = p.focus.as_deref().and_then(cal_target) {
+            let mut v = p.draft.clone().unwrap_or_else(|| cal_value(id, field));
+            if p.sel_all { v.clear(); }
+            f(&mut v);
+            let limit = if field == "url" { 2048 } else { 300 };
+            p.draft = Some(v.chars().filter(|c| !c.is_control()).take(limit).collect());
+            p.sel_all = false;
+            self.hist_note();
+            return self.draw_prefs_now();
+        }
         if p.focus.as_deref() == Some(FIND) {
+            if p.sel_all { p.find.clear(); p.sel_all = false; }
             f(&mut p.find);
             p.find = p.find.chars().filter(|c| !c.is_control()).take(40).collect();
             (p.finding, p.scroll, p.sel) = (true, 0.0, 0);
             self.glide.wheel.set(None);
             self.look();
+            self.hist_note();
             return self.draw_pop();
         }
         if p.focus.as_deref() == Some(feedback::FOCUS) {
             let mut d = feedback::DRAFT.lock().unwrap();
+            if p.sel_all { d.text.clear(); p.sel_all = false; }
             f(&mut d.text);
             d.text = d.text.chars().filter(|c| *c == '\n' || !c.is_control()).take(feedback::MOST).collect();
             d.said = "";
             drop(d);
+            self.hist_note();
             return self.draw_pop();
         }
         if let Some(k) = p.focus.as_deref().filter(|k| crate::dav::mine(k)) {
-            crate::dav::edit(k, f);
+            let k = k.to_string();
+            if p.sel_all { p.sel_all = false; crate::dav::edit(&k, |s| s.clear()); }
+            crate::dav::edit(&k, f);
+            self.hist_note();
             return self.draw_pop();
         }
         let (Some(id), Some(k)) = (p.page.clone(), p.focus.clone()) else { return };
+        let sel = p.sel_all;
+        p.sel_all = false;
         // 搜索词不存进配置
         if id == crate::store::PAGE && k == "find" {
+            if sel { p.query.clear(); }
             f(&mut p.query);
             p.query = p.query.chars().filter(|c| !c.is_control()).take(40).collect();
             p.scroll = 0.0;
@@ -2983,10 +3293,12 @@ impl App {
             self.cfg.val(&id, &k).or_else(|| self.plugins.list.iter().find(|x| x.id == id)
                 .and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.as_str())).unwrap_or_default().into()
         });
+        if sel { v.clear(); }
         f(&mut v);
         let v = v.chars().filter(|c| !c.is_control()).take(300).collect();
         if id == crate::store::PAGE { self.cfg.put(&id, &k, v); }
         else if let Some(p) = self.prefs_mut() { p.draft = Some(v); }
+        self.hist_note();
         self.draw_pop();
     }
     /// 拖动插件滑块：只改数值，松手后插件才重新载入
@@ -3025,6 +3337,34 @@ impl App {
         let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
         match a {
             Act::Win(k) => return self.win(k),
+            Act::CalSource(op, id) => {
+                match op {
+                    3 | 4 => {
+                        let id = crate::caldav::add_source(if op == 3 { 0 } else { 1 });
+                        if let Some(p) = self.prefs_mut() { p.cal_src = id; p.scroll = 0.0; p.focus = None; p.draft = None; p.sel_all = false; p.cal_auth = false; }
+                    }
+                    5 => { let now = crate::caldav::sources().iter().find(|s| s.id == id).is_some_and(|s| s.enabled); crate::caldav::set_enabled(&id, !now); crate::caldav::refresh(self.ctl.0 as isize); crate::caldav::sync(self.ctl.0 as isize); }
+                    1 => { crate::caldav::sync(self.ctl.0 as isize); }
+                    2 => {
+                        crate::caldav::remove_source(&id);
+                        crate::caldav::refresh(self.ctl.0 as isize);
+                        if let Some(p) = self.prefs_mut() { if p.cal_src == id { p.cal_src.clear(); } p.focus = None; p.draft = None; p.sel_all = false; p.cal_auth = false; p.scroll = 0.0; }
+                        crate::caldav::sync(self.ctl.0 as isize);
+                    }
+                    6 => { if let Some(p) = self.prefs_mut() { p.cal_src = id; p.draft = None; p.focus = None; p.sel_all = false; p.cal_auth = false; p.scroll = 0.0; } }
+                    7 => { if let Some(p) = self.prefs_mut() { p.cal_src.clear(); p.draft = None; p.focus = None; p.sel_all = false; p.cal_auth = false; p.scroll = 0.0; } }
+                    9 => {
+                        // 订阅需要认证时，在详情页展开账户和密码两个输入框
+                        if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; p.sel_all = false; p.page = Some(format!("cal-auth:{id}")); }
+                    }
+                    0 => {
+                        if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; p.sel_all = false; }
+                        crate::caldav::sync(self.ctl.0 as isize);
+                    }
+                    _ => {}
+                }
+                return self.draw_prefs_now();
+            }
             Act::Tab(i) => {
                 let (i, sec) = ((i % 100).min(TABS.len() - 1), i / 100);
                 if i == PLUG {
@@ -3052,12 +3392,20 @@ impl App {
                 return self.draw_pop();
             }
             Act::PlugFocus(k) => {
-                if self.prefs_mut().is_some_and(|p| p.focus.as_deref() != Some(k.as_str())) { self.commit(); }
+                // 同一个框再点一下不清历史，否则全选后按 Ctrl+Z 就撤不回去了
+                if self.prefs_mut().is_some_and(|p| p.focus.as_deref() != Some(k.as_str())) { self.commit(); self.hist_clear(); }
                 if let Some(p) = self.prefs_mut() {
                     if k == FIND { (p.finding, p.sel) = (true, 0); if !p.find.is_empty() { p.scroll = 0.0; } }
+                    // 点进输入框：原值先放进草稿再全选，接着打字就是替换，不会看不见原来的内容
+                    if p.focus.is_none() {
+                        p.sel_all = false;
+                        // 日历字段：原值放进草稿并全选，接着打字就是替换
+                        if let Some((id, field)) = cal_target(&k) { p.draft = Some(cal_value(id, field)); p.sel_all = true; }
+                    }
                     p.focus = Some(k);
                     unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), windows::Win32::UI::Input::Ime::IACE_DEFAULT); }
                 }
+                self.hist_begin();
                 return self.draw_pop();
             }
             Act::PlugSet(k, v) => {
@@ -3065,6 +3413,7 @@ impl App {
                     if p.focus.as_deref() == Some(k.as_str()) {
                         p.focus = None;
                         p.draft = None;
+                        p.sel_all = false;
                         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
                     }
                 }
@@ -3326,5 +3675,29 @@ mod tests {
         (c.radius, c.bar_gap, c.bar_radius) = (0.44, 7.0, 13.0);
         LAYOUTS[1].put(&mut c);
         assert_eq!((c.radius, c.bar_gap, c.bar_radius), (0.44, 7.0, 13.0));
+    }
+    /// 撤销、重做能走到头，越界不动
+    #[test]
+    fn hist_walk() {
+        let h = ["", "a", "ab", "abc"];
+        assert_eq!(hist_index(0, h.len(), -1), None);
+        assert_eq!(hist_index(3, h.len(), 1), None);
+        assert_eq!((hist_index(3, h.len(), -1), hist_index(1, h.len(), 1)), (Some(2), Some(2)));
+        assert_eq!(hist_index(0, h.len(), 1), Some(1));
+        // 改了一半又撤销：新的那一步被丢掉，重做不会把它找回来
+        let mut v = h.to_vec();
+        v.truncate(2);
+        v.push("abZ");
+        assert_eq!(v, ["", "a", "abZ"]);
+    }
+    /// 日历字段的键能认出是哪个来源、哪一项；别的设置不会认错
+    #[test]
+    fn cal_field_keys() {
+        let k = cal_key("abc123", "url");
+        assert_eq!(cal_target(&k), Some(("abc123", "url")));
+        assert_eq!(cal_target(&cal_key("a:b", "pass")), Some(("a:b", "pass")));
+        assert_eq!(cal_target("volume"), None);
+        assert_eq!(cal_target("cal:abc:other"), None);
+        assert_eq!(cal_target("cal::name"), Some(("", "name")));
     }
 }

@@ -11,6 +11,7 @@ mod backup;
 mod bar;
 mod beat;
 mod canvas;
+mod caldav;
 mod catalog;
 mod center;
 mod config;
@@ -163,6 +164,7 @@ pub const NOTE_UPDATE: usize = 40;
 /// 后台枚举好了窗口 / 查好了输入法
 pub const NOTE_WINS: usize = 62;
 pub const NOTE_IME: usize = 63;
+pub const NOTE_CALENDAR: usize = 43;
 /// 管理员助手启动好了，可以给它派活
 pub const NOTE_HELPER: usize = 42;
 /// 不抢焦点的面板开着时，点到了别处或按了 Esc
