@@ -363,7 +363,32 @@ impl Drop for Popup {
         if !self.min && !matches!(self.kind, Kind::Switcher) { crate::fade::bury(&mut self.surf, &self.thumbs, std::mem::replace(&mut self.fade, crate::fade::Fade::new())); }
     }
 }
+// 跳过末尾空白，按连续的中日韩文字、其他字母数字或标点符号回删。
+fn previous_word_start(text: &str) -> usize {
+    let text = text.trim_end();
+    let Some(last) = text.chars().next_back() else { return 0 };
+    let cjk = |c| crate::pinyin::han(c) || matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '가'..='힣');
+    let prefix = if cjk(last) {
+        text.trim_end_matches(cjk)
+    } else if last.is_alphanumeric() {
+        text.trim_end_matches(|c: char| c.is_alphanumeric() && !cjk(c))
+    } else {
+        text.trim_end_matches(|c: char| !c.is_whitespace() && !c.is_alphanumeric())
+    };
+    prefix.len()
+}
+
 impl Popup {
+    fn apps_backspace(&mut self, ctrl: bool) {
+        if self.sel_all {
+            self.query.clear();
+            self.sel_all = false;
+        } else if ctrl {
+            self.query.truncate(previous_word_start(&self.query));
+        } else {
+            self.query.pop();
+        }
+    }
     pub fn prefs_busy(&self) -> bool { self.draft.is_some() || self.focus.is_some() || self.drag.is_some() || self.prefs_pressed }
     pub fn editing_set(&self, id: &str, key: &str) -> bool {
         self.page.as_deref() == Some(id) && (self.draft.is_some() && self.focus.as_deref() == Some(key)
@@ -2567,7 +2592,8 @@ impl App {
             (VK_ESCAPE, _) => self.close_pop(),
             (VK_BACK, Kind::Apps) => {
                 let is_naming = crate::launcher::naming(p);
-                if p.sel_all { p.query.clear(); p.sel_all = false; } else { p.query.pop(); }
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                p.apps_backspace(ctrl);
                 if !is_naming { p.scroll = 0.0; }
                 p.sel = 0;
                 self.draw_pop();
@@ -3744,6 +3770,33 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn ctrl_backspace_stops_at_word_boundaries() {
+        for (text, left) in [
+            ("", ""), ("  \t\u{3000}", ""), ("Visual Studio  ", "Visual "),
+            ("微信Windows11", "微信"), ("Win11设置", "Win11"),
+            ("Code.exe", "Code."), ("搜索 ？！", "搜索 "),
+            ("PDFビューアー", "PDF"), ("Office설정", "Office"),
+        ] {
+            assert_eq!(&text[..previous_word_start(text)], left, "{text:?}");
+        }
+    }
+    #[test]
+    fn apps_backspace_deletes_character_word_or_selection() {
+        let mut p = Popup::new(Kind::Apps, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), At::Center);
+        p.query = "Visual Studio  编辑器".into();
+        p.apps_backspace(false);
+        assert_eq!(p.query, "Visual Studio  编辑");
+        p.apps_backspace(true);
+        assert_eq!(p.query, "Visual Studio  ");
+        p.apps_backspace(true);
+        assert_eq!(p.query, "Visual ");
+        p.query = "Visual Studio".into();
+        p.sel_all = true;
+        p.apps_backspace(true);
+        assert!(p.query.is_empty());
+        assert!(!p.sel_all);
+    }
     #[test]
     fn prefs_up_needs_a_matching_press() {
         let mut pressed = false; // 切页或失焦已取消按压
