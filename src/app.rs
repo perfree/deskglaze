@@ -547,7 +547,7 @@ impl Drop for App {
     }
 }
 
-/// 读取 PNG 文件头 IHDR 获取原生最大边长，避免 1024px 图集在 2048 桶里重复解码一份一模一样的 4MB 位图
+/// 读取 PNG 文件头 IHDR 获取原生最大边长，避免 1024px 图集在 2048/4096 桶里重复解码
 fn png_max_dim(file: &str) -> i32 {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(file) else { return 2048 };
@@ -555,7 +555,7 @@ fn png_max_dim(file: &str) -> i32 {
     if f.read_exact(&mut b).is_ok() && &b[0..8] == b"\x89PNG\r\n\x1a\n" && &b[12..16] == b"IHDR" {
         let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
         let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
-        if w > 0 && h > 0 { return (w.max(h) as i32).clamp(64, 2048); }
+        if w > 0 && h > 0 { return (w.max(h) as i32).clamp(64, 4096); }
     }
     2048
 }
@@ -1710,10 +1710,24 @@ impl App {
 
     /// 有没有看得见的窗口符合条件。先比位置，绝大多数窗口到这里就排除了；查询是否被隐藏要跨进程，放在最后
     fn any_win(&self, hit: impl Fn(isize, RECT) -> bool) -> bool {
+        let desk_z = if crate::gfx::is_desktop(&tasks::class_of(unsafe { GetForegroundWindow() })) {
+            let z = crate::layer::win_z_ranks();
+            crate::layer::desktop_shell_front(&z).map(|(dr, drect)| (z, dr, drect))
+        } else {
+            None
+        };
         self.wins.iter().any(|w| {
             let (h, mut r) = (tasks::hw(w.hwnd), RECT::default());
             unsafe { let _ = GetWindowRect(h, &mut r); }
-            hit(w.hwnd, r) && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } && tasks::cloaked(h) == 0
+            if !hit(w.hwnd, r) || !unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } || tasks::cloaked(h) != 0 {
+                return false;
+            }
+            if let Some((ref z, dr, drect)) = desk_z {
+                if z.get(&w.hwnd).copied().unwrap_or(usize::MAX) > dr && crate::gfx::overlaps(r, drect) {
+                    return false;
+                }
+            }
+            true
         })
     }
     /// 有没有窗口压住这块屏上的区域
@@ -2515,7 +2529,7 @@ impl App {
         }
     }
     /// at_view 换入副屏时主位保存在 rest[at]，横幅、岛和插件图层不随视图交换。
-    fn home_full(&self) -> bool { self.at.and_then(|i| self.rest.get(i)).map_or(self.full, |v| v.full) }
+    pub(crate) fn home_full(&self) -> bool { self.at.and_then(|i| self.rest.get(i)).map_or(self.full, |v| v.full) }
 
     pub fn isle_top(&self) {
         if self.home_full() { return; }
@@ -2527,11 +2541,11 @@ impl App {
 
     // at_view 只交换当前视图与 rest 中的一项。窗口 Z 序属于整个桌面，
     // 因此在副屏上也要考虑主位的岛、横幅、设置及其他屏的菜单。
-    fn is_own_overlay(&self, h: HWND) -> bool {
+    pub(crate) fn is_own_overlay(&self, h: HWND) -> bool {
         self.is_isle(h.0 as isize) || self.fades().any(|p| p.has_hwnd(h.0 as isize))
     }
 
-    fn sensors(&self) -> impl Iterator<Item = (isize, &Surface)> {
+    pub(crate) fn sensors(&self) -> impl Iterator<Item = (isize, &Surface)> {
         std::iter::once((self.mon, self.full, &self.dock, &self.bar))
             .chain(self.rest.iter().map(|v| (v.mon, v.full, &v.dock, &v.bar)))
             .filter(|(_, full, _, _)| !full)
@@ -2589,29 +2603,38 @@ impl App {
         self.raise_sensors(raised);
     }
 
-    /// 切窗或每秒检查一次。桌面宠物也可能拦截鼠标，不能按进程整体排除。
-    fn heal_z_order(&self) {
+    /// 切窗、Win+D 或每秒检查一次：先修复被普通/置顶窗口或桌面壳层盖住的顶栏、Dock、岛与非桌面插件图层，再恢复感应条与弹层。
+    pub(crate) fn heal_z_order(&self) {
         self.lift_sunk();
         let mut affected = Vec::new();
+        if crate::dock::live_cursor() {
+            self.heal_top_layers(&mut affected);
+        }
         self.repair_sensors(&mut affected);
         self.raise_overlays(&affected, true);
     }
 
-    /// 系统的窗口次序偶尔会乱：我们明明带着置顶标记，却排到了普通窗口下面，之后也不会自己回来。
-    /// 顶栏、Dock、岛被没置顶的窗口盖住时提回去；有系统菜单、输入法在上面时先避让，下次再看
+    /// 系统的窗口次序偶尔会乱（如 Win+D 或异常置顶切窗）：我们本应置顶却被摘掉置顶标记或排到其他窗口下面，之后不会自己回来。
+    /// 顶栏、Dock、岛被外部窗口（含桌面壳层 WorkerW 与普通/置顶应用窗）盖住时提回去；有系统菜单、输入法在上面时先避让，下次再看
     fn lift_sunk(&self) {
-        let sunk = |s: &Surface| s.coverage(s.bounds(), |h, _| !gfx::on_top(h)) == Coverage::Covered;
+        if !crate::dock::live_cursor() { return; }
+        let me = std::process::id();
+        let sunk = |s: &Surface| s.lost_topmost() || s.coverage(s.bounds(), |h, _| crate::taskbar::pid_of(h) != me) == Coverage::Covered;
         let mut lost = Vec::new();
         let views = std::iter::once((self.full, &self.bar, &self.dock)).chain(self.rest.iter().map(|v| (v.full, &v.bar, &v.dock)));
-        for (_, b, d) in views.filter(|v| !v.0) { lost.extend([&b.surf, &d.surf].into_iter().filter(|s| gfx::on_top(s.hwnd) && sunk(s))); }
-        let isle = !self.home_full() && self.island.as_ref().is_some_and(|i| gfx::on_top(i.surf.hwnd) && sunk(&i.surf));
+        for (_, b, d) in views.filter(|v| !v.0) {
+            if b.surf.shown.get() && !b.hidden() && sunk(&b.surf) { lost.push(&b.surf); }
+            if d.surf.shown.get() && !d.hidden() && sunk(&d.surf) { lost.push(&d.surf); }
+        }
+        let isle = !self.home_full() && self.island.as_ref().is_some_and(|i| i.surf.shown.get() && sunk(&i.surf));
         if lost.is_empty() && !isle { return; }
         // 留下现场，方便找是谁弄乱的；只记类名，记几次就够了
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 { log(&format!("窗口次序乱了，重新置顶: {}", gfx::band_edge())); }
         for s in lost {
-            s.raise();
-            self.raise_view_chrome(s);
+            if s.raise_unless_transient() {
+                self.raise_view_chrome(s);
+            }
         }
         self.isle_top();
         let bar = self.at.and_then(|i| self.rest.get(i)).map_or(&self.bar, |v| &v.bar);

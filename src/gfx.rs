@@ -320,7 +320,13 @@ impl Gfx {
     }
     pub fn image(&self, b: &ID2D1Bitmap, r: R, op: f32) {
         if self.dry.get() { return; }
-        unsafe { self.rt.DrawBitmap(b, Some(&r.d2()), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
+        unsafe {
+            if let Some(u) = &self.gpu {
+                u.dc.DrawBitmap(b, Some(&r.d2()), op, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            } else {
+                self.rt.DrawBitmap(b, Some(&r.d2()), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+        }
     }
     /// 动作图里的一格画进 r。b 是补成正方形的整张图，按格子的长宽比算出图真正占的那一块；deg 为绕中心顺时针角度
     pub fn sprite(&self, b: &ID2D1Bitmap, r: R, (cols, rows, n): (u32, u32, u32), flip: bool, deg: f32) {
@@ -351,7 +357,11 @@ impl Gfx {
                     M32: m31 * old.M12 + m32 * old.M22 + old.M32,
                 });
             }
-            self.rt.DrawBitmap(b, Some(&r.d2()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
+            if let Some(u) = &self.gpu {
+                u.dc.DrawBitmap(b, Some(&r.d2()), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&src), None);
+            } else {
+                self.rt.DrawBitmap(b, Some(&r.d2()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
+            }
             if xform { self.rt.SetTransform(&old); }
         }
     }
@@ -927,8 +937,13 @@ pub fn snap(v: f32) -> f32 { let n = v.round(); if (v - n).abs() < 0.01 { n } el
 
 pub fn in_rect(c: POINT, r: RECT) -> bool { c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
 
+pub fn is_desktop(class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW")
+}
+
 pub fn transient(class: &str) -> bool {
-    crate::view::is_shell(class) || matches!(class, "#32768" | "IME" | "MSCTFIME UI" | "Xaml_WindowedPopupClass")
+    (!is_desktop(class) && crate::view::is_shell(class))
+        || matches!(class, "#32768" | "IME" | "MSCTFIME UI" | "Xaml_WindowedPopupClass")
 }
 
 /// 带着置顶标记
@@ -1009,6 +1024,11 @@ pub fn align_dirty_rect(part: R, surf_w: i32, surf_h: i32, scale: f32) -> Option
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
+    pub(crate) fn under_hwnd(&self) -> Option<HWND> { self.under() }
+    /// 本应置顶却在 Win+D 等系统操作中被摘掉 WS_EX_TOPMOST
+    pub fn lost_topmost(&self) -> bool {
+        self.top.get() && !self.deep.get() && self.shown.get() && !on_top(self.hwnd)
+    }
     pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true, false) }
     /// 面积大、重画多的面板用：同 new，但内容直接上屏。整个窗口都接鼠标，四周的留白要另外处理，见 popup::ring
     pub fn swift(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true, true) }
@@ -1809,6 +1829,9 @@ mod tests {
         let check = |area| scan(above.into_iter(), |(r, _)| intercepts(area, r, 0), |(_, class)| transient(class));
         assert_eq!(check(left), Coverage::Covered);
         assert_eq!(check(right), Coverage::SkipRaise);
+        // Win+D 升起的桌面壳层不能阻断置顶栏/Dock/插件图层恢复
+        assert!(is_desktop("Progman") && is_desktop("WorkerW"));
+        assert!(!transient("Progman") && !transient("WorkerW"));
     }
 
     #[test]

@@ -1108,6 +1108,12 @@ impl App {
         self.dock.spots = spots;
         let from = (self.dock.surf.x, self.dock.surf.y);
         self.dock.sweep.set(runs, from, s);
+        if !self.dock.hidden() && live_cursor()
+            && (self.dock.surf.lost_topmost() || self.dock.surf.covered_by(self.dock_area(), |p| crate::taskbar::pid_of(p) == std::process::id()))
+            && self.dock.surf.raise_unless_transient()
+        {
+            self.raise_view_chrome(&self.dock.surf);
+        }
         self.sync_dock_sensor();
     }
     /// 角标的动画换了一帧：只改它那一小块。马上要整条重画的、没在显示的不用管

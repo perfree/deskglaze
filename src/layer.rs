@@ -16,7 +16,7 @@ use std::cell::Cell;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_MENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 一个插件最多几块
@@ -28,19 +28,50 @@ const LOST: u128 = 220;
 
 /// 要改的几项；gone 是拿掉
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Put { pub name: String, pub x: Option<f32>, pub y: Option<f32>, pub w: Option<f32>, pub h: Option<f32>, pub draw: Option<Vec<Op>>, pub hit: Option<bool>, /** 贴着桌面 */ pub deep: Option<bool>, /** 毛玻璃底板的圆角，负数是不要 */ pub glass: Option<f32>, /** 鼠标离多近时告诉插件，0 是不用 */ pub near: Option<f32>, pub gone: bool }
+pub struct Put { pub name: String, pub x: Option<f32>, pub y: Option<f32>, pub w: Option<f32>, pub h: Option<f32>, pub draw: Option<Vec<Op>>, pub hit: Option<bool>, /** 贴着桌面 */ pub deep: Option<bool>, /** 毛玻璃底板的圆角，负数是不要 */ pub glass: Option<f32>, /** 鼠标离多近时告诉插件，0 是不用 */ pub near: Option<f32>, /** 图层光标：0 默认箭头，1 手指，2 隐藏（配合自绘手套等） */ pub cursor: Option<u8>, pub gone: bool }
 impl Put {
     /// 界面还没来得及处理时，后来的盖在前面的上；有一方是拿掉就不能合并
     pub fn join(&mut self, n: &mut Put) -> bool {
         if self.name != n.name || self.gone || n.gone { return false; }
         macro_rules! over { ($($k:ident)*) => { $(if n.$k.is_some() { self.$k = n.$k.take(); })* } }
-        over!(x y w h draw hit deep glass near);
+        over!(x y w h draw hit deep glass near cursor);
         true
     }
 }
 
+/// 仅记录非默认光标的插件图层 HWND（空闲时为空，零额外分配）
+static SURF_CURSOR: std::sync::Mutex<Vec<(isize, u8)>> = std::sync::Mutex::new(Vec::new());
+pub fn surf_cursor(hwnd: isize) -> u8 {
+    SURF_CURSOR.lock().unwrap().iter().find(|(h, _)| *h == hwnd).map_or(0, |(_, c)| *c)
+}
+fn apply_win_cursor(c: u8) {
+    unsafe {
+        match c {
+            2 => { SetCursor(None); }
+            1 => { SetCursor(LoadCursorW(None, IDC_HAND).ok()); }
+            _ => { SetCursor(LoadCursorW(None, IDC_ARROW).ok()); }
+        }
+    }
+}
+fn sync_surf_cursor(hwnd: HWND, c: u8, active: bool) {
+    let id = hwnd.0 as isize;
+    {
+        let mut v = SURF_CURSOR.lock().unwrap();
+        if c == 0 {
+            v.retain(|(h, _)| *h != id);
+        } else if let Some((_, cur)) = v.iter_mut().find(|(h, _)| *h == id) {
+            *cur = c;
+        } else {
+            v.push((id, c));
+        }
+    }
+    if active || unsafe { GetCapture() } == hwnd {
+        apply_win_cursor(c);
+    }
+}
+
 pub struct Layer {
-    pub plug: String, pub name: String, pub surf: Surface, pub at: (f32, f32), size: (f32, f32), draw: Vec<Op>, hit: bool, deep: bool, glass: Option<f32>, near: f32,
+    pub plug: String, pub name: String, pub surf: Surface, pub at: (f32, f32), size: (f32, f32), draw: Vec<Op>, hit: bool, deep: bool, glass: Option<f32>, near: f32, cursor: u8,
     /// 上次告诉插件的鼠标位置，不在附近时为空
     met: Option<(f32, f32)>,
     /// 要重画：内容变了，或者图片还没读好
@@ -54,6 +85,13 @@ pub struct Layer {
     /// 选中等着对齐，过一阵没动静就取消
     pick: Option<Instant>,
 }
+impl Drop for Layer {
+    fn drop(&mut self) {
+        if self.cursor != 0 {
+            sync_surf_cursor(self.surf.hwnd, 0, self.down || self.over);
+        }
+    }
+}
 impl Layer {
     /// 样子变了就换一个窗口：穿透、玻璃都是建窗口时定下的
     fn window(g: &Gfx, scale: f32, hit: bool, deep: bool, glass: bool) -> Option<Surface> {
@@ -64,10 +102,19 @@ impl Layer {
     }
     /// 窗口的高度；贴着桌面的不会盖在顶栏上
     fn high(&self, s: f32, tall: i32) -> i32 { ((self.size.1 * s).ceil() as i32).max(if self.deep { 0 } else { tall }) }
-    fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { (self.surf, self.dirty) = (s, true); } }
+    fn renew(&mut self, g: &Gfx, scale: f32) {
+        if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) {
+            let old = self.surf.hwnd;
+            (self.surf, self.dirty) = (s, true);
+            if self.cursor != 0 {
+                sync_surf_cursor(old, 0, false);
+                sync_surf_cursor(self.surf.hwnd, self.cursor, self.down || self.over);
+            }
+        }
+    }
     fn new(g: &Gfx, plug: &str, name: &str, scale: f32, (hit, deep, glass): (bool, bool, Option<f32>)) -> Option<Layer> {
         let now = Instant::now();
-        Some(Layer { plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None })
+        Some(Layer { plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, cursor: 0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None })
     }
 }
 
@@ -135,14 +182,17 @@ impl App {
         if self.away() { return self.home(|a| a.layer_tick()); }
         self.layer_clean();
         let (full, scale, tall) = (self.full, self.scale, self.slot_tall());
+        let mut need_heal = false;
         // 换了缩放：窗口按新的比例重建
         for l in &mut self.layers {
             if l.surf.scale != scale { l.renew(&self.g, scale); }
             l.surf.follow();
+            if !l.deep && l.surf.lost_topmost() { need_heal = true; }
             // 开关了插槽插件，或者顶栏换了高度
             if l.surf.shown.get() && l.surf.h != l.high(scale, tall) { l.dirty = true; }
             if full && l.surf.shown.get() { l.surf.show(false); l.dirty = true; }
         }
+        if need_heal && !full { self.heal_z_order(); }
         // 老插件收到的和以前一样；要名字的另写一份
         let (parts, names) = self.plugins.wants_parts();
         let now = [self.space(0), if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
@@ -229,6 +279,7 @@ impl App {
     fn space_wins(&self) -> String {
         let (s, q) = (self.scale, self.screen);
         let z_rank = win_z_ranks();
+        let desk_front = desktop_shell_front(&z_rank);
         let mut ordered: Vec<(usize, isize, RECT)> = self.wins.iter().filter_map(|w| {
             let (h, mut r) = (crate::tasks::hw(w.hwnd), RECT::default());
             unsafe {
@@ -240,10 +291,17 @@ impl App {
         }).collect();
         ordered.sort_by_key(|(rank, hwnd, _)| (*rank, *hwnd));
 
-        let mut front_rects: Vec<RECT> = Vec::with_capacity(ordered.len());
+        let mut front_rects: Vec<RECT> = Vec::with_capacity(ordered.len() + 1);
+        let mut desk_pushed = false;
         let mut out: Vec<String> = Vec::with_capacity(ordered.len().min(64));
-        for (_, hwnd, r) in ordered {
+        for (rank, hwnd, r) in ordered {
             if out.len() >= 64 { break; }
+            if let Some((dr, drect)) = desk_front {
+                if !desk_pushed && rank > dr {
+                    front_rects.push(drect);
+                    desk_pushed = true;
+                }
+            }
             let seen = RECT { left: r.left.max(q.left), top: r.top.max(q.top), right: r.right.min(q.right), bottom: r.bottom.min(q.bottom) };
             if rect_covered_by_front(seen, &front_rects) { continue; }
             front_rects.push(r);
@@ -290,6 +348,10 @@ impl App {
             if (was.0, was.1, was.2.is_some()) != (l.hit, l.deep, l.glass.is_some()) { l.renew(&self.g, self.scale); }
             l.dirty |= was.2 != l.glass;
             l.near = p.near.unwrap_or(l.near).clamp(0.0, 4000.0);
+            if let Some(c) = p.cursor.filter(|c| *c != l.cursor) {
+                l.cursor = c;
+                sync_surf_cursor(l.surf.hwnd, if l.surf.shown.get() { c } else { 0 }, l.down || l.over);
+            }
             if let Some(d) = p.draw.filter(|d| *d != l.draw) { (l.draw, l.dirty) = (d, true); }
             l.dirty |= l.size != size;
             // 按着时改了大小：是在拉边，不是拖动
@@ -321,7 +383,14 @@ impl App {
         let mut newly_shown_top = Vec::new();
         for l in v.iter_mut().filter(|l| l.dirty) {
             if t0.elapsed().as_micros() > 3000 { self.layer_due = true; break; }
-            if l.size.0 < 1.0 || l.size.1 < 1.0 || l.draw.is_empty() && l.glass.is_none() { if l.surf.shown.get() { l.surf.show(false); } l.dirty = false; continue; }
+            if l.size.0 < 1.0 || l.size.1 < 1.0 || l.draw.is_empty() && l.glass.is_none() {
+                if l.surf.shown.get() {
+                    l.surf.show(false);
+                    if l.cursor != 0 { sync_surf_cursor(l.surf.hwnd, 0, l.down || l.over); }
+                }
+                l.dirty = false;
+                continue;
+            }
             let Some(p) = self.plugins.list.iter().find(|p| p.id == l.plug) else { continue };
             let pic = |f: &str, n: i32| crate::panel::pic_file(&p.id, &p.dir, f).and_then(|f| self.icons.pic(&f.to_string_lossy(), n));
             // 图片没读好就留着上一帧，读好了再画，不会闪
@@ -364,6 +433,9 @@ impl App {
             if !was_shown && l.surf.shown.get() && !l.deep {
                 newly_shown_top.push(crate::app::Obstruction::new(&l.surf));
             }
+            if l.surf.shown.get() && l.cursor != 0 {
+                sync_surf_cursor(l.surf.hwnd, l.cursor, l.down || l.over);
+            }
             l.dirty = wait.get();
         }
         self.layers = v;
@@ -372,12 +444,55 @@ impl App {
     /// 保持非桌面插件图层（如桌面宠物）位于刚提顶的顶栏/Dock 之上
     pub(crate) fn raise_top_layers(&self, chrome: &crate::gfx::Surface, raised: &mut Vec<crate::app::Obstruction>) {
         let cb = chrome.bounds();
+        let mut hit_plugs: Vec<&str> = Vec::new();
         for l in &self.layers {
             if !l.deep && l.surf.shown.get() && crate::gfx::overlaps(cb, l.surf.bounds())
                 && l.surf.coverage(l.surf.bounds(), |h, _| h == chrome.hwnd) == crate::gfx::Coverage::Covered
+                && !hit_plugs.contains(&l.plug.as_str())
             {
-                l.surf.raise();
+                hit_plugs.push(&l.plug);
+            }
+        }
+        if hit_plugs.is_empty() { return; }
+        let ranks = win_z_ranks();
+        let mut order: Vec<(usize, usize)> = self.layers.iter().enumerate()
+            .filter(|(_, l)| !l.deep && l.surf.shown.get() && hit_plugs.contains(&l.plug.as_str()))
+            .map(|(i, l)| (ranks.get(&(l.surf.hwnd.0 as isize)).copied().unwrap_or(usize::MAX), i))
+            .collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, idx) in order {
+            let l = &self.layers[idx];
+            if l.surf.raise_unless_transient() {
                 raised.push(crate::app::Obstruction::new(&l.surf));
+            }
+        }
+    }
+    /// Win+D 或置顶应用盖住非桌面插件图层时按原相对 Z 序整组提顶，保护叠罗汉前后层次
+    pub(crate) fn heal_top_layers(&self, affected: &mut Vec<crate::app::Obstruction>) {
+        if self.home_full() || self.layers.is_empty() || !crate::dock::live_cursor() { return; }
+        let me = std::process::id();
+        let mut hit_plugs: Vec<&str> = Vec::new();
+        for l in &self.layers {
+            if l.deep || !l.surf.shown.get() || hit_plugs.contains(&l.plug.as_str()) { continue; }
+            let covered = l.surf.lost_topmost() || l.surf.covered_by(l.surf.bounds(), |h| {
+                self.is_own_overlay(h)
+                    || self.sensors().any(|(_, q)| q.hwnd == h)
+                    || (crate::taskbar::pid_of(h) == me
+                        && self.layers.iter().any(|ol| !ol.deep && (ol.surf.hwnd == h || ol.surf.under_hwnd() == Some(h))))
+            });
+            if covered { hit_plugs.push(&l.plug); }
+        }
+        if hit_plugs.is_empty() { return; }
+        let ranks = win_z_ranks();
+        let mut order: Vec<(usize, usize)> = self.layers.iter().enumerate()
+            .filter(|(_, l)| !l.deep && l.surf.shown.get() && hit_plugs.contains(&l.plug.as_str()))
+            .map(|(i, l)| (ranks.get(&(l.surf.hwnd.0 as isize)).copied().unwrap_or(usize::MAX), i))
+            .collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, idx) in order {
+            let l = &self.layers[idx];
+            if l.surf.raise_unless_transient() {
+                affected.push(crate::app::Obstruction::new(&l.surf));
             }
         }
     }
@@ -398,6 +513,7 @@ impl App {
             for l in &mut self.layers {
                 if !std::mem::take(&mut l.down) { continue; }
                 unsafe { let _ = ReleaseCapture(); }
+                if l.cursor == 2 { apply_win_cursor(0); }
                 self.plugins.layer_event(&l.plug, &format!("{{\"name\":{},\"type\":\"up\",\"x\":{:.1},\"y\":{:.1},\"button\":0}}", crate::live::quote(&l.name), x - l.off.0, y - l.off.1));
             }
         }
@@ -458,9 +574,17 @@ impl App {
                 (l.down, l.down_at) = (true, Instant::now());
                 unsafe { SetCapture(l.surf.hwnd); }
             }
-            "up" if b == 0 => { if !std::mem::take(&mut l.down) { return true; } unsafe { let _ = ReleaseCapture(); } }
+            "up" if b == 0 => {
+                if !std::mem::take(&mut l.down) { return true; }
+                unsafe { let _ = ReleaseCapture(); }
+                if l.cursor == 2 { apply_win_cursor(0); }
+            }
             // 按着时被系统打断，也当作松开
-            "cancel" => { if !std::mem::take(&mut l.down) { return true; } say = "up"; }
+            "cancel" => {
+                if !std::mem::take(&mut l.down) { return true; }
+                if l.cursor == 2 { apply_win_cursor(0); }
+                say = "up";
+            }
             "leave" => if l.down || !std::mem::take(&mut l.over) { return true; },
             "move" => {
                 if !std::mem::replace(&mut l.over, true) && !l.down { say = "enter"; }
@@ -532,7 +656,7 @@ impl App {
     }
 }
 /// 遍历 Win32 顶层窗口链表，返回从最前（0）到最后的实时 Z 序排名
-fn win_z_ranks() -> std::collections::HashMap<isize, usize> {
+pub(crate) fn win_z_ranks() -> std::collections::HashMap<isize, usize> {
     let mut map = std::collections::HashMap::with_capacity(128);
     unsafe {
         let mut cur = GetTopWindow(None).unwrap_or_default();
@@ -547,6 +671,24 @@ fn win_z_ranks() -> std::collections::HashMap<isize, usize> {
         }
     }
     map
+}
+/// 查找承载 SHELLDLL_DefView 的可见桌面窗口（Progman / Win+D 升起的 WorkerW）在 Z 序中最靠前的位置与矩形
+pub(crate) fn desktop_shell_front(z_rank: &std::collections::HashMap<isize, usize>) -> Option<(usize, RECT)> {
+    let mut best: Option<(usize, RECT)> = None;
+    for (&hwnd, &rank) in z_rank {
+        if best.is_some_and(|(br, _)| rank >= br) { continue; }
+        let h = crate::tasks::hw(hwnd);
+        unsafe {
+            if !IsWindowVisible(h).as_bool() || crate::tasks::cloaked(h) != 0 { continue; }
+            if !crate::gfx::is_desktop(&crate::tasks::class_of(h)) { continue; }
+            if FindWindowExW(Some(h), None, windows::core::w!("SHELLDLL_DefView"), None).unwrap_or_default().0.is_null() { continue; }
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_ok() && r.right > r.left && r.bottom > r.top {
+                best = Some((rank, r));
+            }
+        }
+    }
+    best
 }
 /// 判断目标窗口矩形（向内缩 4px 忽略阴影/边框误差）是否已被前方窗口集合 front 的 2D 并集完全盖住
 fn rect_covered_by_front(target: RECT, front: &[RECT]) -> bool {

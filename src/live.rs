@@ -148,7 +148,7 @@ fn layer(m: &JsonObject) -> crate::layer::Put {
     let name = word(m, "name").chars().take(40).collect();
     let Some(o) = get(m, "v").and_then(|v| v.GetObject().ok()) else { return crate::layer::Put { name, gone: true, ..Default::default() } };
     let n = |k: &str| word(&o, k).parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-20000.0, 20000.0));
-    crate::layer::Put { name, x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), gone: false }
+    crate::layer::Put { name, x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), cursor: get(&o, "cursor").map(|v| match text(&v).as_deref() { Some("none") => 2, Some("hand") => 1, _ => 0 }), gone: false }
 }
 /// 一条搜索结果；没有文字的不要
 fn found(o: &JsonObject) -> Option<crate::seek::Found> {
@@ -389,6 +389,7 @@ mod tests {
             assert_eq!(l(bad).near, Some(0.0));
         }
         assert_eq!((g.deep, g.glass, l(r#"{"level":"top","glass":null}"#).glass, a.deep, a.glass), (Some(true), Some(18.0), Some(-1.0), None, None));
+        assert_eq!((l(r#"{"cursor":"none"}"#).cursor, l(r#"{"cursor":"hand"}"#).cursor, l(r#"{"cursor":"arrow"}"#).cursor, l(r#"{"cursor":""}"#).cursor, g.cursor), (Some(2), Some(1), Some(0), Some(0), None));
         // 没来得及处理的合并成一条；拿掉之后又放上来的不合并
         let mut v = vec![];
         let m = |x: crate::layer::Put| Msg { id: "a".into(), what: What::Layer(x) };

@@ -246,6 +246,7 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
     let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
     match m {
         WM_MOUSEMOVE => {
+            if layer::surf_cursor(id) == 2 { SetCursor(None); }
             let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             let _ = TrackMouseEvent(&mut t);
             emit(Ev::Move(id, x, y));
@@ -289,7 +290,14 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             let na = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0;
             return LRESULT(if na { MA_NOACTIVATE } else { MA_ACTIVATE } as isize);
         }
-        WM_SETCURSOR => { SetCursor(LoadCursorW(None, settings::cursor(id)).ok()); return LRESULT(1); }
+        WM_SETCURSOR => {
+            match layer::surf_cursor(id) {
+                2 => { SetCursor(None); }
+                1 => { SetCursor(LoadCursorW(None, IDC_HAND).ok()); }
+                _ => { SetCursor(LoadCursorW(None, settings::cursor(id)).ok()); }
+            }
+            return LRESULT(1);
+        }
         WM_DROPFILES => {
             let d = HDROP(wp.0 as _);
             let mut p = POINT::default();
