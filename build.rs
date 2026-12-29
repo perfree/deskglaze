@@ -2,7 +2,30 @@ use std::path::PathBuf;
 
 use embed_manifest::{embed_manifest, new_manifest};
 
+// 在构建机上生成与原来相同的着色器，首次动画不再加载 HLSL 编译器。
+#[cfg(windows)]
+fn compile_genie() {
+    use windows::core::s;
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    let src = include_bytes!("src/genie.hlsl");
+    let dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    for (entry, profile, name) in [(s!("vs"), s!("vs_4_0"), "genie.vs"), (s!("ps"), s!("ps_4_0"), "genie.ps")] {
+        let mut blob = None;
+        unsafe {
+            D3DCompile(src.as_ptr().cast(), src.len(), None, None, None, entry, profile, 0, 0, &mut blob, None).expect(name);
+            let blob = blob.expect(name);
+            let code = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            std::fs::write(dir.join(name), code).expect(name);
+        }
+    }
+    println!("cargo:rustc-cfg=genie_bytecode");
+}
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(genie_bytecode)");
+    println!("cargo:rerun-if-changed=src/genie.hlsl");
+    #[cfg(windows)]
+    compile_genie();
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         // 默认清单：asInvoker（不提权）+ PerMonitorV2 DPI + UTF-8 + 长路径
         embed_manifest(new_manifest("DeskGlaze")).expect("manifest");

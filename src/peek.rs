@@ -14,7 +14,7 @@ pub type Shot = (u32, u32, Vec<u8>);
 const HELLO: &[u8; 8] = b"DGSHOT1\n";
 const MARK: u32 = 0x5348_4744;
 /// 子进程闲这么久就自己退出
-const IDLE: Duration = Duration::from_secs(30);
+const IDLE: Duration = Duration::from_secs(8);
 /// 启动、抓一帧最多各等多久，到了就结束子进程
 const LIMIT: Duration = Duration::from_secs(2);
 /// 接连这么多次刚启动就断了，先不用子进程，过一阵再试
@@ -151,7 +151,9 @@ impl Pool {
                 Ok((m, s)) if m == n => {
                     *self.bad.lock().unwrap() = (0, None);
                     let mut v = self.idle.lock().unwrap();
-                    if !k.gone.load(SeqCst) { v.push(k); }
+                    // 第二个助手只为慢窗口并行解围，空闲时仅保留一个热进程。
+                    v.retain(|kid| !kid.gone.load(SeqCst));
+                    if v.is_empty() && !k.gone.load(SeqCst) { v.push(k); }
                     return (Got::Shot(s), t.elapsed());
                 }
                 Err(RecvTimeoutError::Timeout) => return (Got::Late, t.elapsed()),

@@ -1881,7 +1881,10 @@ impl App {
         let now = Instant::now();
         let cand: Vec<isize> = self.wins.iter().filter(|w| {
             let hw = tasks::hw(w.hwnd);
+            // 非最小化的窗口由 DWM 实时预览；已接管收起动画的窗口只需先补一张兜底帧。
+            // 其余窗口（含捕获降级时）仍由助手按原规则刷新。
             key.is_none_or(|k| w.key == k) && !unsafe { IsIconic(hw) }.as_bool() && !fx::is_faded(hw) && !tasks::self_drawn(hw)
+                && !(fx::captures_preview(hw) && tasks::has_shot(w.hwnd))
         }).map(|w| w.hwnd).collect();
         if cand.is_empty() { return; }
         if key.is_some() {
@@ -2964,6 +2967,12 @@ impl App {
     /// 切窗、Win+D 或每秒检查一次。先修复常驻栏、岛与置顶图层，再扫描感应条，最后合并恢复弹层。
     pub(crate) fn heal_z_order(&self) {
         if self.all_full() { return; }
+        for (_, bar, dock) in std::iter::once((self.full, &self.bar, &self.dock))
+            .chain(self.rest.iter().map(|v| (v.full, &v.bar, &v.dock))).filter(|v| !v.0)
+        {
+            bar.surf.repair_under();
+            dock.surf.repair_under();
+        }
         self.lift_sunk();
         let mut layer_raised = Vec::new();
         if crate::dock::live_cursor() {

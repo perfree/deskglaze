@@ -920,7 +920,10 @@ impl App {
         if matches!(p.kind, Kind::Switcher) {
             self.stash_switcher(p);
         } else {
+            let preview = matches!(p.kind, Kind::Preview(_));
             drop(p);
+            // 预览退出时已解绑系统缩略图，让驱动归还临时画面，保留绘图设备。
+            if preview { self.g.relax(); }
         }
         if apps && !matches!(self.sub, Some(Popup { kind: Kind::Apps, .. })) {
             *self.apps_geo.borrow_mut() = Default::default();

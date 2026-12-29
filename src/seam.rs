@@ -526,6 +526,7 @@ mod tests {
     /// 真的建一个最大化的窗口（会在屏幕上闪一下），只动自己的窗口：cargo test live_seam -- --ignored --nocapture
     #[test] #[ignore]
     fn live_seam() {
+        let _lock = crate::fx::z_test_lock();
         use windows::Win32::Graphics::Gdi::*;
         use windows::Win32::UI::HiDpi::*;
         unsafe {
@@ -565,7 +566,8 @@ mod tests {
             let src = CreateWindowExW(Default::default(), w!("DGSeamSrc"), w!("seam"), WS_OVERLAPPEDWINDOW, 300, 200, 600, 400, None, None, None, None).unwrap();
             let _ = ShowWindow(src, SW_SHOWMAXIMIZED);
             // 后台进程的窗口提不到正在用的窗口前面：先置顶再放下来
-            for z in [HWND_TOPMOST, HWND_NOTOPMOST] { let _ = SetWindowPos(src, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED); }
+            crate::zorder::pin_for_test(src);
+            let _ = SetWindowPos(src, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
             pump(700);
             let r = gap_of(src, false).expect("顶上没有露出一行").0;
             let d = gap_of(src, true).expect("底下没有露出一行").0;

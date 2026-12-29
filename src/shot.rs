@@ -1773,6 +1773,7 @@ pub fn run() {
                 let at = (( f.r - 46.0 * 2.5 * k) as i32, (f.t + 14.0 * k) as i32);
                 crate::fx::probe::EVERY.store(std::env::var("DG_SAVE").ok().and_then(|x| x.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
                 *crate::fx::probe::NAME.lock().unwrap() = format!("click-{}", v.replace(',', "-"));
+                *crate::fx::probe::SOURCE.lock().unwrap() = (0, 0);
                 crate::fx::probe::TIMES.lock().unwrap().clear();
                 let run = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
                 let r2 = run.clone();
@@ -1941,6 +1942,7 @@ pub fn run() {
                 pump(300);
                 let zero = Instant::now();
                 crate::fx::probe::EVERY.store(0, std::sync::atomic::Ordering::Relaxed);
+                *crate::fx::probe::SOURCE.lock().unwrap() = (0, 0);
                 crate::fx::probe::TIMES.lock().unwrap().clear();
                 let at = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
                 let run = at.clone();
@@ -1975,6 +1977,7 @@ pub fn run() {
                 let s = crate::fx::Spot { x: 1280.0, y: 1500.0, w: 80.0, side: 0, off: 0.0 };
                 let v = if let Some(x) = v.strip_suffix('!') { crate::fx::probe::EVERY.store(4, std::sync::atomic::Ordering::Relaxed); x } else { crate::fx::probe::EVERY.store(0, std::sync::atomic::Ordering::Relaxed); v };
                 *crate::fx::probe::NAME.lock().unwrap() = v.into();
+                *crate::fx::probe::SOURCE.lock().unwrap() = (0, 0);
                 crate::fx::probe::TIMES.lock().unwrap().clear();
                 let t0 = Instant::now();
                 let test = windows::core::w!("DeskGlaze.Test");
@@ -1999,6 +2002,8 @@ pub fn run() {
                 if let (Some(a), Some(b)) = (t.first(), t.last()) {
                     let gaps: Vec<f32> = t.windows(2).map(|w| (w[1] - w[0]).as_secs_f32() * 1000.0).collect();
                     say(format!("{v}: 首帧 {:.0}ms, {} 帧 {:.0}ms, 平均间隔 {:.1}ms, 最长 {:.1}ms", (*a - t0).as_secs_f32() * 1000.0, t.len(), (*b - *a).as_secs_f32() * 1000.0, gaps.iter().sum::<f32>() / gaps.len().max(1) as f32, gaps.iter().fold(0.0f32, |a, b| a.max(*b))));
+                    let (w, h) = *crate::fx::probe::SOURCE.lock().unwrap();
+                    say(format!("{v} 纹理 {w}x{h} 间隔(ms) {gaps:.2?}"));
                 }
                 unsafe { say(format!("{v} 后: 存在={} 最小化={} 仍透明={}", IsWindow(Some(h)).as_bool(), IsIconic(h).as_bool(), !GetPropW(h, windows::core::w!("DeskGlaze.Fade")).0.is_null())); }
             }

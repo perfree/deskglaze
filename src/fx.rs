@@ -18,7 +18,7 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
@@ -1709,23 +1709,6 @@ fn take(h: isize) -> Option<bool> {
 
 // ---------- 显卡 ----------
 
-const SHADER: &str = r#"
-Texture2D t : register(t0); SamplerState s : register(s0);
-cbuffer C : register(b0) { float2 size; float2 scale; float radius; float shade; float alpha; float soft; float2 trim; };
-struct V { float4 p : SV_Position; float2 u : TEXCOORD0; };
-V vs(float2 p : POSITION, float2 u : TEXCOORD0) { V o; o.p = float4(p, 0, 1); o.u = u; return o; }
-float sd(float2 p, float r) { float2 q = abs(p - size * .5) - size * .5 + r; return length(max(q, 0)) + min(max(q.x, q.y), 0) - r; }
-float4 ps(V i) : SV_Target {
-  float2 p = i.u * size;
-  float d = sd(p, radius);
-  float e = max(length(fwidth(p)) * .7, .0001);
-  float2 q = float2(saturate(i.u.x), clamp(i.u.y, (trim.x + .5) / size.y, 1 - (trim.y + .5) / size.y));
-  float4 c = t.Sample(s, q * scale) * saturate(.5 - d / e);
-  float o = max(sd(p - float2(0, soft * .25), radius), 0) / max(soft, 1);
-  c.a += (1 - c.a) * shade * saturate(1 - o) * saturate(1 - o);
-  return c * alpha;
-}"#;
-
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Consts { size: [f32; 2], scale: [f32; 2], radius: f32, shade: f32, alpha: f32, soft: f32, trim: [f32; 2], _pad: [f32; 2] }
@@ -1840,8 +1823,9 @@ struct Gpu {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vb: ID3D11Buffer,
+    vertices: std::cell::RefCell<Vec<[f32; 4]>>,
     cb: ID3D11Buffer,
-    // 覆盖层：窗口铺满整个桌面（本身不占显存），画布只有动画碰到的那几块屏那么大；
+    // 覆盖层：窗口铺满整个桌面（本身不占显存），画布只覆盖动画路径，拖动时覆盖碰到的屏幕；
     // 置顶画布与普通层画布分成两个独立窗口、共享同一 Face 交换链，曾进入普通层的句柄永不升格为置顶，
     // 从根本上避免 vanish / drag 撞上 Win+D 时把应用窗口带成置顶
     top: Stage,
@@ -1916,13 +1900,48 @@ fn path(b: Box4, s: Spot) -> RECT {
     RECT { left: b.l.min(s.x - x).floor() as i32, top: b.t.min(s.y - y).floor() as i32, right: b.r.max(s.x + x).ceil() as i32, bottom: b.b.max(s.y + y).ceil() as i32 }
 }
 
-fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<Vec<u8>> {
-    let mut b = None;
-    unsafe {
-        D3DCompile(SHADER.as_ptr() as _, SHADER.len(), None, None, None, entry, target, 0, 0, &mut b, None)?;
-        let b = b.ok_or_else(windows::core::Error::empty)?;
-        Ok(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec())
+/// 窗口到图标之间的通道包含所有形变顶点。留出采样外圈和最短的 40 像素通道。
+fn flight_area(b: Box4, s: Spot) -> RECT {
+    let mut r = path(b, s);
+    match s.side {
+        1 => r.left = r.left.min(b.r.floor() as i32 - 40),
+        2 => r.right = r.right.max(b.l.ceil() as i32 + 40),
+        _ => r.bottom = r.bottom.max(b.t.ceil() as i32 + 40),
     }
+    RECT { left: r.left - 4, top: r.top - 4, right: r.right + 4, bottom: r.bottom + 4 }
+}
+fn clip_area(a: RECT, b: RECT) -> Option<RECT> {
+    let r = RECT { left: a.left.max(b.left), top: a.top.max(b.top), right: a.right.min(b.right), bottom: a.bottom.min(b.bottom) };
+    (r.left < r.right && r.top < r.bottom).then_some(r)
+}
+
+#[cfg(genie_bytecode)]
+fn shaders() -> Result<(&'static [u8], &'static [u8])> {
+    Ok((include_bytes!(concat!(env!("OUT_DIR"), "/genie.vs")), include_bytes!(concat!(env!("OUT_DIR"), "/genie.ps"))))
+}
+
+// 非 Windows 主机构建时没有本机编译器，保留首次使用时编译的路径。
+#[cfg(not(genie_bytecode))]
+fn shaders() -> Result<(&'static [u8], &'static [u8])> {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    const SHADER: &str = include_str!("genie.hlsl");
+    fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<Vec<u8>> {
+        let mut b = None;
+        unsafe {
+            D3DCompile(SHADER.as_ptr() as _, SHADER.len(), None, None, None, entry, target, 0, 0, &mut b, None)?;
+            let b = b.ok_or_else(windows::core::Error::empty)?;
+            Ok(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec())
+        }
+    }
+    static CODE: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+    let (v, p) = match CODE.get() {
+        Some(c) => c,
+        None => {
+            let c = (compile(s!("vs"), s!("vs_4_0")).stage("compile.vs")?, compile(s!("ps"), s!("ps_4_0")).stage("compile.ps")?);
+            CODE.get_or_init(|| c)
+        }
+    };
+    Ok((v, p))
 }
 
 fn both(a: RECT, b: RECT) -> RECT { RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) } }
@@ -1986,7 +2005,7 @@ pub fn probe_init() -> String {
 }
 
 impl Gpu {
-    /// 画布先建在窗口 h 所在的屏上
+    /// 预热时只准备设备和一张小画布，拿到动画路径再分配实际像素。
     fn new(h: HWND) -> Result<Gpu> { Self::new_with_studio(h, !crate::sys::win10()) }
     fn new_with_studio(h: HWND, with_studio: bool) -> Result<Gpu> {
         INIT_STAGE.set("GPU");
@@ -2000,14 +2019,12 @@ impl Gpu {
             let dxgi: IDXGIDevice = dev.cast().stage("DXGI.cast")?;
             // 最多排一帧：跟手，也让「画过几帧」和「上了屏」对得上
             if let Ok(d) = dxgi.cast::<IDXGIDevice1>() { let _ = d.SetMaximumFrameLatency(1); }
-            // 着色器只编译一次：空闲十几秒就会释放显卡资源，下次动画重建时不必再编译
-            static CODE: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
-            let (v, p) = match CODE.get() { Some(c) => c, None => { let c = (compile(s!("vs"), s!("vs_4_0")).stage("compile.vs")?, compile(s!("ps"), s!("ps_4_0")).stage("compile.ps")?); CODE.get_or_init(|| c) } };
+            let (v, p) = shaders()?;
             let (mut vs, mut ps, mut il, mut sm, mut bl) = (None, None, None, None, None);
-            dev.CreateVertexShader(&v, None, Some(&mut vs)).stage("CreateVertexShader")?;
-            dev.CreatePixelShader(&p, None, Some(&mut ps)).stage("CreatePixelShader")?;
+            dev.CreateVertexShader(v, None, Some(&mut vs)).stage("CreateVertexShader")?;
+            dev.CreatePixelShader(p, None, Some(&mut ps)).stage("CreatePixelShader")?;
             let e = |n, off| D3D11_INPUT_ELEMENT_DESC { SemanticName: n, Format: DXGI_FORMAT_R32G32_FLOAT, AlignedByteOffset: off, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, ..Default::default() };
-            dev.CreateInputLayout(&[e(s!("POSITION"), 0), e(s!("TEXCOORD"), 8)], &v, Some(&mut il)).stage("CreateInputLayout")?;
+            dev.CreateInputLayout(&[e(s!("POSITION"), 0), e(s!("TEXCOORD"), 8)], v, Some(&mut il)).stage("CreateInputLayout")?;
             dev.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_ANISOTROPIC, MaxAnisotropy: 16, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sm)).stage("CreateSamplerState")?;
             // 预乘透明度混合
             let mut bd = D3D11_BLEND_DESC::default();
@@ -2023,7 +2040,9 @@ impl Gpu {
             };
             let (vb, cb) = (buf(MAX_V * 16, D3D11_BIND_VERTEX_BUFFER)?, buf(size_of::<Consts>(), D3D11_BIND_CONSTANT_BUFFER)?);
 
-            let (desk, area) = (screen(), home(h));
+            let desk = screen();
+            let home = home(h);
+            let area = RECT { right: home.left + 16, bottom: home.top + 16, ..home };
             let face = Face::new(&dev, area)?;
             let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi).stage("DCompositionCreateDevice")?;
             // 置顶画布一建出来就带 WS_EX_TOPMOST，避免首次显示系统偶发未置顶
@@ -2051,7 +2070,7 @@ impl Gpu {
                 };
                 capture().inspect_err(|e| init_failure(e, true)).ok().map(Rc::new)
             } else { None };
-            Ok(Gpu { dev, ctx, vb, cb, top, mid: std::cell::RefCell::new(None), face: face.into(), comp, desk, need: Cell::default(), loose: Cell::new(false), studio, up: Cell::new(false), on_top: Cell::new(true), z: Cell::new(0), drawn: Cell::new(None), last: Cell::new(None), whole: Cell::new(true), dirty: Cell::new(false) })
+            Ok(Gpu { dev, ctx, vb, vertices: Vec::with_capacity(MAX_V).into(), cb, top, mid: std::cell::RefCell::new(None), face: face.into(), comp, desk, need: Cell::default(), loose: Cell::new(false), studio, up: Cell::new(false), on_top: Cell::new(true), z: Cell::new(0), drawn: Cell::new(None), last: Cell::new(None), whole: Cell::new(true), dirty: Cell::new(false) })
         }
     }
 
@@ -2067,12 +2086,19 @@ impl Gpu {
 
     /// 接下来要画到 n 这一片：画布不够大就换一张，盖住碰到的每块屏。上一帧还有画面时只加大，不丢掉已经在画的屏
     fn cover(&self, n: RECT) -> Result<()> {
-        if self.need.replace(n) == n { return Ok(()); }
-        let Some(t) = touched(&monitors(), n) else { return Ok(()) };
+        if self.need.get() == n { return Ok(()); }
+        if let Some(t) = touched(&monitors(), n) { self.ensure_area(t)?; }
+        self.need.set(n);
+        Ok(())
+    }
+    fn ensure_area(&self, t: RECT) -> Result<()> {
         let old = self.face.borrow().area;
-        if inside(t, old) { return Ok(()); }
+        let pixels = |r: RECT| i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+        // 同屏交替飞行尽量复用，上一轮的整屏拖动画布不必常驻。
+        if inside(t, old) && (self.last.get().is_some() || pixels(old) <= pixels(t) * 2) { return Ok(()); }
         let area = if self.last.get().is_some() { both(old, t) } else { t };
         let new = Face::new(&self.dev, area)?;
+        self.need.set(RECT::default());
         unsafe { self.ctx.OMSetRenderTargets(None, None); aim(&self.ctx, area); }
         *self.face.borrow_mut() = new;
         self.loose.set(true);
@@ -2125,20 +2151,33 @@ impl Gpu {
     /// 叠一个变形的画面上去。pad 是网格向外多画的像素，用于抗锯齿边缘和阴影
     fn lay(&self, c: &Cap, (cols, rows): (usize, usize), pad: f32, radius: f32, shade: f32, alpha: f32, pos: impl Fn(f32, f32) -> (f32, f32)) -> Result<()> {
         let Some((_, srv, tw, th)) = &c.tex else { return Ok(()) };
+        #[cfg(feature = "shot")]
+        { *probe::SOURCE.lock().unwrap() = c.size; }
         let (w, h) = (c.size.0 as f32, c.size.1 as f32);
         let area = self.face.borrow().area;
         let (aw, ah) = ((area.right - area.left) as f32, (area.bottom - area.top) as f32);
         let (pu, pv) = (pad / w, pad / h);
         // 外圈单独占一格，内部均匀
-        let grid = |n: usize, p: f32| -> Vec<f32> { std::iter::once(-p).chain((0..=n).map(|i| i as f32 / n as f32)).chain([1.0 + p]).collect() };
-        let (us, vs) = (grid(cols, pu), grid(rows, pv));
+        let grid = |i: usize, n: usize, p: f32| {
+            if i == 0 { -p } else if i == n + 2 { 1.0 + p } else { (i - 1) as f32 / n as f32 }
+        };
         let pt = |u: f32, v: f32| { let (x, y) = pos(u, v); [(x - area.left as f32) / aw * 2.0 - 1.0, 1.0 - (y - area.top as f32) / ah * 2.0, u, v] };
-        let mut out: Vec<[f32; 4]> = Vec::with_capacity((us.len() - 1) * (vs.len() - 1) * 6);
-        let mut top: Vec<[f32; 4]> = us.iter().map(|u| pt(*u, vs[0])).collect();
-        for v in &vs[1..] {
-            let bot: Vec<[f32; 4]> = us.iter().map(|u| pt(*u, *v)).collect();
-            for i in 0..us.len() - 1 { out.extend([top[i], top[i + 1], bot[i], bot[i], top[i + 1], bot[i + 1]]); }
-            top = bot;
+        // 按原顺序发出两个三角形，保留上一行，避免高刷屏每帧分配上百个行缓冲。
+        let mut out = self.vertices.borrow_mut();
+        out.clear();
+        let mut row = [[0.0; 4]; 103];
+        debug_assert!(cols + 3 <= row.len());
+        for y in 0..=rows + 2 {
+            let v = grid(y, rows, pv);
+            let mut left = row[0];
+            for x in 0..=cols + 2 {
+                let next = pt(grid(x, cols, pu), v);
+                if y != 0 && x != 0 {
+                    out.extend([left, row[x], row[x - 1], row[x - 1], row[x], next]);
+                }
+                left = row[x];
+                row[x] = next;
+            }
         }
         debug_assert!(out.len() <= MAX_V);
         out.truncate(MAX_V);
@@ -2537,15 +2576,16 @@ fn blit(b: Box4) -> Option<(i32, i32, Vec<u8>)> {
 }
 
 /// 取景窗口：一个谁也看不见的窗口，要谁的画面就用系统缩略图把谁映进来，再捕获它自己。
-/// 整个程序只有这一个捕获，建好就不关、不改大小：每关一次捕获、换一次大小，系统记在我们名下的显存占用就多一帧画面，
-/// 再也不降（系统自己记错了，并没有真的占着），4K 屏上用几个小时就显示占了十几 GB。
+/// 共用一个捕获会话，先用小帧池，第一次遇到大窗口才扩到最大屏。
+/// 部分驱动在帧池换尺寸时会累积显存计数，因此只允许扩一次，不随窗口反复伸缩。
 /// 缩略图不用窗口配合，藏起来的、最小化的也映得出来，换一个窗口只要一两帧
 struct Studio {
     host: HWND,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
-    /// 装得下最大的那块屏
-    size: (i32, i32),
+    device: IDirect3DDevice,
+    limit: (i32, i32),
+    size: Cell<(i32, i32)>,
     thumb: Cell<isize>,
     /// 轮到谁在用（0 = 没人），上一个发出去的号
     who: Cell<u64>, last: Cell<u64>,
@@ -2571,7 +2611,8 @@ fn shrink_to((w, h): (i32, i32), (mw, mh): (i32, i32)) -> (i32, i32) {
 impl Studio {
     fn new(d3d: &ID3D11Device, dev: &IDirect3DDevice, desk: RECT) -> Result<Studio> {
         let size = monitors().iter().fold((0, 0), |a: (i32, i32), m| (a.0.max(m.right - m.left), a.1.max(m.bottom - m.top)));
-        let size = if size.0 > 0 && size.1 > 0 { size } else { (desk.right - desk.left, desk.bottom - desk.top) };
+        let limit = if size.0 > 0 && size.1 > 0 { size } else { (desk.right - desk.left, desk.bottom - desk.top) };
+        let size = (limit.0.min(1280), limit.1.min(832));
         let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
         unsafe {
             let d = D3D11_TEXTURE2D_DESC { Width: DOT as u32 * 3, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
@@ -2616,7 +2657,7 @@ impl Studio {
                 }
             };
             let dot_thumb = mark.get();
-            Ok(Studio { host, pool, session, size, thumb: Cell::new(0), who: Cell::new(0), last: Cell::new(0), at: Cell::new(Instant::now()), fed: Cell::new(false), fit: Cell::new((0, 0)), dot, dot_thumb, right: Cell::new(false), sure: Cell::new(false), peek })
+            Ok(Studio { host, pool, session, device: dev.clone(), limit, size: Cell::new(size), thumb: Cell::new(0), who: Cell::new(0), last: Cell::new(0), at: Cell::new(Instant::now()), fed: Cell::new(false), fit: Cell::new((0, 0)), dot, dot_thumb, right: Cell::new(false), sure: Cell::new(false), peek })
         }
     }
     /// 换窗口 h 来用，返回号码；前一位刚来还没拿到画面，就让它先拿（None = 等会儿再来）
@@ -2642,13 +2683,21 @@ impl Studio {
         unsafe {
             let z = DwmQueryThumbnailSourceSize(self.thumb.get())?;
             if z.cx < 1 || z.cy < 1 { return Err(windows::core::Error::empty()); }
-            let d = shrink_to((z.cx, z.cy), self.size);
+            let d = shrink_to((z.cx, z.cy), self.limit);
+            let size = self.size.get();
+            if d.0 > size.0 || d.1 > size.1 {
+                let (w, h) = self.limit;
+                self.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, SizeInt32 { Width: w, Height: h + DOT })?;
+                SetWindowPos(self.host, None, 0, 0, w, h + DOT, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+                self.size.set(self.limit);
+                self.sure.set(false);
+            }
             if d == self.fit.get() { return Ok(()); }
             DwmUpdateThumbnailProperties(self.thumb.get(), &DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY, rcDestination: RECT { left: 0, top: 0, right: d.0, bottom: d.1 }, opacity: 255, fVisible: true.into(), ..Default::default() })?;
             // 紧跟着挪记号，次序不能反
             let right = !self.right.get();
             let x = if right { DOT * 2 } else { 0 };
-            DwmUpdateThumbnailProperties(self.dot_thumb, &DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY, rcDestination: RECT { left: x, top: self.size.1, right: x + DOT, bottom: self.size.1 + DOT }, opacity: 255, fVisible: true.into(), ..Default::default() })?;
+            DwmUpdateThumbnailProperties(self.dot_thumb, &DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY, rcDestination: RECT { left: x, top: self.size.get().1, right: x + DOT, bottom: self.size.get().1 + DOT }, opacity: 255, fVisible: true.into(), ..Default::default() })?;
             self.right.set(right);
             self.sure.set(false);
             self.fit.set(d);
@@ -2663,6 +2712,8 @@ impl Studio {
         let a: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
         let t: ID3D11Texture2D = unsafe { a.GetInterface()? };
         if !self.sure.get() {
+            let size = f.ContentSize()?;
+            if (size.Width, size.Height) != (self.size.get().0, self.size.get().1 + DOT) { let _ = f.Close(); return Ok(None); }
             if !self.marked(ctx, &t)? { let _ = f.Close(); return Ok(None); }
             self.sure.set(true);
         }
@@ -2672,7 +2723,7 @@ impl Studio {
     /// 画面里的记号在不在该在的那格
     fn marked(&self, ctx: &ID3D11DeviceContext, t: &ID3D11Texture2D) -> Result<bool> {
         unsafe {
-            let y = (self.size.1 + DOT / 2) as u32;
+            let y = (self.size.get().1 + DOT / 2) as u32;
             ctx.CopySubresourceRegion(&self.peek, 0, 0, 0, 0, t, 0, Some(&D3D11_BOX { left: 0, top: y, front: 0, right: DOT as u32 * 3, bottom: y + 1, back: 1 }));
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&self.peek, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
@@ -2764,6 +2815,7 @@ impl Cap {
 #[cfg(feature = "shot")]
 pub mod probe {
     use super::*;
+    pub static SOURCE: Mutex<(i32, i32)> = Mutex::new((0, 0));
     pub static TIMES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
     /// 每隔几帧存一张；0 = 不存
     pub static EVERY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2804,10 +2856,15 @@ pub mod probe {
 
 /// 正在飞的画面数。有画面在飞时别的线程不拍背景遮罩：会把飞到一半的画面拍进去
 static FLYING: AtomicUsize = AtomicUsize::new(0);
+/// 有实时捕获并已接管这个窗口时，收起动画本身会把新帧写到预览缓存。
+static LIVE_SHOTS: AtomicBool = AtomicBool::new(false);
+pub fn captures_preview(h: HWND) -> bool {
+    LIVE_SHOTS.load(Ordering::Relaxed) && ARMED.load(Ordering::Relaxed) && calmed(h)
+}
 /// 有常驻捕获时只缩小画布，保留设备、捕获池和预热能力。
 /// 没有常驻捕获时需重建设备，沿用原有的等待时间。
 fn idle_limit(has_studio: bool) -> Duration {
-    Duration::from_secs(if has_studio { 3 } else { 12 })
+    if has_studio { Duration::from_millis(240) } else { Duration::from_secs(12) }
 }
 /// 鼠标离开标题栏按钮后，预先取着的画面再留这么久
 const WARM: Duration = Duration::from_secs(2);
@@ -3036,7 +3093,12 @@ impl Fx {
         if self.gpu.is_some() { return true; }
         if self.retry.is_some_and(|t| t > Instant::now()) { return false; }
         match Gpu::new(h) {
-            Ok(g) => { self.gpu = Some(g); self.retry = None; true }
+            Ok(g) => {
+                LIVE_SHOTS.store(g.studio.is_some(), Ordering::Relaxed);
+                self.gpu = Some(g);
+                self.retry = None;
+                true
+            }
             Err(e) => {
                 self.retry = Some(Instant::now() + Duration::from_secs(3));
                 init_failure(&e, false);
@@ -3046,6 +3108,7 @@ impl Fx {
     }
     /// 放下所有显卡资源。在飞的画面带着的守卫随之恢复各自的真窗口，Flight::drop 仅撤掉各自实际接管的替身实例
     fn reset(&mut self) {
+        LIVE_SHOTS.store(false, Ordering::Relaxed);
         self.flights.clear();
         FLYING.store(0, Ordering::Relaxed);
         self.warm = None;
@@ -3090,8 +3153,6 @@ impl Fx {
             if self.gpu.as_ref().is_some_and(|g| g.desk != screen()) { self.reset(); }
             self.ensure_gpu(hw(h));
             (self.idle, self.slim) = (Instant::now(), false);
-            // 画布也先建好
-            if let Some(g) = &self.gpu { let _ = g.cover(home(hw(h))); }
             if h != 0 && self.gpu.as_ref().is_some_and(|g| g.studio.is_some()) {
                 if self.warm.as_ref().is_some_and(|w| w.h.0 as isize == h) {
                     if let Some(w) = &mut self.warm { w.at = Instant::now(); }
@@ -3104,7 +3165,13 @@ impl Fx {
         if let (Some(w), Some(g)) = (&mut self.warm, &self.gpu) { let _ = w.cap.poll(g); }
         if !self.shots.is_empty() {
             let v = std::mem::take(&mut self.shots);
-            if let Some(g) = &self.gpu { for (h, cap) in &v { g.save_shot(*h, cap); } }
+            if let Some(g) = &self.gpu {
+                // 画布已隐藏，先让出大交换链再分配读回缓冲。设备、捕获会话和预取帧仍可复用。
+                if g.studio.is_some() && self.warm.is_none() { g.slim(); }
+                for (h, cap) in v { g.save_shot(h, &cap); }
+                unsafe { g.ctx.Flush(); }
+                crate::gfx::relax(&g.dev);
+            }
         }
         if std::mem::take(&mut self.rest) { self.reset(); }
     }
@@ -3180,7 +3247,12 @@ impl Fx {
         let (now, haste) = (Instant::now(), self.haste);
         let alone = self.flights.len() == 1;
         for f in &mut self.flights { f.step(g, now, haste, alone); }
-        if let Some(n) = self.flights.iter().filter(|f| !f.dead && f.wait.is_none()).map(|f| path(f.b, f.s)).chain(self.room).reduce(both) { g.cover(n)?; }
+        let flights = self.flights.iter().filter(|f| !f.dead && f.wait.is_none()).map(|f| flight_area(f.b, f.s));
+        if let Some(n) = flights.chain(self.room).reduce(both) {
+            // 果冻拖动的下一帧没有固定路径，避免在拖动中逐帧重建交换链。
+            if self.room.is_some() && self.cur.1 == Cmd::Drag(0).kind() { g.cover(n)?; }
+            else if let Some(area) = clip_area(n, g.desk) { g.ensure_area(area)?; }
+        }
         g.clear();
         for f in self.flights.iter().filter(|f| !f.dead && f.wait.is_none()) { f.lay(g)?; }
         own(g)?;
@@ -3211,7 +3283,16 @@ impl Fx {
                 // 我们展开完的窗口马上接着照看；先照看再放开系统过渡的守卫，过渡就一直关着
                 if tail.is_some() { adopt(h); }
                 drop(hold);
-                if tail.is_some() && tasks::shots_enabled() { tasks::shoot(h.0 as isize); }
+                if tail.is_some() && tasks::shots_enabled() {
+                    // 还原后用 DWM 实时显示。已有收起时的兜底帧就不重复读回同一张图。
+                    if done_flight.cap.live.is_none() || done_flight.cap.tex.is_none() {
+                        tasks::shoot(h.0 as isize);
+                    } else if !tasks::has_shot(h.0 as isize) {
+                        let mut cap = std::mem::replace(&mut done_flight.cap, Cap::blank(h));
+                        cap.live = None;
+                        self.shots.push((h, cap));
+                    }
+                }
             } else if iconic && tasks::shots_enabled() && unsafe { IsIconic(h) }.as_bool() {
                 let cap = std::mem::replace(&mut done_flight.cap, Cap::blank(h));
                 self.shots.push((h, cap));
@@ -3391,7 +3472,7 @@ impl Fx {
         // 最小化（以及前台窗口点托盘收起）不会弹出「是否保存」对话框：直接把静止画面置顶盖住真窗口并等合成器刷新，
         // 窗口消失与动画开始之间完全无缝、不切换 Z 序
         let still = |g: &Gpu, cap: &Cap| g.lay(cap, mesh(s), 2.0, rad, 0.0, 1.0, |u, v| genie(b, s, 0.0, u, v));
-        self.room = Some(path(b, s));
+        self.room = Some(flight_area(b, s));
         self.paint(|g| still(g, &cap))?;
         let vis_now = !gone(h);
         if !vis_now && tray_hide { return Ok(()); }
@@ -3630,6 +3711,7 @@ pub fn live_canvas<T>(h: HWND, look: &dyn Fn() -> T) -> (T, T) {
     let t = Instant::now();
     while !c.poll(&g).unwrap() { assert!(t.elapsed() < Duration::from_secs(2), "没拿到画面"); pump(); std::thread::sleep(Duration::from_millis(5)); }
     let (b, trim) = (frame(h).unwrap(), c.trim);
+    g.cover(home(h)).unwrap();
     let mut one = |v| {
         c.trim = v;
         for _ in 0..4 {
@@ -3696,6 +3778,22 @@ mod tests {
         assert_eq!(touched(&m, path(w, s)), Some(b));
         assert_eq!(touched(&m, path(w, Spot { x: 1900.0, y: 2350.0, ..s })), Some(r(0, 0, 5760, 2400)));
         assert!(inside(b, r(0, 0, 5760, 2400)) && !inside(a, b));
+    }
+    #[test]
+    fn flight_area_covers_padding_and_side_docks() {
+        let b = Box4 { l: -330.5, t: 40.0, r: 720.25, b: 590.0 };
+        for (side, x, y) in [(0, 1100.0, 1500.0), (1, -1920.0, 1060.0), (2, 2560.0, 30.0), (0, 100.0, 20.0)] {
+            let s = Spot { side, x, y, w: 55.0, off: 0.0 };
+            let a = flight_area(b, s);
+            for k in 0..=100 {
+                for u in [-2.0 / b.w(), 0.5, 1.0 + 2.0 / b.w()] {
+                    for v in [-2.0 / b.h(), 0.5, 1.0 + 2.0 / b.h()] {
+                        let (x, y) = genie(b, s, k as f32 / 100.0, u, v);
+                        assert!(x >= a.left as f32 && x <= a.right as f32 && y >= a.top as f32 && y <= a.bottom as f32);
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn studio_keeps_size_when_it_fits() {
@@ -3769,6 +3867,12 @@ mod tests {
             const N: usize = 300;
             for i in 0..N {
                 let (h, want) = all[i % 3];
+                // 跨过初始帧池边界后继续交替取小窗口，验证扩容时标记、尺寸和取景内容。
+                if i == 150 && !reject && g.studio.as_ref().is_some_and(|st| st.limit.0 >= 1460) {
+                    SetWindowPos(h, None, 0, 0, 1460, 640, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+                    let _ = InvalidateRect(Some(h), None, true);
+                    pump();
+                }
                 // 一半是藏起来取的
                 let hide = i % 2 == 0;
                 if hide { assert!(fade(h, true)); }
@@ -3802,6 +3906,7 @@ mod tests {
     /// 收起来再显示，每次都要真的置顶：cargo test live_top -- --ignored --nocapture
     #[test] #[ignore]
     fn live_top() {
+        let _lock = z_test_lock();
         unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
         unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), lpszClassName: crate::GLASS_CLASS, ..Default::default() }); }
         let g = Gpu::new(HWND::default()).unwrap();
@@ -3820,10 +3925,14 @@ mod tests {
     /// 真的跨屏换画布：cargo test live_cover -- --ignored
     #[test] #[ignore]
     fn live_cover() {
+        let _lock = z_test_lock();
         unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
         unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(p), lpszClassName: crate::GLASS_CLASS, ..Default::default() }); }
         let g = Gpu::new(HWND::default()).unwrap();
-        let one = g.face.borrow().area;
+        let one = home(HWND::default());
+        g.cover(one).unwrap();
+        g.clear();
+        g.present().unwrap();
         let n = |a: RECT| RECT { left: a.left + 50, top: a.top + 50, right: a.right - 50, bottom: a.bottom - 50 };
         g.cover(n(one)).unwrap();
         assert!(!g.loose.get() && g.face.borrow().area == one);
@@ -3837,8 +3946,9 @@ mod tests {
         }
     }
     #[test]
-    fn canvas_outlasts_warm_capture() {
-        assert!(idle_limit(true) > WARM);
+    fn canvas_keeps_a_short_reversal_window() {
+        // 预取帧由 warm 单独保护，画布只需留给连续反向动画。
+        assert!(idle_limit(true) > LINGER);
         assert!(idle_limit(true) < idle_limit(false));
         assert_eq!(idle_limit(false), Duration::from_secs(12));
     }

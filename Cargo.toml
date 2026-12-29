@@ -41,6 +41,9 @@ features = [
 [build-dependencies]
 embed-manifest = "1.4"
 
+[target.'cfg(windows)'.build-dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D_Fxc"] }
+
 [profile.release]
 opt-level = "s"
 lto = true
