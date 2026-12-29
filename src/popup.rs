@@ -58,6 +58,7 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 #[derive(Clone, Debug)]
 pub enum Act {
     Guide(crate::settings::onboarding::Action),
+    StartAdmin,
     ResetOption(&'static str),
     DockWake(String, isize, u32),
     None, InputFocus, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
@@ -3098,6 +3099,14 @@ impl App {
             }
             Act::NoteClear => { notify::send(notify::Cmd::Clear); return; }
             Act::Month(d) => { if let Some(p) = &mut self.pop { p.month += d; } return self.draw_pop(); }
+            Act::StartAdmin => {
+                if !self.cfg.admin { return self.flip("admin"); }
+                if crate::admin::prompt(true) == Some(crate::admin::Prompt::Start) {
+                    crate::admin::start(self.ctl);
+                    self.draw_pop();
+                }
+                return;
+            }
             Act::Toggle(k) => {
                 if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); }
                 return self.flip(k);

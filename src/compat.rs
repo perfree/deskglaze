@@ -1,7 +1,7 @@
 //! 对有自己渲染循环或会隐藏捕获内容的窗口，保留系统原生显示和过渡。
 use crate::{taskbar, tasks};
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowDisplayAffinity}};
+use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongW, GWL_STYLE, WS_CHILD, WS_MINIMIZEBOX, WS_THICKFRAME}};
 
 pub static GAME_MODE: AtomicBool = AtomicBool::new(true);
 
@@ -15,9 +15,12 @@ fn game(exe: &str, class: &str, title: &str) -> bool {
     renderer && (java || title.starts_with("Minecraft"))
 }
 
-fn wechat(exe: &str) -> bool {
+/// 微信主窗口允许神奇效果，保留对小程序浮层、菜单等辅助窗口的兼容处理。
+fn wechat_auxiliary(exe: &str, style: impl FnOnce() -> u32) -> bool {
     let name = file(exe);
-    name.eq_ignore_ascii_case("WeChat.exe") || name.eq_ignore_ascii_case("Weixin.exe")
+    if !name.eq_ignore_ascii_case("WeChat.exe") && !name.eq_ignore_ascii_case("Weixin.exe") { return false; }
+    let main = WS_MINIMIZEBOX.0 | WS_THICKFRAME.0;
+    style() & (main | WS_CHILD.0) != main
 }
 
 fn game_window(h: HWND, exe: &str) -> bool {
@@ -31,7 +34,8 @@ pub fn native(h: HWND) -> bool {
     let mut affinity = 0;
     if unsafe { GetWindowDisplayAffinity(h, &mut affinity) }.is_ok() && affinity != 0 { return true; }
     let exe = tasks::exe_of(taskbar::pid_of(h)).unwrap_or_default();
-    wechat(&exe) || GAME_MODE.load(Ordering::Relaxed) && game_window(h, &exe)
+    wechat_auxiliary(&exe, || unsafe { GetWindowLongW(h, GWL_STYLE) } as u32)
+        || GAME_MODE.load(Ordering::Relaxed) && game_window(h, &exe)
 }
 
 #[derive(Default)]
@@ -82,10 +86,14 @@ mod tests {
     }
 
     #[test]
-    fn only_wechat_executables_bypass_effects() {
-        assert!(wechat(r"C:\Tencent\Weixin.exe"));
-        assert!(wechat("WECHAT.EXE"));
-        assert!(!wechat("MyWeChat.exe"));
-        assert!(!wechat(r"C:\WeChat.exe\Other.exe"));
+    fn wechat_main_window_can_animate_even_while_minimized() {
+        for exe in [r"C:\Tencent\Weixin.exe", "WECHAT.EXE"] {
+            assert!(!wechat_auxiliary(exe, || 0xB6C70000)); // 已最小化的 Qt 主窗口
+            assert!(!wechat_auxiliary(exe, || WS_MINIMIZEBOX.0 | WS_THICKFRAME.0));
+            assert!(wechat_auxiliary(exe, || WS_THICKFRAME.0));
+            assert!(wechat_auxiliary(exe, || WS_MINIMIZEBOX.0 | WS_THICKFRAME.0 | WS_CHILD.0));
+        }
+        assert!(!wechat_auxiliary("MyWeChat.exe", || 0));
+        assert!(!wechat_auxiliary(r"C:\WeChat.exe\Other.exe", || 0));
     }
 }

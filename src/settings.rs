@@ -407,6 +407,31 @@ impl Rows<'_> {
         if let Some(a) = a { self.hit(q, a); }
         self.y += q.h;
     }
+    fn genie_admin(&mut self, prompt: crate::admin::Prompt) {
+        use crate::admin::Prompt;
+        let (tip, label, act) = match prompt {
+            Prompt::Start => (t!("set.genie.admin"), t!("set.admin.start"), Act::StartAdmin),
+            Prompt::Starting => (t!("set.genie.admin"), t!("set.admin.starting"), Act::None),
+            Prompt::Update => {
+                let me = std::env::current_exe().unwrap_or_default().to_string_lossy().to_string();
+                (t!("set.admin.old"), t!("set.admin.update"), Act::Launch(me, "--admin-update".into()))
+            }
+        };
+        self.row();
+        self.seen(label, tip);
+        let g = self.g;
+        let button = g.width(label, 12.0, true) + 26.0;
+        let width = self.e() - self.x() - button - 16.0;
+        let lines = crate::panel::wrap_kept(g, tip, 11.5, width, usize::MAX);
+        let height = (lines.len() as f32 * 17.0 + 16.0).max(46.0);
+        let center = self.y + height / 2.0;
+        let top = center - lines.len() as f32 * 8.5;
+        for (i, line) in lines.iter().enumerate() {
+            g.text(line, R::new(self.x(), top + i as f32 * 17.0, width, 17.0), 11.5, false, Al::L, g.fg2());
+        }
+        self.pill(R::new(self.e() - button, center - 14.0, button, 28.0), label, act);
+        self.y += height;
+    }
     /// 显眼的小按钮；动作是 None 时正忙，画得淡
     fn pill(&mut self, q: R, t: &str, a: Act) {
         let g = self.g;
@@ -1817,6 +1842,7 @@ impl App {
         r.switch(t!("set.game"), t!("set.game.sub"), self.cfg.game_mode, Act::Toggle("game_mode"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         if self.cfg.genie {
+            if let Some(prompt) = crate::admin::prompt(self.cfg.admin) { r.genie_admin(prompt); }
             r.flip(t!("set.genie.min"), "genie_min");
             r.flip(t!("set.genie.open"), "genie_open");
             r.flip(t!("set.genie.close"), "genie_close");

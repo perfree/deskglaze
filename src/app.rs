@@ -1146,8 +1146,12 @@ impl App {
         if cfg.first_run {
             cfg.pins = import_pins();
             if !cfg!(feature = "shot") { crate::settings::onboarding::prepare(&mut cfg); }
-            cfg.save();
         }
+        // 安装器仅在用户主动勾选时传入。未勾选的升级保留原有选择。
+        let enable_admin = !cfg.admin && !cfg!(feature = "shot")
+            && std::env::args().nth(1).as_deref() == Some("--enable-admin") && admin::useful();
+        if enable_admin { cfg.admin = true; }
+        if cfg.first_run || enable_admin { cfg.save(); }
         crate::catalog::recover(&crate::config::dir());
         // 先读插件：主题要在建窗口之前换好
         let mut plugins = crate::plugin::Host::default();

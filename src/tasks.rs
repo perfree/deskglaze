@@ -462,12 +462,18 @@ pub fn hw(h: isize) -> HWND { HWND(h as _) }
 pub fn activate(h: isize) {
     let w = hw(h);
     unsafe {
-        // 管理员窗口不接受普通权限的还原请求，交给助手
         // Chrome 等窗口有时会停在所有显示器之外，点 Dock 只能把焦点给一个看不见的窗口。
         // 先搬回来再排队还原：还原不能改成同步的，窗口没响应时会把整个界面一起卡住
         bring_back(w);
         let was = GetForegroundWindow();
-        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
+        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
+            // 任务管理器等窗口可能拒绝异步还原。助手未接单时按系统切窗方式唤起，
+            // 只在还原没有入队时使用，避免把刚恢复的最大化窗口再次还原。
+            if IsIconic(w).as_bool() && !admin::send(Op::Restore, h) {
+                SwitchToThisWindow(w, true);
+            }
+            return;
+        }
         if SetForegroundWindow(w).as_bool() { return; }
         if !IsIconic(w).as_bool() { SwitchToThisWindow(w, true); return; }
         // 还原是异步的，窗口这时可能还最小化着。SwitchToThisWindow 会再还原它一次：第一次回到最大化，

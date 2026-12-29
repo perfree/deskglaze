@@ -41,6 +41,7 @@ Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the le
 | Keep the Windows taskbar | Choose **Appearance → Layout → Windows taskbar** to place the Dock above it. If that preset is missing, turn off **Hide the Windows taskbar** under **System → General** |
 | Find a setting | Press `Ctrl+F` in Settings. Switch between English and Simplified Chinese under **System → General** |
 | Launch at login | Enable **Start when I sign in** under **System → General** |
+| Animate elevated windows like Task Manager | Select **Admin Helper** during setup and launch DeskGlaze from the finish page. You can also select **Start Admin Helper** under **System → Animations → Genie effect**, approve the Windows prompt and try again |
 | Quit and restore the taskbar | Right-click an empty part of the Dock or top bar and select **Quit and restore the taskbar** |
 | **Recover a missing taskbar** | Double-click `恢复系统任务栏.cmd` or run `.\deskglaze.exe --restore` in PowerShell from the program folder |
 

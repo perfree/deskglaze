@@ -46,21 +46,20 @@ fn find() -> Option<HWND> { unsafe { FindWindowW(CLASS, None).ok().filter(|h| !h
 
 // ---------- 普通权限的主程序一侧 ----------
 
-/// 请助手操作窗口；未启用或助手不在时什么也不做
-pub fn send(op: Op, h: isize) {
-    if !ON.load(SeqCst) { return; }
-    let Some(a) = find() else { return };
+/// 只有命令确实投递给助手时才返回 true，调用者据此决定是否走系统兜底。
+pub fn send(op: Op, h: isize) -> bool {
+    if !ON.load(SeqCst) { return false; }
+    let Some(a) = find() else { return false };
     unsafe {
         let _ = AllowSetForegroundWindow(crate::taskbar::pid_of(a));
-        let _ = PostMessageW(Some(a), WM_DO, WPARAM(op as usize), LPARAM(h));
+        PostMessageW(Some(a), WM_DO, WPARAM(op as usize), LPARAM(h)).is_ok()
     }
 }
 
 /// 请助手关掉 / 恢复一个窗口的系统过渡动画，好播我们自己的。返回助手在不在、会不会
 pub fn calm(h: isize, on: bool) -> bool {
     if !ON.load(SeqCst) || unsafe { FindWindowW(CLASS, VER) }.is_err() { return false; }
-    send(if on { Op::Calm } else { Op::Uncalm }, h);
-    true
+    send(if on { Op::Calm } else { Op::Uncalm }, h)
 }
 
 /// 单按 Win 键打开应用面板：以管理员身份运行的窗口（很多游戏都是）在前台时，得由助手来接管
@@ -70,6 +69,27 @@ pub fn keys_again() { send(if KEYS.load(SeqCst) { Op::Keys } else { Op::NoKeys }
 pub fn ver() -> String { unsafe { VER.to_string() }.unwrap_or_default() }
 /// 正在运行的助手是旧版本，有些操作它不会
 pub fn stale() -> bool { find().is_some() && unsafe { FindWindowW(CLASS, VER) }.is_err() }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Prompt { Start, Starting, Update }
+
+/// 计划任务可能尚未启动或助手已经退出。开关打开不代表助手可用。
+pub fn prompt(enabled: bool) -> Option<Prompt> {
+    // 离屏自检不启动助手，固定模拟未提权的管理员账户。
+    if cfg!(feature = "shot") { return (!enabled).then_some(Prompt::Start); }
+    if !useful() { return None; }
+    let current = enabled.then(find).flatten().map(|_| unsafe { FindWindowW(CLASS, VER) }.is_ok());
+    prompt_for(current, enabled && BUSY.load(SeqCst))
+}
+
+fn prompt_for(current: Option<bool>, starting: bool) -> Option<Prompt> {
+    match current {
+        Some(true) => None,
+        Some(false) => Some(Prompt::Update),
+        None if starting => Some(Prompt::Starting),
+        None => Some(Prompt::Start),
+    }
+}
 
 /// 用「以管理员身份运行」单独提权了，资源管理器等仍是普通权限。UAC 关掉时大家权限一样，不算
 pub fn raised() -> bool { elevation() == Some(TokenElevationTypeFull) }
@@ -93,14 +113,24 @@ pub fn start(ui: HWND) {
     if BUSY.swap(true, SeqCst) { return; }
     let ui = ui.0 as isize;
     let r = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-        let ok = run_task() || (elevate("--admin-install") && run_task());
+        let launched = run_task() || (elevate("--admin-install") && run_task());
+        // 计划任务接受了请求，助手窗口也可能未能创建。不要让按钮一直停在「正在启动」。
+        if launched {
+            for _ in 0..50 {
+                if find().is_some() { break; }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         BUSY.store(false, SeqCst);
-        if !ok {
+        if !launched || find().is_none() {
             log("管理员助手未启用：安装被取消或失败");
             unsafe { let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_ADMIN), LPARAM(0)); }
         } else if !ON.load(SeqCst) { quit(); }
     });
-    if r.is_err() { BUSY.store(false, SeqCst); }
+    if r.is_err() {
+        BUSY.store(false, SeqCst);
+        unsafe { let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_ADMIN), LPARAM(0)); }
+    }
 }
 pub fn stop() {
     ON.store(false, SeqCst);
@@ -313,6 +343,15 @@ unsafe fn serve() -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn helper_prompt_tracks_availability() {
+        assert_eq!(prompt_for(None, false), Some(Prompt::Start));
+        assert_eq!(prompt_for(None, true), Some(Prompt::Starting));
+        assert_eq!(prompt_for(Some(false), false), Some(Prompt::Update));
+        // 助手就绪消息可以早于启动线程返回。
+        assert_eq!(prompt_for(Some(true), true), None);
+        assert_eq!(prompt_for(Some(true), false), None);
+    }
     #[test]
     fn ops() {
         for o in [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close, Op::Keys, Op::NoKeys, Op::Calm, Op::Uncalm] { assert_eq!(Op::from(o as usize), Some(o)); }
