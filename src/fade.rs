@@ -68,7 +68,8 @@ pub fn same_thumb_props(a: &DWM_THUMBNAIL_PROPERTIES, b: &DWM_THUMBNAIL_PROPERTI
     // DWM_THUMBNAIL_PROPERTIES 为 packed(1)，先拷贝到局部变量避免未对齐引用
     let (af, ar, ao, av) = (a.dwFlags, a.rcDestination, a.opacity, a.fVisible);
     let (bf, br, bo, bv) = (b.dwFlags, b.rcDestination, b.opacity, b.fVisible);
-    af == bf && ar == br && ao == bo && av == bv
+    let (sa, sb) = (a.rcSource, b.rcSource);
+    af == bf && ar == br && ao == bo && av == bv && sa == sb
 }
 
 /// 面板里的窗口缩略图：由系统直接画，不跟随面板的不透明度，要单独设
@@ -191,6 +192,8 @@ mod tests {
         assert!(same_thumb_props(&base, &base));
         let moved = DWM_THUMBNAIL_PROPERTIES { rcDestination: RECT { left: 11, ..base.rcDestination }, ..base };
         assert!(!same_thumb_props(&base, &moved));
+        let crop = DWM_THUMBNAIL_PROPERTIES { rcSource: RECT { left: 3, ..base.rcSource }, ..base };
+        assert!(!same_thumb_props(&base, &crop));
         let faded = DWM_THUMBNAIL_PROPERTIES { opacity: 128, ..base };
         assert!(!same_thumb_props(&base, &faded));
     }

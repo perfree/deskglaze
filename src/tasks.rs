@@ -1622,7 +1622,7 @@ fn capture_now(h: isize, who: Who, gen: u32, take: impl Fn(isize) -> Option<(u32
     if !shots_enabled() || gen != shots_gen() || who_of(h) != who { return false; }
     // 排到的时候已经最小化或正在做还原渐隐就不抓，免得把之前留好的那帧盖掉
     let w = hw(h);
-    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || self_drawn(w) { return false; }
+    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || self_drawn(w) || crate::compat::native(w) { return false; }
     let Some(s) = take(h) else { return false };
     // 等的时候已经收起了，抓到的多半不是原来的样子；窗口也可能已经换了一个
     if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || who_of(h) != who { return false; }
@@ -2115,6 +2115,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deskglaze_shot_privacy_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        struct Fixture<'a>(&'a std::path::Path, bool);
+        impl Drop for Fixture<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(self.0);
+                SHOTS_ON.store(self.1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _fixture = Fixture(&dir, prev);
         let cache = dir.join("deskglaze-shots.bin");
         let tmp = cache.with_extension("tmp");
 
@@ -2217,8 +2225,6 @@ mod tests {
         assert!(!cache.exists());
 
         unsafe { let _ = DestroyWindow(hwnd); }
-        let _ = std::fs::remove_dir_all(&dir);
-        SHOTS_ON.store(prev, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// 假的抓帧：gate 里的窗口一直卡着，直到从里面拿掉

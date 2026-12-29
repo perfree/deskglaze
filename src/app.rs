@@ -56,6 +56,7 @@ pub const T_BIN: usize = 90;
 pub const T_BUSY: usize = 91;
 pub const T_TRAY_OPEN: usize = 25;
 pub const T_TRAY_MENU: usize = 26;
+pub const T_DOCK_WAKE: usize = 49;
 pub const T_APPS_TIP: usize = 27;
 pub const T_MENU_SUB: usize = 28;
 pub const T_TIPS: usize = 29;
@@ -478,7 +479,8 @@ impl Icons {
         // 图标一来几十个：一次最多传几毫秒，剩下的下一条消息接着传，中间让动画走一帧
         let (t0, mut all) = (Instant::now(), std::mem::take(&mut *LOADED.lock().unwrap()).into_iter());
         while let Some((k, p)) = all.next() {
-            if k.starts_with(PIC) && !self.map.borrow().contains_key(&k) {
+            // 预热只需要 FRESH，已关面板或已淘汰的图片不再上传到显卡。
+            if !self.map.borrow().contains_key(&k) {
                 if t0.elapsed().as_micros() > 3000 { break; }
                 continue;
             }
@@ -576,6 +578,7 @@ pub struct App {
     pub layer_due: bool,
     pub wins: Vec<Win>,
     pub fg: isize,
+    game: crate::compat::Foreground,
     pub mru: Vec<isize>,
     pub flash: HashSet<isize>,
     pub bar: Bar,
@@ -604,6 +607,7 @@ pub struct App {
     pub tray_menu: Option<crate::popup::TrayMenu>,
     /// 从 Dock 冷启动但还没出现窗口的应用：(key, 启动时的前台窗口, 启动时刻)
     pub pending_launch: Option<(String, isize, Instant)>,
+    pub pending_wake: Option<crate::dock::TrayWake>,
     /// 最近刚通过点击通知打开的程序：(exe 小写, 点击时刻)；短暂窗口内忽略该程序的闪烁代记
     pub note_opened: Vec<(String, Instant)>,
     /// 待落定的闪烁代记：(exe, 首次触发时刻)
@@ -1126,13 +1130,14 @@ impl App {
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
-            icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, layer_due: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, mru: vec![], flash: HashSet::new(),
+            icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, layer_due: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, game: Default::default(), mru: vec![], flash: HashSet::new(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
             plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0, alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
+            pending_wake: None,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
         a.rebuild_rest(&all);
@@ -1328,6 +1333,12 @@ impl App {
             return;
         }
         let Some(h) = i.checked_sub(1).and_then(|i| self.cfg.hotkeys.get(i)).cloned() else { return };
+        if let Some((id,key))=h.target.strip_prefix(":command:").and_then(|t|t.split_once(':')) {
+            if self.plugins.list.iter().any(|p|p.on && p.id==id && p.ext.commands().any(|x|x.0==key)) {
+                self.plugins.act(self.ctl,id,key,"");
+            }
+            return;
+        }
         self.command(&h.target, &h.args);
     }
     /// 打开一个程序、网址，或者执行「:名称」命令。快捷键、插件的 open= 和 JS 的 desk.open 都走这里
@@ -1395,9 +1406,9 @@ impl App {
         let (on, lyrics, online) = self.plugins.media_needs();
         media::want(on, lyrics, online, self.ctl);
         let slots = self.plugins.slots();
-        let has_slots = !slots.is_empty();
+        let changed = !slots.is_empty() || self.bar.slot.host.is_some() || self.rest.iter().any(|v| v.bar.slot.host.is_some());
         tray::set_slots(slots);
-        if has_slots { self.draw_bar(); }
+        if changed { self.draw_bars(); }
         self.plug_tick();
         self.island_sync();
         self.anim();
@@ -1527,7 +1538,7 @@ impl App {
         }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
-        crate::watch_windows(n.genie, n.wobble);
+        crate::watch_windows(n.genie && !self.game.active, n.wobble && !self.game.active);
         self.save_cfg();
         // 换主位、改界面缩放要重建界面，放到这次操作之后
         if n.home != old.home || ui != view::ui() { self.timer(T_DISPLAY, 10); }
@@ -1749,6 +1760,7 @@ impl App {
                 fg_changed = true;
                 // 换了应用（Alt+Tab、弹出了新窗口）：不抢焦点的面板不会自己知道，这里替它收起
                 if !crate::quiet::fresh() { self.quiet_close(); }
+                self.each(|a| if a.dock.panel_game != 0 && a.dock.panel_game != id { a.close_pop(); });
                 if self.plugins.wants_window() { self.plugins.window(&tasks::title_of(f), &tasks::exe_of(taskbar::pid_of(f)).unwrap_or_default()); }
             }
             self.mru.retain(|h| *h != id);
@@ -1775,6 +1787,10 @@ impl App {
             }
         }
         self.wins = w;
+        if self.pending_wake.as_ref().is_some_and(|a| self.wins.iter().any(|w| w.key == a.key)) {
+            self.pending_wake = None;
+            self.untimer(T_DOCK_WAKE);
+        }
         crate::wincard::prune_mru(&mut self.mru, &self.wins, self.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize));
         self.remember_shots(None);
         self.win_order.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
@@ -1855,6 +1871,7 @@ impl App {
             tasks::clear_shots();
             return;
         }
+        if self.game.active || self.all_full() { return; }
         self.shots.retain(|h, _| self.wins.iter().any(|w| w.hwnd == *h));
         tasks::keep_shots(|h| self.wins.iter().any(|w| w.hwnd == h));
         let now = Instant::now();
@@ -1947,7 +1964,7 @@ impl App {
     }
     /// 菜单、面板还开着，或正按着/拖动图标时先不收起顶栏
     pub fn bar_busy(&self) -> bool {
-        !self.bar.hidden() && (self.pop.is_some() || self.bar.hold.is_some() || (!self.away() && self.tray_drag.is_some()))
+        self.dock.panel_game != 0 || !self.bar.hidden() && (self.pop.is_some() || self.bar.hold.is_some() || (!self.away() && self.tray_drag.is_some()))
     }
     /// 切换模式或重新启用顶栏时，首次布局就要用当前窗口判断占位，避免误触发桌面整理。
     fn prepare_layout(&mut self, old: &Config) {
@@ -2181,7 +2198,7 @@ impl App {
                 a.bar.hover = None;
                 a.bar.surf.show(false);
                 a.bar.sensor.show(false);
-                if !a.away() { tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() })); }
+                a.place_slot(None);
                 a.dock.mouse = None;
                 a.dock.sensor.show(false);
             }
@@ -2199,6 +2216,13 @@ impl App {
             // 藏起来以后把玻璃收掉：留着的话，退出全屏时会先按原来的位置闪一下空底板，再滑出来
             if full { for s in [&a.bar.surf, &a.dock.surf] { s.glass(None, 0.0, 0.0); } }
         });
+        let (main, rest) = (self.full_win, &self.rest);
+        if self.game.update(self.cfg.game_mode, |id| id == main || rest.iter().any(|v| v.full_win == id)) {
+            let resume = !self.game.active;
+            crate::watch_windows(resume && self.cfg.genie, resume && self.cfg.wobble);
+            fx::arm(self.genie_ok() && self.born.elapsed().as_secs() > 3);
+            if !resume { fx::tend(&[]); }
+        }
         if !any { return; }
         self.over();
         // 每块屏都全屏时插件全部暂停。退出后等顶栏、Dock 滑到位再一起恢复，不和动画抢时间
@@ -2249,7 +2273,7 @@ impl App {
         let bar_anim = self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy())
             || self.rest.iter().any(|v| {
                 let c = self.cfg.view_bar_opts(&v.id);
-                let busy = !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
+                let busy = v.dock.panel_game != 0 || !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
                 v.bar.dirty || v.bar.moving(&c, busy)
             });
         self.fanning || self.relay || self.relay_dock || self.layer_due || self.osd.is_some() && self.osd_fade.moving() || self.fades().any(|p| p.restless()) || self.island.as_ref().is_some_and(|i| i.turning()) || crate::fade::busy() || self.fades().any(|p| p.fading()) || self.prefs_moving() || bar_anim || self.lift.borrow().iter().any(|l| l.moving()) || self.apps_drag_scrolling() || self.dock.dirty || self.dock.moving(&self.cfg) || self.rest.iter().any(|v| v.dock.dirty || v.dock.moving(&self.cfg)) || self.island.as_ref().is_some_and(|i| i.moving())
@@ -2308,7 +2332,7 @@ impl App {
                 Some(i) => {
                     let v = &self.rest[i];
                     let c = self.cfg.view_bar_opts(&v.id);
-                    let busy = !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
+                    let busy = v.dock.panel_game != 0 || !v.bar.hidden() && (v.pop.is_some() || v.bar.hold.is_some());
                     v.bar.dirty || v.bar.moving(&c, busy)
                 }
                 None => self.bar.dirty || self.bar.moving(&self.cfg.o, self.bar_busy()),
@@ -2518,11 +2542,14 @@ impl App {
                 if !self.rest.is_empty() && self.wins.iter().any(|w| view::mon_of(w.hwnd) != w.mon) { self.dirty(); }
                 notify::poll();
                 self.isle_second();
+                if let Some(id)=self.prefs_mut().filter(|v|!v.min).and_then(|v|v.page.clone()) {
+                    self.plugins.live.event(&id,"metrics","{}");
+                }
                 if !self.all_full() && self.fg != 0 {
                     self.ime_poll(self.st.tip_at.is_none_or(|t| t.0 != self.fg));
                 }
                 // 补抓尚无预览帧的可见窗口（例如刚恢复或启动时还在渲染的窗口），每秒最多 1 扇且 4 秒冷却
-                if self.cfg.previews && !self.all_full() {
+                if self.cfg.previews && !self.game.active && !self.all_full() {
                     let now = Instant::now();
                     if let Some(h) = self.wins.iter().map(|w| w.hwnd).find(|&h| {
                         let hw = tasks::hw(h);
@@ -2544,6 +2571,7 @@ impl App {
             Ev::Timer(T_LAYER) => self.layer_tick(),
             Ev::Timer(T_DESK) => { self.untimer(T_DESK); crate::desk::settle(); }
             Ev::Timer(T_TRAY_MENU) => self.home(|a| a.tray_menu_tick()),
+            Ev::Timer(T_DOCK_WAKE) => self.dock_wake_due(),
             Ev::Timer(T_TRAY_OPEN) => { self.untimer(T_TRAY_OPEN); self.home(|a| a.tray_drag_open_pop()); }
             Ev::Timer(T_APPS_TIP) => { self.untimer(T_APPS_TIP); self.on_pop(|a| a.apps_tip_fire()); }
             Ev::Timer(T_MENU_SUB) => {
@@ -2599,6 +2627,7 @@ impl App {
                 self.st.battery = sys::battery();
                 self.st.desks = sys::desktops();
                 self.draw_bars();
+                self.plugins.tell("desktop",None,"{}");
             }
             // 提前备好应用面板的缓存，第一次打开也不用等
             Ev::Timer(T_WARM) => { self.untimer(T_WARM); if !self.icons.warm_wait() { self.icons.apps_open(self.ctl, true); } }
@@ -2658,6 +2687,7 @@ impl App {
             }
             Ev::Power => {
                 let old = std::mem::replace(&mut self.st.battery, sys::battery());
+                self.plugins.tell("power",None,"{}");
                 // 睡醒了：睡着时到点的马上补上
                 self.plug_tick();
                 self.draw_bars();
@@ -2702,6 +2732,9 @@ impl App {
             Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => self.finish_prefs(),
             Ev::Blur(h) if matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) && self.is_pop(h) => self.switcher_cancel(),
             Ev::Blur(h) => if self.is_pop(h) {
+                // 焦点跟随鼠标时，从面板移到顶栏的途中可能短暂激活后面的游戏。
+                // 出界点击由 quiet 的鼠标监听处理，真正切到别的应用仍然收起。
+                if self.dock.panel_game != 0 && unsafe { GetForegroundWindow() }.0 as isize == self.dock.panel_game { return; }
                 if (self.tray_menu.is_some() || self.tray_drag.is_some()) && matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { return; }
                 let k = self.pop.as_ref().map(|p| p.kind.id()).unwrap_or(0);
                 self.close_pop();
@@ -2837,18 +2870,20 @@ impl App {
     /// at_view 换入副屏时主位保存在 rest[at]，横幅、岛和插件图层不随视图交换。
     pub(crate) fn home_full(&self) -> bool { self.at.and_then(|i| self.rest.get(i)).map_or(self.full, |v| v.full) }
 
+    /// 提供者共用原生岛，音柱单独绘制，恢复时从底到顶一起排。
+    fn island_surfaces(&self) -> impl Iterator<Item = &Surface> {
+        self.island.iter().map(|i| &i.surf).chain(&self.eq2).filter(|s| s.shown.get())
+    }
+
     pub fn isle_top(&self) {
-        if self.home_full() { return; }
-        let Some(i) = &self.island else { return };
-        if i.surf.raise_unless_transient() {
-            if let Some(q) = self.eq2.as_ref().filter(|q| q.shown.get()) { q.raise(); }
-        }
+        if self.home_full() || self.island_surfaces().any(Surface::blocked_by_transient) { return; }
+        for s in self.island_surfaces() { if !s.raise_checked() { break; } }
     }
 
     // at_view 只交换当前视图与 rest 中的一项。窗口 Z 序属于整个桌面，
     // 因此在副屏上也要考虑主位的岛、横幅、设置及其他屏的菜单。
     pub(crate) fn is_own_overlay(&self, h: HWND) -> bool {
-        self.is_isle(h.0 as isize) || self.osd.as_ref().is_some_and(|s| s.contains_hwnd(h))
+        self.island_surfaces().any(|s| s.contains_hwnd(h)) || self.osd.as_ref().is_some_and(|s| s.contains_hwnd(h))
             || self.fades().any(|p| p.has_hwnd(h.0 as isize))
     }
 
@@ -2860,8 +2895,7 @@ impl App {
 
     pub(crate) fn above_layers(&self, h: HWND) -> bool {
         if taskbar::pid_of(h) != std::process::id() { return !is_desktop_window(h); }
-        self.island.as_ref().is_some_and(|i| i.surf.contains_hwnd(h))
-            || self.eq2.as_ref().is_some_and(|s| s.contains_hwnd(h))
+        self.island_surfaces().any(|s| s.contains_hwnd(h))
             || self.osd.as_ref().is_some_and(|s| s.contains_hwnd(h))
             || self.tray_drag.as_ref().and_then(|d| d.ghost.as_ref()).is_some_and(|s| s.contains_hwnd(h))
             || crate::fade::contains(h)
@@ -2894,10 +2928,9 @@ impl App {
         let home_full = self.home_full();
         let home = self.at.and_then(|i| self.rest.get(i)).map_or(self.mon, |v| v.mon);
         if let Some(s) = self.osd.as_ref().filter(|s| s.shown.get()) { recover(home, &[s]); }
-        if let Some(i) = self.island.as_ref().filter(|i| !home_full && i.surf.shown.get()) {
-            if recover(home, &[&i.surf]) {
-                if let Some(q) = self.eq2.as_ref().filter(|q| q.shown.get()) { q.raise(); }
-            }
+        if !home_full {
+            let island: Vec<_> = self.island_surfaces().collect();
+            if !island.is_empty() { recover(home, &island); }
         }
         let roots = std::iter::once((self.mon, self.full, [&self.pop, &self.sub]))
             .chain(self.rest.iter().map(|v| (v.mon, v.full, [&v.pop, &v.sub])))
@@ -2926,7 +2959,7 @@ impl App {
         self.raise_overlays(&raised, false);
     }
 
-    /// Dock 提顶或顶栏首次显示之后恢复上层窗口。托管插槽由 draw_bar 在主位布局完成后处理。
+    /// Dock 提顶或顶栏首次显示之后恢复上层窗口。托管插槽跟随实际宿主栏。
     pub(crate) fn raise_view_chrome(&self, chrome: &Surface) {
         let mut raised = vec![Obstruction::new(chrome)];
         // lift_sunk 会处理其他屏的栏，全屏与否按图层所在屏判断。
@@ -2934,8 +2967,9 @@ impl App {
         self.raise_sensors(raised);
     }
 
-    /// 切窗、Win+D 或每秒检查一次：先修复被未置顶窗口或桌面壳层盖住、或自身丢失置顶标记的顶栏、Dock、岛与非桌面插件图层，再保持感应条全量独立扫描，最后合并恢复弹层。
+    /// 切窗、Win+D 或每秒检查一次。先修复常驻栏、岛与置顶图层，再扫描感应条，最后合并恢复弹层。
     pub(crate) fn heal_z_order(&self) {
+        if self.all_full() { return; }
         self.lift_sunk();
         let mut layer_raised = Vec::new();
         if crate::dock::live_cursor() {
@@ -2962,7 +2996,10 @@ impl App {
             if b.surf.shown.get() && !b.hidden() && sunk(&b.surf) { lost.push(&b.surf); }
             if d.surf.shown.get() && !d.hidden() && sunk(&d.surf) { lost.push(&d.surf); }
         }
-        let isle = !self.home_full() && self.island.as_ref().is_some_and(|i| i.surf.shown.get() && sunk(&i.surf));
+        // 图层首次出现时可能因系统菜单暂缓重排，菜单关闭后也要能补回岛和音柱。
+        let layer = |h| self.layers.iter().any(|l| l.surf.shown.get() && l.surf.contains_hwnd(h));
+        let isle = !self.home_full() && self.island_surfaces().any(|s| s.lost_topmost()
+            || s.coverage_including(s.bounds(), layer, |h, _| layer(h) || sunk_occluder(h)) == Coverage::Covered);
         if lost.is_empty() && !isle { return; }
         // 留下现场，方便找是谁弄乱的；只记类名，记几次就够了
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2973,8 +3010,7 @@ impl App {
             }
         }
         self.isle_top();
-        let bar = self.at.and_then(|i| self.rest.get(i)).map_or(&self.bar, |v| &v.bar);
-        if !self.home_full() && bar.surf.shown.get() { crate::tray::raise_bar(bar.surf.hwnd); }
+        crate::tray::raise_slot_owner();
     }
 
     /// 首次显示只修复被新窗口盖住的感应条。定时检查还记录同屏可能同时遮住弹层的工具条。
@@ -3070,21 +3106,24 @@ impl App {
             NOTE_STATUS => if !self.status_due { self.status_due = true; self.timer(T_STATUS, 80); },
             NOTE_NET => {
                 let n = *sys::NET.lock().unwrap();
-                if n != self.st.net { self.st.net = n; self.draw_bars(); self.isle_net(n); }
+                if n != self.st.net { self.st.net = n; self.plugins.tell("network",None,"{}"); self.draw_bars(); self.isle_net(n); }
             }
             NOTE_NICS => self.draw_prefs(),
             NOTE_VOLUME => {
                 let old = std::mem::replace(&mut self.st.vol, self.audio.as_ref().and_then(|a| a.get()));
+                if old!=self.st.vol { self.plugins.tell("volume",Some("audio"),"{}"); }
                 self.dirty_bars();
                 if let (true, Some((v, m))) = (old != self.st.vol, self.st.vol) { self.island_flash(crate::island::Flash::Volume(v, m)); }
                 self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); });
             }
             NOTE_AUDIODEV => {
+                self.plugins.tell("outputs",Some("audio"),"{}");
                 if let Some(a) = &mut self.audio { a.rebind(); }
                 self.note(NOTE_VOLUME);
                 self.isle_output();
             }
             NOTE_NOTIF => {
+                self.plugins.tell("notifications",Some("notifications"),"{}");
                 self.wraps.borrow_mut().clear();
                 self.dedup_local_notes();
                 self.next_toast();
@@ -3114,7 +3153,9 @@ impl App {
             NOTE_APPS => { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.pop_soon(); }); self.icons.apps_fill(); }
             // 显卡出错等：退回系统模糊
             NOTE_LENS => { self.switcher_cancel_any(0); self.each(|a| a.close_pop()); self.switcher_cache = None; self.toast = None; self.rebuild_surfaces(); self.prefs_rebuild(); self.draw_prefs(); }
-            NOTE_AWAY => self.quiet_close(),
+            NOTE_AWAY => self.each(|a| {
+                if a.dock.panel_game != 0 || a.pop.as_ref().is_some_and(|p| p.quiet) { a.close_pop(); }
+            }),
             NOTE_ICONSET => if let Some(b) = crate::iconset::take() { self.arts_put(b); self.arts_draw(); },
             // 面板或横幅的玻璃画好了第一帧
             NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.draw_pop(); } if !a.away() { a.draw_toast(); } }),
@@ -3128,7 +3169,7 @@ impl App {
             NOTE_SHELF => self.isle_gone(),
             NOTE_MON => self.mon_tick(),
             NOTE_WIFI => self.wifi_tick(),
-            NOTE_SLOT => { self.draw_bar(); self.draw_prefs(); }
+            NOTE_SLOT => { self.draw_bars(); self.draw_prefs(); }
             NOTE_PICS => self.prefs_soon(),
             NOTE_UPDATE => self.update_note(),
             // 清单取回来了，或者装好了一个插件
@@ -3148,6 +3189,7 @@ impl App {
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.draw_pop(); }); self.anim(); }
             NOTE_PLUGIN => {
                 let changed = self.plugins.drain(self.ctl);
+                self.plugin_requests();
                 let hints_dirty = std::mem::take(&mut self.plugins.hints_dirty);
                 let had_sets = !self.plugins.sets_out.is_empty();
                 let dirty = self.plugins.writeback(&mut self.cfg, |id, k| self.prefs.as_ref().is_some_and(|p| p.editing_set(id, k)));
@@ -3204,7 +3246,7 @@ impl App {
     pub fn fx_ok(&self) -> bool {
         let mut on = windows::core::BOOL(1);
         unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
-        on.as_bool() && !self.any_full() && !sys::saver()
+        on.as_bool() && !self.game.active && !self.any_full() && !sys::saver()
     }
     pub fn genie_ok(&self) -> bool { self.cfg.genie && self.fx_ok() }
     pub fn win_min(&mut self, h: isize) {

@@ -332,6 +332,7 @@ impl app::App {
                 let same = p.page.as_deref() == Some(&hex(id));
                 (p.page, p.pick) = (None, 0);
                 p.query.clear();
+                p.cursor = Default::default();
                 if ask { if !same { p.page = Some(hex(id)); } } else { tell(Msg::Join(n.clone(), None)); }
                 self.draw_pop();
             }
@@ -355,8 +356,9 @@ impl app::App {
     /// 密码框里输入；返回是否处理了
     pub fn wifi_type(&mut self, c: u16) {
         let Some(p) = self.pop.as_mut().filter(|p| p.page.is_some()) else { return };
-        if c == 22 { p.query += tasks::clip_text().trim(); } else if let Some(c) = char::from_u32(c as u32) { p.query.push(c); }
-        p.query = p.query.chars().filter(|c| (' '..='~').contains(c)).take(64).collect();
+        let text = if c == 22 { tasks::clip_text().trim().to_owned() } else { char::from_u32(c as u32).unwrap_or_default().to_string() };
+        let text: String = text.chars().filter(|c| (' '..='~').contains(c)).collect();
+        p.cursor.edit(&mut p.query, crate::input::Edit::Insert(&text), 64);
         self.draw_pop();
     }
 
@@ -427,7 +429,10 @@ impl app::App {
                 let turn = p.turn(g, p.page.as_deref().unwrap_or(""), area);
                 g.clip(Some(area));
                 // 只有露出来的部分能点
-                let mut hit = |r: R, d: Do| { let (t, b) = (r.y.max(area.y), (r.y + r.h).min(area.y + area.h)); if b > t { hits.push((R { y: t, h: b - t, ..r }, Act::Wlan(d))); } };
+                let mut hit = |r: R, a: Act| {
+                    let (t, b) = (r.y.max(area.y), (r.y + r.h).min(area.y + area.h));
+                    if b > t { hits.push((R { y: t, h: b - t, ..r }, a)); }
+                };
                 let hot = |r: R| over(r) && over(area);
                 let mut q = y - p.scroll.clamp(0.0, max);
                 last = 9;
@@ -445,12 +450,12 @@ impl app::App {
                     let lock = n.lock != Lock::Open && n.lock != Lock::Owe;
                     let end = if n.on { 60.0 } else { sw + if lock { 24.0 } else { 6.0 } };
                     g.text(&n.name, R::new(r.x + 42.0, r.y, cw - 46.0 - end, ROW), 13.0, n.on, Al::L, fg);
-                    hit(r, Do::Pick(n.ssid.clone()));
+                    hit(r, Act::Wlan(Do::Pick(n.ssid.clone())));
                     if n.on {
                         let c = R::new(r.x + cw - 56.0, r.y + 6.0, 52.0, 24.0);
                         g.fill(c, 12.0, if hot(c) { g.hover() } else { g.card() });
                         g.text(t!("wifi.leave"), c, 11.5, false, Al::C, fg);
-                        hit(c, Do::Leave);
+                        hit(c, Act::Wlan(Do::Leave));
                     } else {
                         if lock { g.glyph(0xE72E, R::new(r.x + cw - 24.0, r.y, 16.0, ROW), 10.0, fg2); }
                         g.text(side, R::new(r.x + cw - 26.0 - sw, r.y, sw, ROW), 11.0, false, Al::R, fg2);
@@ -460,7 +465,7 @@ impl app::App {
                         let c = R::new(r.x + 42.0, z, 150.0, 26.0);
                         g.fill(c, 13.0, g.accent);
                         g.text(t!("wifi.portal"), c, 12.0, false, Al::C, white);
-                        hit(c, Do::Portal);
+                        hit(c, Act::Wlan(Do::Portal));
                     }
                     if page(n) {
                         let ok = key_ok(&p.query) && st.busy.is_none();
@@ -468,21 +473,17 @@ impl app::App {
                         g.fill(f, 8.0, g.track());
                         g.stroke(f.inset(0.5), 7.5, g.accent, 1.6);
                         let s: String = if p.pick == 1 { p.query.clone() } else { "•".repeat(p.query.chars().count()) };
-                        // 太长时显示末尾，光标始终可见
-                        let mut s = s.as_str();
-                        while g.width(s, 12.5, false) > f.w - 48.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
                         if s.is_empty() { g.text(t!("wifi.password"), R::new(f.x + 14.0, f.y, f.w - 46.0, f.h), 12.5, false, Al::L, fg2); }
-                        g.text(s, R::new(f.x + 10.0, f.y, f.w - 40.0, f.h), 12.5, false, Al::L, fg);
-                        g.fill(R::new(f.x + 11.0 + g.width(s, 12.5, false), f.y + 7.0, 1.5, 16.0), 0.0, g.accent);
+                        p.cursor.draw(g, &s, R::new(f.x + 10.0, f.y, f.w - 44.0, f.h), 12.5, false, true);
                         let e = R::new(f.x + f.w - 30.0, f.y, 28.0, f.h);
                         g.glyph(if p.pick == 1 { 0xED1A } else { 0xE7B3 }, e, 12.0, if hot(e) { fg } else { fg2 });
                         // 点输入框本身不收起
-                        hit(f, Do::Pick(vec![]));
-                        hit(e, Do::Peek);
+                        hit(f, Act::InputFocus);
+                        hit(e, Act::Wlan(Do::Peek));
                         let c = R::new(r.x + cw - 62.0, f.y, 56.0, f.h);
                         g.fill(c, 8.0, if ok { g.accent } else { g.track() });
                         g.text(t!("wifi.join"), c, 12.5, true, Al::C, if ok { white } else { fg2 });
-                        hit(c, Do::Join);
+                        hit(c, Act::Wlan(Do::Join));
                         z += 42.0;
                     }
                     let tip = bad(n).map(|t| (t, red)).or((page(n) && !p.query.is_empty() && !key_ok(&p.query)).then_some((t!("wifi.password.short"), fg2)));

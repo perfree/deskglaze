@@ -12,6 +12,8 @@ use windows::Win32::System::Variant::VARIANT;
 
 /// 由任务启动时带的参数：这时 Explorer 可能还没准备好，要先等任务栏
 pub const ARG: &str = "--logon";
+/// 等系统初始化剪贴板历史等登录组件，再接管任务栏。手动启动不等待。
+const LOGON_DELAY: &str = "PT3S";
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// 任务管理器「启动应用」里的开关，首字节是奇数表示被用户禁用
 const APPROVED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
@@ -48,7 +50,7 @@ pub fn clear(own: &str) -> bool {
     let _l = LOCK.lock().unwrap();
     let ours = |e: Option<&str>| ours(e, own, |e| std::path::Path::new(e).exists());
     for n in [NAME, OLD] { if run_get(n).is_none_or(|v| ours(exe_of(&v))) { run_del(n); } }
-    let r = if task_info().is_some_and(|t| !ours(t.1.as_deref())) { Ok(()) } else { task_del() };
+    let r = if task_info().is_some_and(|(_, xml)| !ours(command_from_xml(&xml).as_deref())) { Ok(()) } else { task_del() };
     if let Err(e) = &r { log(&format!("删除自启动任务失败: {e}")); }
     *SEEN.lock().unwrap() = None;
     r.is_ok()
@@ -91,13 +93,11 @@ pub fn migrate() {
                         }
                     }
                 }
-            } else if installed {
-                if let (Some(cur), Some(old)) = (&cur_s, task_exe()) {
-                    if !crate::install::same_path(&old, cur) {
-                        match task_add(cur) {
-                            Ok(()) => log("自启动任务已切换到当前安装路径"),
-                            Err(e) => log(&format!("更新自启动任务失败: {e}")),
-                        }
+            } else if let (Some(cur), Some((true, xml))) = (&cur_s, task_info()) {
+                if let Some(updated) = update_task_xml(&xml, cur, installed) {
+                    match sid().and_then(|sid| register(&sid, &updated, TASK_UPDATE)) {
+                        Ok(()) => log("已更新登录自启动任务"),
+                        Err(e) => log(&format!("更新自启动任务失败: {e}")),
                     }
                 }
             }
@@ -184,28 +184,44 @@ fn task_on() -> bool {
     let f = || unsafe { folder()?.GetTask(&task_name(&sid()?))?.Enabled() };
     f().is_ok_and(|v: windows::Win32::Foundation::VARIANT_BOOL| v.as_bool())
 }
-/// 自启动任务：（登录时会不会启动，指向的程序路径）
-fn task_info() -> Option<(bool, Option<String>)> {
+/// 自启动任务是否启用，以及完整定义。迁移时保留用户调整过的设置。
+fn task_info() -> Option<(bool, String)> {
     unsafe {
         let task = folder().ok()?.GetTask(&task_name(&sid().ok()?)).ok()?;
         let xml = task.Xml().ok()?.to_string();
-        Some((task.Enabled().ok()?.as_bool() && logon_trigger_enabled(&xml), command_from_xml(&xml)))
+        Some((task.Enabled().ok()?.as_bool(), xml))
     }
 }
-/// 已启用且登录触发器未禁用的自启动任务所指向的程序路径
-fn task_exe() -> Option<String> { task_info().filter(|t| t.0)?.1 }
 /// 计划任务里存在且未禁用的登录触发器（XML 默认缺省 Enabled 为 true）
-fn logon_trigger_enabled(xml: &str) -> bool {
-    let mut rest = xml;
-    while let Some((_, tail)) = rest.split_once("<LogonTrigger") {
-        let Some((body, after)) = tail.split_once("</LogonTrigger>") else { break };
+fn enabled_logon(xml: &str) -> Option<&str> {
+    for tail in xml.split("<LogonTrigger").skip(1) {
+        let (body, _) = tail.split_once("</LogonTrigger>")?;
         let disabled = body.split_once("<Enabled>")
             .and_then(|(_, t)| t.split_once("</Enabled>"))
             .is_some_and(|(v, _)| v.trim().eq_ignore_ascii_case("false"));
-        if !disabled { return true; }
-        rest = after;
+        if !disabled { return Some(body); }
     }
-    false
+    None
+}
+/// 只迁移本程序的登录任务。无延迟的旧任务补 3 秒，已有非零延迟的原样保留。
+fn update_task_xml(xml: &str, cur: &str, installed: bool) -> Option<String> {
+    let old = command_from_xml(xml)?;
+    let moved = !crate::install::same_path(&old, cur);
+    if moved && !installed { return None; }
+    let trigger = enabled_logon(xml)?;
+    let mut out = xml.to_owned();
+    let delay = format!("<Delay>{LOGON_DELAY}</Delay>");
+    if !trigger.contains("<Delay>") {
+        out = out.replacen(&format!("<LogonTrigger{trigger}"), &format!("<LogonTrigger{trigger}{delay}"), 1);
+    } else if trigger.contains("<Delay>PT0S</Delay>") {
+        out = out.replacen(trigger, &trigger.replace("<Delay>PT0S</Delay>", &delay), 1);
+    }
+    if moved {
+        let start = out.find("<Command>")? + "<Command>".len();
+        let end = start + out[start..].find("</Command>")?;
+        out.replace_range(start..end, &quoted_command(cur));
+    }
+    (out != xml).then_some(out)
 }
 fn xml_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -231,8 +247,12 @@ fn command_from_xml(xml: &str) -> Option<String> {
     exe_of(&decoded).map(String::from)
 }
 fn task_add(exe: &str) -> windows::core::Result<()> {
-    let (sid, no) = (sid()?, VARIANT::default());
-    unsafe { folder()?.RegisterTask(&task_name(&sid), &BSTR::from(task_xml(&sid, exe)), TASK_CREATE_OR_UPDATE.0, &no, &no, TASK_LOGON_INTERACTIVE_TOKEN, &no)?; }
+    let sid = sid()?;
+    register(&sid, &task_xml(&sid, exe), TASK_CREATE_OR_UPDATE)
+}
+fn register(sid: &str, xml: &str, flags: TASK_CREATION) -> windows::core::Result<()> {
+    let no = VARIANT::default();
+    unsafe { folder()?.RegisterTask(&task_name(sid), &BSTR::from(xml), flags.0, &no, &no, TASK_LOGON_INTERACTIVE_TOKEN, &no)?; }
     Ok(())
 }
 /// 本来就没有也算成功
@@ -241,14 +261,18 @@ fn task_del() -> windows::core::Result<()> {
     unsafe { f.DeleteTask(&n, 0) }.or_else(|e| if e.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() { Ok(()) } else { Err(e) })
 }
 
-fn task_xml(sid: &str, exe: &str) -> String {
+fn quoted_command(exe: &str) -> String {
     let exe = exe.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    format!("\"{exe}\"")
+}
+fn task_xml(sid: &str, exe: &str) -> String {
+    let command = quoted_command(exe);
     // 优先级默认是 7（低于正常），从 Dock 打开的程序也会继承，所以要改成正常；
     // 默认还会在用电池时不启动、三天后强制结束
     format!(r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>DeskGlaze: start when I sign in</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId><Delay>{LOGON_DELAY}</Delay></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
@@ -258,7 +282,7 @@ fn task_xml(sid: &str, exe: &str) -> String {
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>4</Priority>
   </Settings>
-  <Actions Context="Author"><Exec><Command>"{exe}"</Command><Arguments>{ARG}</Arguments><WorkingDirectory>%USERPROFILE%</WorkingDirectory></Exec></Actions>
+  <Actions Context="Author"><Exec><Command>{command}</Command><Arguments>{ARG}</Arguments><WorkingDirectory>%USERPROFILE%</WorkingDirectory></Exec></Actions>
 </Task>
 "#)
 }
@@ -296,10 +320,28 @@ mod tests {
         );
         assert_eq!(command_from_xml("<Exec><Command>  </Command></Exec>"), None);
         assert_eq!(command_from_xml("<Exec></Exec>"), None);
-        assert!(logon_trigger_enabled(&x));
-        assert!(logon_trigger_enabled("<Triggers><LogonTrigger><UserId>S-1</UserId></LogonTrigger></Triggers>"));
-        assert!(!logon_trigger_enabled("<Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers>"));
-        assert!(!logon_trigger_enabled("<Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>"));
+        assert!(enabled_logon(&x).is_some());
+        assert!(enabled_logon("<Triggers><LogonTrigger><UserId>S-1</UserId></LogonTrigger></Triggers>").is_some());
+        assert!(enabled_logon("<Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers>").is_none());
+        assert!(enabled_logon("<Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>").is_none());
+    }
+    #[test]
+    fn logon_delay_migrates_once_and_respects_custom_tasks() {
+        let exe = r"C:\A & B\deskglaze.exe";
+        let fresh = task_xml("S-1-5-21-1", exe);
+        let old = fresh.replace("<Delay>PT3S</Delay>", "");
+        assert_ne!(old, fresh);
+        assert_eq!(update_task_xml(&old, exe, false).as_ref(), Some(&fresh));
+        assert_eq!(update_task_xml(&fresh.replace("PT3S", "PT0S"), exe, true).as_ref(), Some(&fresh));
+        assert!(update_task_xml(&fresh, exe, true).is_none());
+        assert!(update_task_xml(&old.replace("<Enabled>true", "<Enabled>false"), exe, true).is_none());
+        let other = r"D:\Other & Co\deskglaze.exe";
+        assert!(update_task_xml(&old, other, false).is_none());
+        let custom = fresh.replace("PT3S", "PT15S");
+        assert!(update_task_xml(&custom, exe, true).is_none());
+        let moved = update_task_xml(&custom, other, true).unwrap();
+        assert!(moved.contains("<Delay>PT15S</Delay>"));
+        assert_eq!(command_from_xml(&moved).as_deref(), Some(other));
     }
     /// 真的登记再删掉，不碰注册表。会动到真实的自启动任务，已经有了就不测
     #[test]

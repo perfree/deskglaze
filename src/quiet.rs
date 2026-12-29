@@ -11,6 +11,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// 钩子线程的编号，0 表示没开
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static UI: AtomicIsize = AtomicIsize::new(0);
+/// 正常取得焦点的全屏上方面板。只在焦点临时回到游戏时替它收 Esc。
+static PANEL: AtomicIsize = AtomicIsize::new(0);
+
+pub fn watch_panel(panel: isize, ui: HWND) {
+    PANEL.store(panel, SeqCst);
+    watch(panel != 0, ui);
+}
 /// 从什么时候开始看着的（GetTickCount64）
 static SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 面板刚开的这一小会儿。换应用的消息来得晚，打开之前切的窗口不能算到它头上
@@ -19,21 +26,27 @@ pub fn fresh() -> bool { unsafe { windows::Win32::System::SystemInformation::Get
 fn away() { unsafe { let _ = PostMessageW(Some(HWND(UI.load(SeqCst) as _)), crate::WM_NOTE, WPARAM(crate::NOTE_AWAY), LPARAM(0)); } }
 
 /// 点在这个窗口上算不算「点到别处」。我们自己不抢焦点的窗口（面板本身、顶栏、Dock）不算，它们照旧自己处理
-fn outside(pid: u32, ex: u32) -> bool { pid != std::process::id() || ex & WS_EX_NOACTIVATE.0 == 0 }
+fn outside(pid: u32, ex: u32, panel: isize, hit: isize) -> bool {
+    (panel == 0 || hit != panel) && (pid != std::process::id() || ex & WS_EX_NOACTIVATE.0 == 0)
+}
 
 unsafe extern "system" fn mouse(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if n == HC_ACTION as i32 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
         let h = GetAncestor(WindowFromPoint((*(lp.0 as *const MSLLHOOKSTRUCT)).pt), GA_ROOT);
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        if outside(pid, GetWindowLongW(h, GWL_EXSTYLE) as u32) { away(); }
+        let panel = PANEL.load(SeqCst);
+        if outside(pid, GetWindowLongW(h, GWL_EXSTYLE) as u32, panel, h.0 as isize) { away(); }
     }
     CallNextHookEx(None, n, wp, lp)
 }
 
 unsafe extern "system" fn key(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // Esc 归面板，不再交给下面的应用
-    if n == HC_ACTION as i32 && wp.0 as u32 == WM_KEYDOWN && (*(lp.0 as *const KBDLLHOOKSTRUCT)).vkCode == VK_ESCAPE.0 as u32 { away(); return LRESULT(1); }
+    if n == HC_ACTION as i32 && wp.0 as u32 == WM_KEYDOWN && (*(lp.0 as *const KBDLLHOOKSTRUCT)).vkCode == VK_ESCAPE.0 as u32 {
+        let panel = PANEL.load(SeqCst);
+        if panel == 0 || GetForegroundWindow().0 as isize != panel { away(); return LRESULT(1); }
+    }
     CallNextHookEx(None, n, wp, lp)
 }
 
@@ -69,11 +82,19 @@ pub fn watch(on: bool, ui: HWND) {
 mod tests {
     use super::*;
     #[test]
+    fn fullscreen_panel_keeps_inside_clicks_but_dismisses_on_game_click() {
+        let me = std::process::id();
+        assert!(!outside(me, WS_EX_LAYERED.0, 10, 10));
+        assert!(!outside(me, WS_EX_NOACTIVATE.0, 10, 11));
+        assert!(outside(me + 1, 0, 10, 12));
+        assert!(outside(me, WS_EX_LAYERED.0, 10, 13));
+    }
+    #[test]
     fn own_passive_windows_are_not_outside() {
         let me = std::process::id();
-        assert!(outside(me + 1, WS_EX_NOACTIVATE.0));
+        assert!(outside(me + 1, WS_EX_NOACTIVATE.0, 0, 10));
         // 设置窗口是我们的，但它会拿焦点：点它也要收起面板
-        assert!(outside(me, WS_EX_LAYERED.0));
-        assert!(!outside(me, WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0));
+        assert!(outside(me, WS_EX_LAYERED.0, 0, 10));
+        assert!(!outside(me, WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0, 0, 10));
     }
 }

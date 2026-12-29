@@ -42,6 +42,15 @@ impl Seek {
     /// 收到一个插件的结果；过时的不要
     pub fn put(&mut self, n: u32, at: usize, p: &crate::plugin::Plugin, list: Vec<Found>) {
         if n != self.n || !self.asked { return; }
+        let mut list = list;
+        if p.search {
+            if let Some(old)=self.got.iter().find(|g|g.id==p.id && g.n==n) {
+                for item in old.list.iter().filter(|f|p.ext.commands().any(|c|c.0==f.act)) {
+                    if !list.iter().any(|l|l.act==item.act) {list.insert(0,item.clone());}
+                }
+                list.truncate(6);
+            }
+        }
         self.got.retain(|g| g.id != p.id);
         if !list.is_empty() { self.got.push(Got { at, id: p.id.clone(), name: p.name.clone(), icon: p.icon, n, list }); }
         // 位置固定，不随谁先回来变
@@ -58,9 +67,15 @@ fn wants<'a>(key: &str, q: &'a str) -> Option<&'a str> {
 }
 
 impl crate::plugin::Host {
-    pub fn seeks(&self) -> bool { self.list.iter().any(|p| p.on && p.search) }
+    pub fn seeks(&self) -> bool { self.list.iter().any(|p| p.on && !p.too_new() && (p.search || p.ext.commands().next().is_some())) }
     fn seek_ask(&mut self) {
         self.seek.asked = true;
+        let query = self.seek.q.to_lowercase();
+        for (at,p) in self.list.iter().enumerate().filter(|(_,p)|p.on && !p.too_new()) {
+            let list:Vec<_> = p.ext.commands().filter(|(id,title)|format!("{} {title} {id}",p.name).to_lowercase().contains(&query))
+                .take(6).map(|(id,title)|Found{text:title.clone(),act:id.clone(),..Default::default()}).collect();
+            if !list.is_empty() {self.seek.put(self.seek.n,at,p,list);}
+        }
         for p in self.list.iter().filter(|p| p.on && p.search) {
             let Some(q) = wants(&p.search_key, &self.seek.q) else { continue };
             self.live.event(&p.id, "search", &format!("{{\"q\":{},\"n\":{}}}", crate::live::quote(q), self.seek.n));
@@ -79,7 +94,7 @@ impl App {
     }
     pub fn seek_tick(&mut self) {
         if !self.plugins.seek.busy { return self.untimer(T_SEEK); }
-        if !self.plugins.seek.asked { self.plugins.seek_ask(); return self.timer(T_SEEK, STALE); }
+        if !self.plugins.seek.asked { self.plugins.seek_ask(); self.seek_draw(); return self.timer(T_SEEK, STALE); }
         self.untimer(T_SEEK);
         // 一直没回的不留了；还在等的「没找到」也该显示出来
         self.plugins.seek.old();

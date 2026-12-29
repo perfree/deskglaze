@@ -940,22 +940,9 @@ impl App {
         let tail = btn * 2.0 + if compact { 10.0 } else { 14.0 };
         let max_q = (r.w - lead - tail).max(20.0);
 
-        let mut q = &p.query[..];
-        while g.width(q, f, false) > max_q { let mut c = q.chars(); c.next(); q = c.as_str(); }
-        let cx = r.x + lead + if q.is_empty() { 0.0 } else { g.width(q, f, false) + 1.0 };
-
-        if q.is_empty() {
-            g.text(ph, R::new(r.x + lead + 1.0, r.y, max_q + 2.0, r.h), f - 0.5, false, Al::L, g.fg2());
-        } else {
-            if p.sel_all {
-                let sw = g.width(q, f, false).min(max_q);
-                g.fill(R::new(r.x + lead - 2.0, r.y + r.h / 2.0 - f * 0.72, sw + 4.0, f * 1.44), 4.0, rgba(self.cfg.accent, 0.34));
-            }
-            g.text(q, R::new(r.x + lead, r.y, max_q + 4.0, r.h), f, false, Al::L, g.fg());
-        }
-        if !(p.sel_all && !q.is_empty()) {
-            g.fill(R::new(cx, r.y + r.h / 2.0 - f * 0.62, 1.5, f * 1.24), 0.0, g.accent);
-        }
+        let area = R::new(r.x + lead, r.y, max_q, r.h);
+        if p.query.is_empty() { g.text(ph, area, f - 0.5, false, Al::L, g.fg2()); }
+        let cx = p.cursor.draw(g, &p.query, area, f, p.sel_all, true);
         self.caret.set((cx, r.y + 4.0));
 
         let vt = r.y.max(top);
@@ -1003,21 +990,12 @@ impl App {
             g.text(t!("apps.search"), R::new(s.x + lead + 3.0, s.y, (s.w - lead - tail + 4.0).max(20.0), s.h), f, false, Al::L, g.fg2());
             return;
         }
-        // 太长时显示末尾，光标始终可见
-        let mut q = &p.query[..];
-        while g.width(q, f, false) > (s.w - lead - tail).max(20.0) { let mut c = q.chars(); c.next(); q = c.as_str(); }
-        let cx = s.x + lead + if q.is_empty() { 0.0 } else { g.width(q, f, false) + 1.0 };
-        if q.is_empty() {
+        let area = R::new(s.x + lead, s.y, (s.w - lead - tail).max(20.0), s.h);
+        if p.query.is_empty() {
             let ph = if search_naming { t!("group.name") } else { t!("apps.search") };
-            g.text(ph, R::new(s.x + lead + 3.0, s.y, (s.w - lead - tail + 4.0).max(20.0), s.h), f, false, Al::L, g.fg2());
-        } else {
-            let max_q = (s.w - lead - tail + 6.0).max(20.0);
-            if p.sel_all {
-                let sw = g.width(q, f, false).min(max_q);
-                g.fill(R::new(s.x + lead - 2.0, s.y + s.h / 2.0 - f * 0.72, sw + 5.0, f * 1.44), 4.0, rgba(self.cfg.accent, 0.34));
-            }
-            g.text(q, R::new(s.x + lead, s.y, max_q, s.h), f, false, Al::L, g.fg());
+            g.text(ph, R { x: area.x + 3.0, ..area }, f, false, Al::L, g.fg2());
         }
+        let cx = p.cursor.draw(g, &p.query, area, f, p.sel_all, true);
         if search_naming {
             let ok = R::new(s.x + s.w - 56.0, s.y + s.h / 2.0 - 12.0, 24.0, 24.0);
             let no = R::new(s.x + s.w - 28.0, s.y + s.h / 2.0 - 12.0, 24.0, 24.0);
@@ -1033,7 +1011,7 @@ impl App {
                 if ok.has(mx, my) { geo.tip = Some((ok, t!("menu.ok").into(), "btn:nameok".into())); }
                 else if no.has(mx, my) { geo.tip = Some((no, t!("island.cancel").into(), "btn:nameno".into())); }
             }
-        } else if !q.is_empty() {
+        } else if !p.query.is_empty() {
             let b = R::new(s.x + s.w - 30.0, s.y + s.h / 2.0 - 12.0, 24.0, 24.0);
             if b.has(mx, my) { g.fill(b, 12.0, g.hover()); }
             g.glyph(0xE711, b, 9.0, g.fg2());
@@ -1041,9 +1019,6 @@ impl App {
             if !g.dry.get() && b.has(mx, my) && self.sub.is_none() {
                 geo.tip = Some((b, t!("apps.tip.clear").into(), "btn:clear".into()));
             }
-        }
-        if !(p.sel_all && !q.is_empty()) {
-            g.fill(R::new(cx, s.y + s.h / 2.0 - f * 0.62, 1.5, f * 1.24), 0.0, g.accent);
         }
         self.caret.set((cx, s.y + 8.0));
     }

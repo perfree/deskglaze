@@ -197,16 +197,18 @@ pub struct SlotItem { pub id: String, pub w: f32, pub found: bool, pub overlap: 
 
 /// 所有激活插槽的汇总状态（供顶栏占位与设置页提示）
 #[derive(Clone, Default, Debug, PartialEq)]
-pub struct SlotState { pub total_w: f32, pub items: Vec<SlotItem>, pub overlap: bool, pub host_on: bool, pub shown: bool }
+pub struct SlotState { pub crop: Option<RECT>, pub total_w: f32, pub items: Vec<SlotItem>, pub overlap: bool, pub host_on: bool, pub shown: bool }
 
 static SLOTS: Mutex<Vec<SlotSpec>> = Mutex::new(Vec::new());
-static SLOT_HOST: Mutex<Option<SlotHost>> = Mutex::new(None);
-static SLOT_BAR: AtomicIsize = AtomicIsize::new(0);
+/// 屏幕切换时位置、内容窗和玻璃底窗必须一起换。只有布局线程能选宿主。
+#[derive(Clone, Copy, PartialEq)]
+struct SlotOwner { host: SlotHost, bar: isize, tail: isize }
+static SLOT_HOST: Mutex<Option<SlotOwner>> = Mutex::new(None);
 /// 正敞开整段区域等软件来找空位（slot_seek），这时代理窗口压在顶栏下面，不挡点击
 static SLOT_OPEN: AtomicBool = AtomicBool::new(false);
 /// 自己找位置的软件看到任务栏动了会先藏起来，重新量过才出现；这段时间里保持原样
 const SEEK_WAIT: std::time::Duration = std::time::Duration::from_millis(4000);
-static SLOT_STATE: Mutex<SlotState> = Mutex::new(SlotState { total_w: 0.0, items: Vec::new(), overlap: false, host_on: false, shown: false });
+static SLOT_STATE: Mutex<SlotState> = Mutex::new(SlotState { crop: None, total_w: 0.0, items: Vec::new(), overlap: false, host_on: false, shown: false });
 
 fn clear_slot_state() {
     let mut st = SLOT_STATE.lock().unwrap();
@@ -242,13 +244,15 @@ pub fn set_slots(v: Vec<SlotSpec>) {
 }
 
 /// 顶栏重绘后上报插槽宿主矩形、右边缘和显隐状态
-pub fn set_slot_host(h: Option<SlotHost>) {
+pub fn set_slot_host(owner: Option<(&crate::gfx::Surface, SlotHost)>) {
+    let h = owner.filter(|(_, h)| h.visible).map(|(s, host)| SlotOwner {
+        host, bar: s.hwnd.0 as isize, tail: s.under_hwnd().unwrap_or(s.hwnd).0 as isize,
+    });
     let changed = {
         let mut cur = SLOT_HOST.lock().unwrap();
         if *cur == h { false } else { *cur = h; true }
     };
     if !changed { return; }
-    if !h.is_some_and(|x| x.visible) { SLOT_BAR.store(0, Ordering::Relaxed); }
     let o = own();
     if !o.0.is_null() && !SLOTS.lock().unwrap().is_empty() {
         unsafe { let _ = PostMessageW(Some(o), WM_SLOTS, WPARAM(0), LPARAM(0)); }
@@ -264,11 +268,15 @@ unsafe fn slot_top(o: HWND) -> bool {
 }
 
 /// 只跟随置顶前驱。顶栏刚掉层时等它自愈，不能让托盘也跟着掉进普通层。
-unsafe fn slot_after(o: HWND, bar: HWND, open: bool) -> Option<HWND> {
+unsafe fn slot_after(o: HWND, owner: SlotOwner, open: bool) -> Option<HWND> {
     if !crate::gfx::on_top(o) { return None; }
-    if bar.0.is_null() { return Some(HWND_TOPMOST); }
+    let bar = HWND(owner.bar as _);
     if !crate::gfx::on_top(bar) || crate::taskbar::pid_of(bar) != std::process::id() { return None; }
-    if open { return Some(bar); }
+    if open {
+        // 敞开找空位时跟在整块顶栏后面，不能插进内容和玻璃之间。
+        let tail = HWND(owner.tail as _);
+        return (crate::taskbar::pid_of(tail) == std::process::id() && crate::zorder::safe_anchor(tail, true)).then_some(tail);
+    }
     let mut cur = bar;
     for _ in 0..64 {
         cur = match crate::gfx::prev_window_checked(cur) {
@@ -281,24 +289,28 @@ unsafe fn slot_after(o: HWND, bar: HWND, open: bool) -> Option<HWND> {
     None
 }
 
-/// 确保托管插槽位于顶栏 bar 之上，且不盖过已打开的菜单 / 灵动岛 / 横幅；异步调用避免阻塞界面线程
+/// 其他屏的镜像跟随自己的顶栏，后移镜像栏或 Dock 不能抢走真实插槽。
 pub fn raise_bar(bar: HWND) {
-    SLOT_BAR.store(bar.0 as isize, Ordering::Relaxed);
+    if SLOT_HOST.lock().unwrap().is_some_and(|s| s.bar == bar.0 as isize) { queue_slot_z(); }
+}
+
+pub fn raise_slot_owner() {
+    if SLOT_HOST.lock().unwrap().is_some() { queue_slot_z(); }
+}
+
+fn queue_slot_z() {
     let o = own();
-    if o.0.is_null() || bar.0.is_null() || DIRECT.load(Ordering::SeqCst) > 0 { return; }
+    if o.0.is_null() || DIRECT.load(Ordering::SeqCst) > 0 { return; }
     // 排队的只是一条通知。前驱到执行时再查，免得它在排队期间已还原或换层。
     unsafe { let _ = PostMessageW(Some(o), WM_SLOT_Z, WPARAM(0), LPARAM(0)); }
 }
 
 fn align_slot(o: HWND) {
-    let bar = HWND(SLOT_BAR.load(Ordering::Relaxed) as _);
-    if bar.0.is_null() || DIRECT.load(Ordering::SeqCst) > 0 { return; }
-    let has_slots = !SLOTS.lock().unwrap().is_empty();
-    let vis = has_slots && SLOT_HOST.lock().unwrap().is_some_and(|h| h.visible);
-    if !vis { return; }
+    if DIRECT.load(Ordering::SeqCst) > 0 || SLOTS.lock().unwrap().is_empty() { return; }
+    let Some(owner) = *SLOT_HOST.lock().unwrap() else { return };
     unsafe {
         if !slot_top(o) { return; }
-        if let Some(after) = slot_after(o, bar, SLOT_OPEN.load(Ordering::Relaxed)) {
+        if let Some(after) = slot_after(o, owner, SLOT_OPEN.load(Ordering::Relaxed)) {
             if GetWindow(o, GW_HWNDPREV).ok().unwrap_or(HWND_TOPMOST) != after {
                 let _ = SetWindowPos(o, Some(after), 0, 0, 0, 0, KEEP);
             }
@@ -406,7 +418,7 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
             anchor,
             rgn_rects: vec![],
             relocating: false,
-            state: SlotState { total_w: 0.0, items, overlap: false, host_on: true, shown: false },
+            state: SlotState { crop: None, total_w: 0.0, items, overlap: false, host_on: true, shown: false },
         };
     }
 
@@ -440,7 +452,7 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
             anchor,
             rgn_rects: vec![],
             relocating: true,
-            state: SlotState { total_w, items, overlap: false, host_on: true, shown: total_w > 0.0 },
+            state: SlotState { crop: None, total_w, items, overlap: false, host_on: true, shown: total_w > 0.0 },
         };
     }
 
@@ -521,7 +533,7 @@ fn plan_slots(specs: &[SlotSpec], host: SlotHost, cur_anchor: i32, matched: &[(u
         anchor,
         rgn_rects,
         relocating: false,
-        state: SlotState { total_w, items, overlap, host_on: true, shown: total_w > 0.0 },
+        state: SlotState { crop: None, total_w, items, overlap, host_on: true, shown: total_w > 0.0 },
     }
 }
 
@@ -768,7 +780,7 @@ unsafe fn ensure_bounds(h: HWND, rt: &mut SlotRt, anchor: i32, bar_h: i32, class
 
 unsafe fn sync_slots(h: HWND) {
     let specs = SLOTS.lock().unwrap().clone();
-    let host = *SLOT_HOST.lock().unwrap();
+    let owner = *SLOT_HOST.lock().unwrap();
     let mut rt = SLOT_RT.with(|c| *c.borrow());
     let mut notify = false;
 
@@ -783,7 +795,7 @@ unsafe fn sync_slots(h: HWND) {
     }
 
     // 顶栏隐藏 / 未上报 / 空间不足暂隐时：仅隐藏宿主并停掉定时器，保留锚点、边界尺寸与上次宽度（防止 arrange() 截断引起死循环抖动）
-    let Some(host) = host.filter(|x| x.visible) else {
+    let Some(owner) = owner else {
         if rt.timer_on {
             let _ = KillTimer(Some(h), SLOT_TIMER);
             rt.timer_on = false;
@@ -798,6 +810,7 @@ unsafe fn sync_slots(h: HWND) {
         let mut st = SLOT_STATE.lock().unwrap();
         if st.shown || !st.host_on {
             st.shown = false;
+            st.crop = None;
             st.host_on = true;
             notify = true;
         }
@@ -806,6 +819,7 @@ unsafe fn sync_slots(h: HWND) {
         return;
     };
 
+    let host = owner.host;
     if !rt.timer_on {
         SetTimer(Some(h), SLOT_TIMER, 250, None);
         rt.timer_on = true;
@@ -830,6 +844,8 @@ unsafe fn sync_slots(h: HWND) {
 
     let was_relocating = rt.reloc_until.is_some_and(|t| Instant::now() < t);
     let mut plan = plan_slots(&specs, host, rt.anchor, &ctx.out, was_relocating);
+    // 只镜像真实子窗口占用的区域，不带上 slot_seek 用于寻找空位的透明边界。
+    plan.state.crop = crate::slots::crop(&plan.rgn_rects, plan.h_h);
     if open || (seen && !plan.rgn_rects.is_empty()) {
         plan.rgn_rects = seek_rgn(&plan.rgn_rects, plan.anchor, plan.h_h, (6.0 * host.scale).ceil() as i32);
     }
@@ -863,16 +879,15 @@ unsafe fn sync_slots(h: HWND) {
     if rgn_changed {
         SLOT_RGN.with(|r| apply_rgn(h, &r.borrow()));
     }
-    let bar = HWND(SLOT_BAR.load(Ordering::Relaxed) as _);
     let direct = DIRECT.load(Ordering::SeqCst) != 0;
     let lost = !crate::gfx::on_top(h);
     let ready = !direct && slot_top(h);
-    if (SLOT_OPEN.swap(open, Ordering::Relaxed) != open || lost && ready) && rt.visible && !bar.0.is_null() { raise_bar(bar); }
+    if (SLOT_OPEN.swap(open, Ordering::Relaxed) != open || lost && ready) && rt.visible { raise_slot_owner(); }
     if !rt.visible {
         if !rgn_changed {
             SLOT_RGN.with(|r| apply_rgn(h, &r.borrow()));
         }
-        let after = if ready { slot_after(h, bar, open) } else { None };
+        let after = if ready { slot_after(h, owner, open) } else { None };
         let flags = if after.is_some() { KEEP } else { KEEP | SWP_NOZORDER };
         rt.visible = SetWindowPos(h, after, 0, 0, 0, 0, flags | SWP_SHOWWINDOW).is_ok();
     }
@@ -958,7 +973,7 @@ impl Gate {
     }
 }
 
-fn own() -> HWND { HWND(OWN.load(Ordering::SeqCst) as _) }
+pub(crate) fn own() -> HWND { HWND(OWN.load(Ordering::SeqCst) as _) }
 fn created() -> u32 { static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); *M.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }) }
 /// 界面上看得见的内容的摘要：图标的个数、顺序、图像、提示、显隐。应用反复发来一模一样的「更新」时用它判断不必重画
 fn face() -> u64 {
@@ -983,24 +998,31 @@ pub fn direct<R>(f: impl FnOnce() -> R) -> R {
     }
     let r = f();
     if DIRECT.fetch_sub(1, Ordering::SeqCst) == 1 {
-        raise();
-        let bar = HWND(SLOT_BAR.load(Ordering::Relaxed) as _);
-        if !bar.0.is_null() { raise_bar(bar); }
+        reclaim();
+        // 让位期间可能换了宿主，即使没丢第一位也要重新对齐。
+        raise_slot_owner();
         unsafe { let _ = PostMessageW(Some(o), WM_BOOST, WPARAM(0), LPARAM(0)); }
     }
     r
 }
 
 fn raise() {
+    // 重新接管托盘后，不能让可见插槽一直压在插件和面板上。
+    if reclaim() { raise_slot_owner(); }
+}
+
+fn reclaim() -> bool {
     let o = own();
-    if o.0.is_null() || DIRECT.load(Ordering::SeqCst) > 0 { return; }
+    if o.0.is_null() || DIRECT.load(Ordering::SeqCst) > 0 { return false; }
     unsafe {
         if FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default() != o && (crate::gfx::on_top(o) || !crate::zorder::desktop_busy()) {
-            let _ = SetWindowPos(o, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP);
+            let moved = SetWindowPos(o, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP).is_ok();
             // 第一位被占走过：这期间应用发的消息我们没看到，稍后和 Explorer 对一遍
             audit_soon(1200);
+            return moved;
         }
     }
+    false
 }
 
 fn broadcast() {
@@ -1020,10 +1042,10 @@ fn gather(h: HWND) {
     unsafe { let _ = PostMessageW(Some(h), WM_BOOST, WPARAM(0), LPARAM(0)); }
     broadcast();
 }
-/// 这个进程的图标是否都登记完整了：知道点击发给谁，也声明过协议版本。有些应用本来就不声明，多请一次没有坏处
+/// 这个进程的图标是否都登记完整了，不需要再请它登记
 fn whole(l: &[Icon], pid: u32) -> bool {
     let mut v = l.iter().filter(|i| i.seat.pid == pid).peekable();
-    v.peek().is_some() && v.all(|i| i.cbmsg != 0 && i.version >= 3)
+    v.peek().is_some() && v.all(|i| i.cbmsg != 0 && !i.needs_version())
 }
 /// 把窗口按进程归到一起，去掉自己和已经登记完整的
 fn line_up(wins: &[(u32, isize)], me: u32, l: &[Icon]) -> Vec<Vec<isize>> {
@@ -1121,7 +1143,7 @@ pub fn stop() {
         TASKS.lock().unwrap().clear();
         PICS.lock().unwrap().clear();
     }
-    SLOT_BAR.store(0, Ordering::Relaxed);
+    *SLOT_HOST.lock().unwrap() = None;
     clear_slot_state();
 }
 
@@ -1224,6 +1246,17 @@ pub fn twin(i: &Icon, all: &[Icon]) -> bool { let k = i.key(); all.iter().filter
 pub fn label(i: &Icon, all: &[Icon]) -> String { if twin(i, all) { format!("{}（{}）", i.name(), i.seat.n) } else { i.name() } }
 
 impl Icon {
+    // Intel Graphics Software 收到 TaskbarCreated 后可能换窗口或编号重新登记同一个图标。
+    // 有回调就不再为补版本重复请求。读不到路径时也可以通过提示文字识别。
+    fn intel_graphics(&self) -> bool {
+        let exe = self.exe.rsplit('\\').next().unwrap_or_default();
+        exe.eq_ignore_ascii_case("IntelGraphicsSoftware.exe")
+            || exe.eq_ignore_ascii_case("IntelGraphicsSoftware.Tray.exe")
+            || ["Intel Graphics Software", "Intel® Graphics Software", "Intel(R) Graphics Software"]
+                .iter().any(|name| self.tip.trim().eq_ignore_ascii_case(name))
+    }
+    fn needs_version(&self) -> bool { self.version < 3 && !self.intel_graphics() }
+
     /// 应用给了一张图
     pub fn show(&mut self, p: (u32, Vec<u8>)) {
         if self.px.as_ref() == Some(&p) { return; }
@@ -1270,6 +1303,22 @@ fn blink(b: &mut Option<(Instant, u32)>, now: Instant) -> bool {
     n == 2
 }
 
+/// 仅合并同一进程的 Intel 托盘图标。其他程序可能有多个独立图标，也可能多开。
+fn intel_slot(l: &[Icon], pid: u32) -> Option<usize> {
+    if pid == 0 { return None; }
+    l.iter().position(|i| i.seat.pid == pid && i.intel_graphics())
+}
+
+/// 退出时可能只删了最后一次登记的图标，甚至没有发删除消息。窗口号也可能已被别的进程复用。
+fn prune_orphans(l: &mut Vec<Icon>) -> bool {
+    let was = l.len();
+    l.retain(|i| {
+        let pid = crate::taskbar::pid_of(HWND(i.hwnd as _));
+        pid != 0 && (i.seat.pid == 0 || i.seat.pid == pid)
+    });
+    l.len() != was
+}
+
 /// 收下图标消息；返回我们这里是否办成了
 fn record(d: &TrayData) -> bool {
     let n = &d.nid;
@@ -1277,18 +1326,21 @@ fn record(d: &TrayData) -> bool {
     let guid = (n.flags & 0x20 != 0).then_some(n.guid);
     let uid = n.uid;
     let same = move |i: &Icon| match guid { Some(g) => i.guid == Some(g), None => i.hwnd == hwnd && i.uid == uid };
-    // 从工具栏补来的图标不知道 GUID，应用按 GUID 来更新时先认下，免得多出一个
-    if let Some(g) = guid {
+    let fresh = {
         let mut l = ICONS.lock().unwrap();
-        if !l.iter().any(same) {
+        // 先清掉失效窗口，再匹配可能被重用的 GUID 和窗口号。
+        if prune_orphans(&mut l) { SEATED.store(true, Ordering::Relaxed); }
+        // 从工具栏补来的图标不知道 GUID，应用按 GUID 来更新时先认下，免得多出一个
+        if let Some(g) = guid.filter(|_| !l.iter().any(same)) {
             if let Some(i) = l.iter_mut().find(|i| i.guid.is_none() && i.since.is_none() && i.hwnd == hwnd && i.uid == uid) { i.guid = Some(g); }
         }
-    }
+        d.msg < 2 && !l.iter().any(same)
+    };
     // 查进程和注册表较慢，不能占着锁
-    let fresh = d.msg < 2 && !ICONS.lock().unwrap().iter().any(same);
     let mut new = Icon { hwnd, uid, guid, ..Default::default() };
     if fresh {
         let pid = crate::taskbar::pid_of(HWND(hwnd as _));
+        if pid == 0 { return false; }
         new.exe = crate::tasks::exe_of(pid).unwrap_or_default();
         new.aumid = crate::tasks::process_aumid(pid).unwrap_or_default();
         new.promoted = promoted(&new.exe, uid);
@@ -1297,18 +1349,25 @@ fn record(d: &TrayData) -> bool {
         // 已经退出的程序不再占座
         KEPT.lock().unwrap().retain(|k| k.seat.start != 0 && crate::tasks::start_of(k.seat.pid) == k.seat.start);
     }
-    let live = |i: &Icon| unsafe { IsWindow(Some(HWND(i.hwnd as _))) }.as_bool();
     let mut l = ICONS.lock().unwrap();
     match d.msg {
         0 | 1 => {
-            let k = l.iter().position(same).unwrap_or_else(|| {
-                // 没打招呼就退出的先清掉，座位才空得出来
-                l.retain(live);
+            let k = if let Some(k) = l.iter().position(same) {
+                k
+            } else if let Some(k) = intel_slot(&l, new.seat.pid) {
+                // 让最新登记接管原座位；迟到的旧编号更新不能抢走可点击的图标。
+                let old = &mut l[k];
+                if old.cbmsg != 0 && (d.msg == 1 || n.flags & 1 == 0 || n.cbmsg == 0) { return false; }
+                (old.uid, old.guid, old.version, old.since) = (uid, guid, 0, new.since);
+                SEATED.store(true, Ordering::Relaxed);
+                k
+            } else {
                 SEATED.store(true, Ordering::Relaxed);
                 sit(&mut l, new, &mut KEPT.lock().unwrap(), Instant::now())
-            });
+            };
             let i = &mut l[k];
-            i.hwnd = hwnd;
+            if hwnd != 0 { i.hwnd = hwnd; }
+            if d.msg == 0 { i.uid = uid; }
             let lit = !i.hidden && !i.blank;
             if n.flags & 1 != 0 { i.cbmsg = n.cbmsg; }
             if n.flags & 2 != 0 {
@@ -1328,7 +1387,6 @@ fn record(d: &TrayData) -> bool {
         4 => match l.iter_mut().find(|i| same(i)) { Some(i) => i.version = n.version, None => return false },
         _ => return false,
     }
-    l.retain(live);
     drop(l);
     // 没登记过却来「更新」：它登记时我们没收到，图标画得出来，点击却不知道发给谁
     if fresh && d.msg == 1 { ask(hwnd); audit_soon(2000); }
@@ -1509,7 +1567,13 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 let next = LINE.lock().unwrap().pop();
                 match next {
                     Some(v) => for x in v { let _ = SendNotifyMessageW(HWND(x as _), created(), WPARAM(0), LPARAM(0)); },
-                    None => { SetTimer(Some(h), 1, 2500, None); }
+                    None => {
+                        SetTimer(Some(h), 1, 2500, None);
+                        if prune_orphans(&mut ICONS.lock().unwrap()) {
+                            SEATED.store(true, Ordering::Relaxed);
+                            tell_ui(crate::NOTE_TRAY);
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -1763,7 +1827,7 @@ fn audit_buttons(ex: HWND) -> bool {
         }
         // 程序被强行结束后，它的图标还会留在工具栏上，直到鼠标划过
         let pid = crate::taskbar::pid_of(HWND(b.hwnd as _));
-        if pid == 0 || pid == me || pid == shell || known(b.hwnd, b.uid) { continue; }
+        if pid == 0 || pid == me || pid == shell || known(b.hwnd, b.uid) || intel_slot(&ICONS.lock().unwrap(), pid).is_some() { continue; }
         let Some(exe) = crate::tasks::exe_of(pid).filter(|e| same_file(&b.exe, e)) else { continue };
         let key = (b.hwnd, b.uid, None);
         let asked = OWED.lock().unwrap().iter().find(|x| x.0 == key).map(|x| x.1.elapsed());
@@ -1822,7 +1886,7 @@ fn audit() {
     // 登记时正赶上被占位的：图标和回调都收到了，跟着的那句「协议版本」可能漏了，点右键就没反应或者菜单跑偏。
     // 本来就不声明版本的应用也在这里面，多请一次没有坏处，但每个进程只请一次：有的应用一请就删了重加
     let fresh: Vec<(isize, u32, u64)> = ICONS.lock().unwrap().iter()
-        .filter(|i| i.cbmsg != 0 && i.version < 3 && i.since.is_some_and(|t| t.elapsed() < Duration::from_secs(30)))
+        .filter(|i| i.cbmsg != 0 && i.needs_version() && i.since.is_some_and(|t| t.elapsed() < Duration::from_secs(30)))
         .map(|i| (i.hwnd, i.seat.pid, i.seat.start)).collect();
     for (h, pid, start) in fresh {
         {
@@ -1850,6 +1914,7 @@ fn audit() {
         }
         let mut com = false;
         for (pid, wins) in groups {
+            if intel_slot(&ICONS.lock().unwrap(), pid).is_some() { continue; }
             let Some(exe) = crate::tasks::exe_of(pid) else { continue };
             // 图标编号每次启动都变的程序，历史图标会攒下很多个；每个进程问到这么多次为止
             let budget = std::cell::Cell::new(1024u32);
@@ -1905,6 +1970,7 @@ fn take_in(x: Icon, pid: u32, exe: &str, px: Option<(u32, Vec<u8>)>) {
     {
         let mut l = ICONS.lock().unwrap();
         // 查的这会儿它自己来登记了
+        if intel_slot(&l, pid).is_some() { return; }
         if l.iter().any(|i| match x.guid { Some(g) => i.guid == Some(g), None => i.hwnd == x.hwnd && i.uid == x.uid }) { return; }
         SEATED.store(true, Ordering::Relaxed);
         sit(&mut l, x, &mut KEPT.lock().unwrap(), Instant::now());
@@ -2014,6 +2080,61 @@ mod tests {
         b[20] = 9;
         assert_eq!(button(&b, 4), None);
         assert_eq!(button(&[0; BTN], 4), None);
+    }
+    #[test]
+    fn intel_reregistration_keeps_one_click_target() {
+        let _one = ONE.lock().unwrap();
+        let window = || unsafe {
+            CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP,
+                0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap()
+        };
+        let (first, second) = (window(), window());
+        let pid = std::process::id();
+        let send = |h: HWND, uid, msg, cbmsg| {
+            let mut d: TrayData = unsafe { std::mem::zeroed() };
+            (d.msg, d.nid.hwnd, d.nid.uid, d.nid.cbmsg) = (msg, h.0 as u32, uid, cbmsg);
+            if msg == 0 {
+                d.nid.flags = 1 | 2 | 4;
+                d.nid.hicon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap().0 as u32;
+                for (a, b) in d.nid.tip.iter_mut().zip("Intel® Graphics Software".encode_utf16()) { *a = b; }
+            }
+            record(&d);
+        };
+        let icons = || snap(|_| true).into_iter().filter(|i| i.seat.pid == pid).collect::<Vec<_>>();
+        send(first, 91, 0, 0x8101);
+        let seat = icons()[0].seat;
+        assert!(whole(&icons(), pid));
+        send(first, 92, 0, 0x8102);
+        send(second, 93, 0, 0x8103);
+        send(first, 91, 1, 0); // 旧编号迟到的更新和删除
+        send(first, 92, 2, 0);
+        take_in(Icon { hwnd: first.0 as isize, uid: 91, ..Default::default() },
+            pid, "C:\\IntelGraphicsSoftware.exe", Some((1, vec![255; 4])));
+        let v = icons();
+        assert_eq!(v.len(), 1);
+        assert!(crate::bar::shown(&v[0]));
+        assert_eq!((v[0].seat, v[0].hwnd, v[0].uid, v[0].cbmsg), (seat, second.0 as isize, 93, 0x8103));
+        send(second, 93, 2, 0);
+        assert!(icons().is_empty());
+        unsafe { let _ = DestroyWindow(first); let _ = DestroyWindow(second); }
+    }
+    #[test]
+    fn tray_cleanup_checks_owner_and_preserves_other_instances() {
+        let h = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP,
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap() };
+        let pid = std::process::id();
+        let icon = |pid| Icon { hwnd: h.0 as isize, exe: "C:\\Intel\\INTELGRAPHICSSOFTWARE.EXE".into(),
+            seat: Seat { pid, ..Default::default() }, ..Default::default() };
+        let mut l = vec![icon(pid), icon(pid + 1)];
+        assert_eq!(intel_slot(&l, pid + 1), Some(1));
+        assert_eq!(intel_slot(&[wx(pid, 1), wx(pid, 1)], pid), None);
+        assert!(prune_orphans(&mut l));
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].seat.pid, pid);
+        assert!(!prune_orphans(&mut l));
+        unsafe { let _ = DestroyWindow(h); }
+        assert!(prune_orphans(&mut l));
+        assert!(l.is_empty());
     }
     #[test]
     fn guid_joins_adopted() {
@@ -2413,14 +2534,40 @@ mod tests {
             let (bar, slot, busy, panel) = (make(), make(), make(), make());
             SetPropW(busy, w!("DeskGlaze.Fade"), Some(HANDLE(1 as _))).unwrap();
             for h in [bar, slot, busy, panel] { SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP).unwrap(); }
-            let after = slot_after(slot, bar, false).unwrap();
+            let owner = SlotOwner { host: SlotHost::default(), bar: bar.0 as isize, tail: bar.0 as isize };
+            let after = slot_after(slot, owner, false).unwrap();
             assert!(after != busy && after != slot && after != bar);
             assert!(crate::zorder::safe_anchor(after, true));
-            assert_eq!(slot_after(slot, bar, true), Some(bar));
+            assert_eq!(slot_after(slot, owner, true), Some(bar));
             SetWindowPos(bar, Some(HWND_BOTTOM), 0, 0, 0, 0, KEEP).unwrap();
-            assert_eq!(slot_after(slot, bar, false), None);
-            assert_eq!(slot_after(slot, bar, true), None);
+            assert_eq!(slot_after(slot, owner, false), None);
+            assert_eq!(slot_after(slot, owner, true), None);
             for h in [bar, slot, busy, panel] { let _ = DestroyWindow(h); }
+        }
+    }
+
+    #[test]
+    fn mirror_reorder_preserves_slot_owner_and_glass() {
+        let _lock = crate::fx::z_test_lock();
+        let make = || crate::gfx::Surface::bare(w!("Static"), false, 1.0).unwrap();
+        let (mut second, mirror, slot) = (make(), make(), make());
+        let glass = second.test_under();
+        let host = SlotHost { visible: true, scale: 1.5, slot_right: -350, ..Default::default() };
+        set_slot_host(Some((&second, host)));
+        raise_bar(mirror.hwnd);
+        let owner = *SLOT_HOST.lock().unwrap();
+        // 切换到另一块屏后，即使几何相同，迟到的旧栏通知也不能换回去。
+        set_slot_host(Some((&mirror, host)));
+        raise_bar(second.hwnd);
+        let next = *SLOT_HOST.lock().unwrap();
+        set_slot_host(None);
+        let owner = owner.unwrap();
+        assert_eq!((owner.bar, owner.host), (second.hwnd.0 as isize, host));
+        assert_eq!(next.unwrap().bar, mirror.hwnd.0 as isize);
+        unsafe {
+            assert_eq!(slot_after(slot.hwnd, owner, true), Some(glass));
+            SetWindowPos(glass, Some(HWND_BOTTOM), 0, 0, 0, 0, KEEP).unwrap();
+            assert_eq!(slot_after(slot.hwnd, owner, true), None);
         }
     }
 

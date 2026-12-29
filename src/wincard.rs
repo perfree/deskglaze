@@ -410,6 +410,7 @@ pub fn close(app: &mut App, entry: Entry) -> bool {
                 if let Some(p) = a.prefs.take() {
                     let h = p.surf.hwnd.0 as isize;
                     a.mru.retain(|x| *x != h);
+                    a.timer(crate::app::T_TRIM, 5000);
                 }
                 a.sync_dock();
             });

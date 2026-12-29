@@ -86,6 +86,9 @@ const QUIET: PCWSTR = w!("DeskGlaze.Quiet");
 
 /// 交给动画线程；线程不可用时返回原命令，由调用者直接执行
 pub fn send(c: Cmd) -> std::result::Result<(), Cmd> {
+    // 不拦截已经藏好或接管的窗口的收尾命令。
+    if matches!(c, Cmd::Min(..) | Cmd::Close(..) | Cmd::Press(..) | Cmd::TrayHide(..) | Cmd::Restore(..) | Cmd::Drag(..) | Cmd::Warm(_))
+        && c.win() != 0 && !prepped(hw(c.win())) && crate::compat::native(hw(c.win())) { return Err(c); }
     let mut t = TX.lock().unwrap();
     if t.is_none() {
         let (tx, rx) = channel();
@@ -619,7 +622,7 @@ fn shield_up(id: isize) -> bool {
     };
     if need_hide {
         if !send_shield(sh, WM_SHIELD_HIDE, true, 100, 0, 0) { return false; }
-        unsafe { let _ = DwmFlush(); }
+        if !crate::pace::flush() { return false; }
     }
     let Some(hbmp) = snap(r) else { return false };
     shield_put(id, r, hbmp)
@@ -701,7 +704,10 @@ fn shield_put(id: isize, r: RECT, hbmp: isize) -> bool {
         if need_hide { send_shield(sh, WM_SHIELD_HIDE, false, 100, my_gen as usize, 1); }
         return false;
     }
-    unsafe { let _ = DwmFlush(); }
+    if !crate::pace::flush() {
+        shield_down(id, false);
+        return false;
+    }
     let tid = EYE_TID.load(Ordering::Relaxed);
     if tid != 0 { unsafe { let _ = PostThreadMessageW(tid, EYE_TICK, WPARAM(0), LPARAM(0)); } }
     true
@@ -1043,7 +1049,7 @@ unsafe fn prep_candidate(h: HWND) -> bool {
         && (GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0)
         && !menuish(h)
         && style(h) as u32 & WS_EX_TOPMOST.0 == 0
-        && GetWindowTextLengthW(h) > 0
+        && GetWindowTextLengthW(h) > 0 && !crate::compat::native(h)
 }
 /// 用户点击 Dock / 菜单启动某个程序：若该程序已有进程在运行且主窗口藏在托盘或最小化，
 /// 提前遮罩/隐藏它，避免单实例唤醒时走 LateVeil 而偶发闪一帧完整界面。
@@ -1213,7 +1219,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
             if calmed(h) { CALMED.lock().unwrap().0.retain(|x| x.0 != id); calm(h, false); }
         }
         // 刚创建或刚隐藏。已经在显示的来不及了
-        if ARMED.load(Ordering::Relaxed) && !shown(h) && (maybe_main(h) || ev == EVENT_OBJECT_CREATE && soon_main(h)) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && quiet(h, true) {
+        if ARMED.load(Ordering::Relaxed) && !shown(h) && (maybe_main(h) || ev == EVENT_OBJECT_CREATE && soon_main(h)) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && !crate::compat::native(h) && quiet(h, true) {
             if ev == EVENT_OBJECT_CREATE { let mut f = FRESH.lock().unwrap(); f.retain(|x| *x != id && IsWindow(Some(hw(*x))).as_bool()); f.push(id); }
             if ev == EVENT_OBJECT_CREATE && style(h) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 { plate_make(id); }
             let faded = veiled(h);
@@ -1351,6 +1357,7 @@ pub fn tend(wins: &[isize]) {
         if c.0.iter().any(|x| x.0 == *h) || !there(w) || loose(*h) { continue; }
         // 刚露面或刚还原的，等系统动画播完再接手
         if !seen.contains(h) { c.1.push(*h); continue; }
+        if crate::compat::native(w) { continue; }
         if let Some(b) = frame(w) { if calm(w, true) { c.0.push((*h, b)); } }
     }
     drop(c);
@@ -1397,7 +1404,7 @@ fn restorable(h: HWND) -> bool {
 /// 记下刚最小化的窗口，由眼线程趁应用有空时藏好。wait：系统的收起动画正在播，等它播完
 fn stow(h: HWND, wait: bool) {
     let id = h.0 as isize;
-    if !restorable(h) || layered(h) || stripper(h) || DULL.lock().unwrap().contains(&id) { return; }
+    if !restorable(h) || layered(h) || stripper(h) || DULL.lock().unwrap().contains(&id) || crate::compat::native(h) { return; }
     {
         let mut v = PREP.lock().unwrap();
         if v.iter().any(|x| x.0 == id) { return; }
@@ -1603,7 +1610,7 @@ fn hold_action(done: bool, veiled: bool, shielded: bool, layered: bool, late: u3
 }
 /// 藏住刚露面的窗口并通知界面；返回是否藏住了
 unsafe fn hold(h: HWND, at: u32, done: bool, mut faded: bool, fresh: bool) -> bool {
-    if !ARMED.load(Ordering::Relaxed) { return false; }
+    if !ARMED.load(Ordering::Relaxed) || crate::compat::native(h) { return false; }
     let late = || GetTickCount().wrapping_sub(at);
     // 托盘菜单、对话框、工具窗口一类本来就不做，不记日志
     let shielded = shield_active(h.0 as isize);
@@ -1667,7 +1674,7 @@ fn patient() -> bool {
             let covered = shield_active(id);
             log(&format!("打开动画: 应用忙了 {} 毫秒才藏住{} [{}]", t.elapsed().as_millis(), if covered { "，已盖住" } else { "" }, tasks::class_of(h)));
             // 藏住的样子上了屏再撤遮罩，动画期间背后仍是活的画面
-            if covered { unsafe { let _ = DwmFlush(); } shield_down(id, true); }
+            if covered { let _ = crate::pace::flush(); shield_down(id, true); }
             keep(h, true);
             continue;
         }

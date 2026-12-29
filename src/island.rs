@@ -354,7 +354,7 @@ pub fn hush_flip(s: &str, app: &str, name: &str) -> String {
 impl App {
     /// 正在播放的内容能不能上岛：视频默认不上，主人还可以单独去掉某个应用
     pub fn isle_hears(&self) -> bool {
-        let set = |k| self.cfg.val(plugin::ISLE, k).unwrap_or("");
+        let set = |k| self.cfg.val(plugin::ISLE_PREFS, k).unwrap_or("");
         media::get(|n| (!n.video || set(plugin::ISLE_VIDEO) == "1") && !hush_list(set(plugin::ISLE_NOPLAY)).iter().any(|x| x.0.eq_ignore_ascii_case(&n.app))).unwrap_or(true)
     }
     /// 岛上有正在播放的内容
@@ -362,10 +362,10 @@ impl App {
     /// 这个窗口的任务栏进度不上岛：主人去掉的，或者它是正在用的播放器，报的是播放进度。浏览器报的只会是下载
     fn job_hushed(&self, w: &tasks::Win, player: &str) -> bool {
         same_app(player, &w.exe, &w.aumid) && !crate::dock::is_browser(&w.exe)
-            || hush_list(self.cfg.val(plugin::ISLE, plugin::ISLE_NOJOB).unwrap_or("")).iter().any(|x| same_app(x.0, &w.exe, &w.aumid))
+            || hush_list(self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_NOJOB).unwrap_or("")).iter().any(|x| same_app(x.0, &w.exe, &w.aumid))
     }
-    /// 岛的功能和外观只听官方的灵动岛插件：别的插件不能改，也不会把主人关掉的又打开
-    fn feat(&self, k: &str) -> bool { self.plugins.isle().is_some_and(|p| p.feats.iter().any(|f| f == k)) }
+    /// 只读取当前提供者的功能开关和外观。
+    fn feat(&self, k: &str) -> bool { self.plugins.isle().and_then(|p| p.ext.island.as_ref()).is_some_and(|i| i.enabled(k)) }
 
     /// 当前的活动，重要的在前；末尾总有一个工具页
     fn acts(&self) -> Vec<A> {
@@ -378,10 +378,11 @@ impl App {
         let (mut paused, mut low) = (None, vec![]);
         for id in self.plugins.isle_line() {
             let music = id == plugin::ISLE_MUSIC;
-            let Some(i) = self.plugins.list.iter().position(|p| p.id == if music { plugin::ISLE } else { id }) else { continue };
+            let Some(id) = (if music { self.plugins.isle().map(|p| p.id.as_str()) } else { Some(id) }) else { continue };
+            let Some(i) = self.plugins.list.iter().position(|p| p.id == id) else { continue };
             let p = &self.plugins.list[i];
             if music {
-                if p.place != Place::Island || !p.visible() || !self.isle_hears() { continue; }
+                if !p.visible() || media::get(|_|()).is_none() || !self.isle_hears() { continue; }
                 if media::playing() { v.push(A::Music(i)); } else { paused = Some(A::Music(i)); }
             } else {
                 match p.on_isle() { Some(plugin::Level::Passive) => low.push(A::Plug(i)), Some(_) => v.push(A::Plug(i)), None => {} }
@@ -401,7 +402,10 @@ impl App {
         Some(match a { A::Timer => ":timer".into(), A::Watch => ":watch".into(), A::Job(_) => ":job".into(), A::Music(_) => ":music".into(), A::Shelf => ":shelf".into(), A::Privacy => ":mic".into(), A::Plug(k) => self.plugins.list.get(k)?.id.clone(), _ => return None })
     }
     /// 清单里 opt_名称= 的值
-    fn isle_opt(&self, k: &str) -> u32 { self.plugins.isle().and_then(|p| p.opts.iter().find(|o| o.0 == k)).and_then(|o| o.1.parse().ok()).unwrap_or(0) }
+    fn isle_option(&self, k: &str) -> &str {
+        self.plugins.isle().and_then(|p| p.ext.island.as_ref()?.option(k)).unwrap_or("")
+    }
+    fn isle_opt(&self, k: &str) -> u32 { self.isle_option(k).parse().unwrap_or(0) }
     /// 展开后的页签；没有活动时也能翻到文件、剪贴板和最近的通知
     fn pages(&self) -> Vec<A> { self.tabs().0 }
     /// (页签, 放不下、收进「更多」的插件)
@@ -441,7 +445,7 @@ impl App {
             1 => (k, crate::config::fmt_time("HH:mm", &n), (n.wHour as f32 % 12.0) * 60.0 + n.wMinute as f32),
             2 => (k, crate::config::fmt_time(t!("date.weekday"), &n), n.wDay as f32),
             3 => {
-                let city = self.plugins.isle().and_then(|p| p.opts.iter().find(|o| o.0 == "city")).map(|o| o.1.clone()).unwrap_or_default();
+                let city = self.isle_option("city").to_owned();
                 match crate::weather::get(&city) {
                     Some(w) => (k, format!("{}° {}", w.temp, crate::weather::name(w.code)), w.code as f32 * 2.0 + w.day as u8 as f32),
                     None => (k, if city.trim().is_empty() { t!("island.city").into() } else { t!("island.weather.wait").into() }, 4.0),
@@ -538,7 +542,17 @@ impl App {
         self.island_compact().map(|c| c.0 + if self.notch() { 28.0 } else { 16.0 } + n as f32 * 2.0 * (self.isle_h() + 6.0)).unwrap_or(0.0)
     }
     /// 展开后的宽度
-    fn isle_w(&self) -> f32 { [520.0, 600.0, 440.0][self.isle_opt("size").min(2) as usize] }
+    fn isle_w(&self) -> f32 {
+        match self.isle_opt("width") {
+            0 => [520.0, 600.0, 440.0][self.isle_opt("size").min(2) as usize],
+            n => (n as f32).clamp(440.0,720.0).min(((self.screen.right-self.screen.left) as f32/self.scale-48.0).max(440.0))
+        }
+    }
+    fn provider_header(&self)->f32 {
+        if self.plugins.isle().and_then(|p|p.ext.frame()).is_some_and(|f|f.rev==self.plugins.island_rev && !f.header.is_empty()) {
+            self.isle_opt("header").min(96) as f32
+        } else {0.0}
+    }
     /// 展开后的高度
     fn isle_open_h(&self, a: A) -> f32 {
         let s = &self.isle;
@@ -618,7 +632,7 @@ impl App {
         }
     }
 
-    /// 按启用的插件创建 / 销毁：没有官方的灵动岛插件就没有岛，别的插件不能单独撑起来
+    /// 原生窗口跟随可用的提供者；切换提供者时保留活动和交互状态。
     pub fn island_sync(&mut self) {
         if self.away() { return self.home(|a| a.island_sync()); }
         let want = self.plugins.isle().is_some();
@@ -635,6 +649,11 @@ impl App {
         self.island_update();
     }
 
+    pub fn focus_activity(&mut self,id:&str)->bool {
+        let Some(a)=self.acts().into_iter().find(|a|self.act_key(*a).as_deref()==Some(id)) else {return false};
+        self.isle_do(Do::Page(a));
+        true
+    }
     /// 内容变化后重新计算目标尺寸并重绘
     pub fn island_update(&mut self) {
         if self.away() { return self.home(|a| a.island_update()); }
@@ -642,6 +661,11 @@ impl App {
         let c = self.island_compact();
         let was = self.island_gap();
         let (bw, big, springy) = (self.isle_w(), self.isle_open_h(self.stage().0), self.feat("bounce"));
+        if let (Some(i),Some(compact)) = (self.island.as_ref().filter(|_|self.plugins.isle().is_some_and(|p|!p.js.is_empty())),c) {
+            let focus = self.act_key(self.stage().0).unwrap_or_else(|| ":tools".into());
+            self.plugins.publish_island(&focus,i.open,if i.open {(bw,big)} else {compact});
+        }
+        let big = big + self.provider_header();
         let Some(i) = &mut self.island else { return };
         let big = big + if i.tip.is_some() { TIP } else { 0.0 };
         let going = i.moving();
@@ -1099,11 +1123,14 @@ impl App {
         let t = self.born.elapsed().as_secs_f32();
         let compact = self.island_compact();
         let vol = self.accent_fg();
+        let header=self.provider_header();
+        let provider=self.plugins.isle();
+        let frame = provider.and_then(|p| p.ext.frame()).filter(|f|f.rev==self.plugins.island_rev);
         let (line, quiet) = (self.isle_line(), self.isle_quiet());
         let act = self.stage().0;
         let side = self.isle_side();
         let rest = if line { vec![] } else { self.isle_dots(&side) };
-        let ((pages, more), sound, clever) = (self.tabs(), self.st.vol, self.cfg.val(plugin::ISLE, plugin::ISLE_SMART) != Some("0"));
+        let ((pages, more), sound, clever) = (self.tabs(), self.st.vol, self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_SMART) != Some("0"));
         let pages = if act == A::Drop { vec![] } else { pages };
         let picked = if act == A::Shelf { self.isle_picked().len() } else { 0 };
         let (hh, style, rows) = (self.isle_h(), self.isle_opt("look"), self.isle_opt("lines") as usize);
@@ -1171,6 +1198,7 @@ impl App {
         // 展开了多少：0 收起，1 完全展开
         let p = if i.full.1 > hh { ((i.cur.1 - hh) / (i.full.1 - hh)).clamp(0.0, 1.0) } else { 0.0 };
         let rad = if notch { (r.h * 0.42).min(13.0 + 15.0 * p) } else { (r.h / 2.0).min(30.0) };
+        let rad = frame.and_then(|f| f.radius).map_or(rad, |n| n.min(r.h/2.0));
         let mut neck = 7.0 + 9.0 * p;
         // 播放器关了：封面不再留着
         if media::get(|n| if i.cover.as_ref().map(|c| c.0) != Some(n.rev) { i.cover = Some((n.rev, n.cover.as_ref().and_then(|(k, px)| g.bitmap(*k, px)))); }).is_none() { i.cover = None; }
@@ -1185,7 +1213,8 @@ impl App {
         };
         // 顶栏有底色时，收起的岛是嵌在顶栏里的同色小胶囊，展开时渐变成深色面板
         // 顶栏收起后没有东西可融，字色又是照顶栏挑的，留着会在深色窗口上看不清
-        let soft = top && !hid && match blend { 1 => false, 2 => true, _ => self.bar.plate } ;
+        let base = frame.and_then(|f| f.bg).map(|c|rgba(c,0.98)).unwrap_or(base);
+        let soft = frame.is_none() && top && !hid && match blend { 1 => false, 2 => true, _ => self.bar.plate } ;
         let dk = if i.flash.is_some() { 1.0 } else { (p / 0.22).min(1.0) };
         g.ink.set(self.bar.ink);
         let (ink, ink2, groove, lit) = (g.fg(), g.fg2(), g.track(), g.lit());
@@ -1254,6 +1283,11 @@ impl App {
                 // 投影随展开加深。岛本身就是深色的，浓淡、宽窄与面板的投影相当就够，也跟着「阴影」设置走
                 if p > 0.02 { for k in (1..=6).rev() { g.line_path(&o, rgba(0, 0.018 * p * g.shadow), k as f32 * 3.0); } }
                 g.path(&path, base);
+                if let Some(f) = frame.filter(|f| !f.draw.is_empty() && !i.moving()) {
+                    g.layer(shape,&path,1.0);
+                    crate::canvas::draw(g,shape,1.0,s,&f.draw,|_,_|None);
+                    g.unlayer();
+                }
                 if !soft { g.line_path(&o, rgba(0xFFFFFF, if notch { 0.09 } else { 0.12 }), 1.0); }
             }
             // 其他活动
@@ -1316,7 +1350,21 @@ impl App {
                     }
                 }
             } else if big {
-                let (iw, y0) = (r.w - 36.0, r.y + HEAD);
+                let (iw, y0) = (r.w - 36.0, r.y + HEAD + header);
+                if let (Some(f),Some(owner))=(frame.filter(|_|header>0.),provider) {
+                    let region=R::new(r.x,r.y+HEAD,r.w,header);
+                    g.clip(Some(region));
+                    crate::canvas::draw(g,region,1.0,s,&f.header,|file,sz|
+                        crate::panel::pic_file(&owner.id,&owner.dir,file).and_then(|path|icons.pic(&path.to_string_lossy(),sz)));
+                    g.clip(None);
+                    for ([x,y,w,h],action) in &f.buttons {
+                        let w=w.min(region.w-x);
+                        let h=h.min(region.h-y);
+                        if w<=0. || h<=0. {continue;}
+                        hits.push((R::new(region.x+x,region.y+y,w,h), Do::El(acts.len())));
+                        acts.push((owner.id.clone(), Act::Ui(action.clone())));
+                    }
+                }
                 let blue = rgba(0x64D2FF, 1.0);
                 let over = |q: R| mouse.is_some_and(|m| q.has(m.0, m.1));
                 // 页签
@@ -1707,6 +1755,12 @@ impl App {
                         hits.push((R::new(r.x - SIDE_GAP / 2.0, 0.0, r.w + SIDE_GAP, r.y + r.h), Do::Side(act)));
                     }
                     x0 += w + SIDE_GAP;
+                    if let Some(f) = frame.filter(|f| !f.compact.is_empty() && side.is_empty() && !i.moving()
+                        && matches!(act, A::Tools | A::Plug(_))
+                        && !matches!(act,A::Plug(k) if !plugins[k].isle_draw().is_empty())) {
+                        crate::canvas::draw(g,r,1.0,s,&f.compact,|_,_|None);
+                        continue;
+                    }
                     let q = R::new(r.x + r.h * 0.18, r.y + r.h * 0.18, r.h * 0.64, r.h * 0.64);
                     let tx = r.x + r.h;
                     let line = |g: &Gfx, s: &str, c: C, x: f32, e: f32| g.text(s, R::new(x, r.y, e - x, r.h), 12.5, bar_bold, Al::L, c);
@@ -1962,7 +2016,8 @@ impl App {
             m.push(popup::mi(t!("island.leave"), Act::IsleAllow(p.id.clone())));
             return Some(m);
         }
-        let k = self.plugins.list.iter().position(|p| p.on && p.id == plugin::ISLE)?;
+        let provider = self.plugins.isle()?;
+        let k = self.plugins.list.iter().position(|p| p.id == provider.id)?;
         // 正在看的播放、进度：可以让这个应用以后不上岛
         let hush = match a {
             A::Music(_) => media::get(|n| n.app.clone()).filter(|a| !a.is_empty()).map(|app| {

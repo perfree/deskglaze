@@ -6,6 +6,7 @@ use crate::config::Pin;
 use crate::dock::{flat, K};
 use crate::gfx::*;
 use crate::jump::Jump;
+use crate::input::{Cursor, Edit, Motion};
 use crate::notify::Note;
 use crate::tasks;
 use crate::*;
@@ -55,7 +56,8 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 
 #[derive(Clone, Debug)]
 pub enum Act {
-    None, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
+    DockWake(String, isize, u32),
+    None, InputFocus, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
@@ -135,12 +137,21 @@ pub fn tray_menu_step(seen: bool, elapsed_ms: u128, in_menu: bool, fg_is_pop: bo
 const PREV_OUT: f32 = 5.0;
 const PREV_GAP: f32 = 4.0;
 const PREV_PAD: f32 = 4.0;
-const PREV_HEAD: f32 = 24.0;
+const PREV_HEAD: f32 = 32.0;
 const PREV_MEDIA: f32 = 48.0;
 const PREV_TH: f32 = 124.0;
 const PREV_TW_MIN: f32 = 132.0;
 const PREV_TW_MAX: f32 = 224.0;
 const PREV_TH_MIN: f32 = 96.0;
+
+/// 标题栏始终给关闭按钮留位，鼠标移入时标题不会跳动。
+fn preview_header(card: R, has_icon: bool) -> (R, R, R) {
+    let icon = R::new(card.x + 10.0, card.y + (PREV_HEAD - 16.0) / 2.0, 16.0, 16.0);
+    let close = R::new(card.x + card.w - 32.0, card.y + (PREV_HEAD - 28.0) / 2.0, 28.0, 28.0);
+    let x = if has_icon { icon.x + icon.w + 6.0 } else { icon.x };
+    let title = R::new(x, card.y, close.x - x - 4.0, PREV_HEAD);
+    (icon, title, close)
+}
 
 /// 按窗口宽高比计算单张预览卡缩略图区域尺寸，消除固定宽卡导致的左右/上下大白边
 pub fn preview_slot(aspect: Option<f32>) -> (f32, f32) {
@@ -315,6 +326,7 @@ pub struct Popup {
     pub tip_ready: bool,
     /// 应用面板输入框全选状态（重命名预填 / Ctrl+A）
     pub sel_all: bool,
+    pub cursor: Cursor,
     /// 菜单级联展开的二级子菜单及其在父菜单中对应的行矩形
     pub child: Option<Box<Popup>>,
     pub child_at: Option<R>,
@@ -365,7 +377,7 @@ impl Drop for Popup {
     }
 }
 // 跳过末尾空白，按连续的中日韩文字、其他字母数字或标点符号回删。
-fn previous_word_start(text: &str) -> usize {
+pub(crate) fn previous_word_start(text: &str) -> usize {
     let text = text.trim_end();
     let Some(last) = text.chars().next_back() else { return 0 };
     let cjk = |c| crate::pinyin::han(c) || matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '가'..='힣');
@@ -380,15 +392,12 @@ fn previous_word_start(text: &str) -> usize {
 }
 
 impl Popup {
-    fn apps_backspace(&mut self, ctrl: bool) {
+    fn edit_query(&mut self, action: Edit) {
         if self.sel_all {
             self.query.clear();
             self.sel_all = false;
-        } else if ctrl {
-            self.query.truncate(previous_word_start(&self.query));
-        } else {
-            self.query.pop();
         }
+        self.cursor.edit(&mut self.query, action, usize::MAX);
     }
     pub fn prefs_busy(&self) -> bool { self.draft.is_some() || self.focus.is_some() || self.drag.is_some() || self.prefs_pressed }
     pub fn editing_set(&self, id: &str, key: &str) -> bool {
@@ -398,7 +407,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, refocus: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, refocus: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     /// 内容换成了 id 这一页：view 里接下来画的整块淡入。返回进度，小于 1 时画完要 unlayer
     pub fn turn(&self, g: &Gfx, id: &str, view: R) -> f32 {
@@ -629,9 +638,8 @@ impl App {
                 };
                 push(t!("menu.recent"), rec);
                 push(t!("menu.tasks"), tk);
-                let open = if it.wins.is_empty() {
-                    it.tray.then(|| tray::target_for(&it.key)).flatten().map(|(h, u)| Act::Tray(h, u)).unwrap_or_else(|| Act::Launch(it.target.clone(), it.args.clone()))
-                } else { Act::Launch(it.target.clone(), it.args.clone()) };
+                let open = (it.tray && it.use_tray_click()).then(|| tray::target_for(&it.key)).flatten().map(|(h, u)| Act::DockWake(it.key.clone(), h, u))
+                    .unwrap_or_else(|| Act::Launch(it.target.clone(), it.args.clone()));
                 if it.can_open() {
                     v.push(mi(if it.wins.is_empty() { t!("menu.open") } else { t!("menu.window.new") }, open));
                     v.push(if it.pinned { mi(t!("menu.unpin"), Act::Unpin(it.key.clone())) } else { mi(t!("menu.pin"), Act::Pin(it.key.clone())) });
@@ -656,6 +664,7 @@ impl App {
         let Some(p) = self.plugins.list.get(i) else { return vec![] };
         let mut v = vec![head(&p.name)];
         if !p.err.is_empty() { v.push(Mi { kind: 3, on: false, ..mi(&shorten(&p.err, 60), Act::None) }); }
+        for (key,title) in p.ext.commands() { v.push(mi(title,Act::PlugAct(p.id.clone(),key.clone()))); }
         for l in p.menu() {
             let t = shorten(&l.text, 60);
             let media = [":prev", ":playpause", ":next"].iter().position(|m| *m == l.open);
@@ -724,7 +733,8 @@ impl App {
         let front = unsafe { GetForegroundWindow() }.0 as isize;
         let from = if self.is_prefs(front) { front } else { self.pop.as_ref().map_or(0, |p| p.from) };
         // 顶栏正露在全屏游戏上面：面板不拿焦点的话，前台还是游戏，马上会被当成又进了全屏，连顶栏一起收掉
-        let over = kind.quiet() && self.over_game();
+        let game = if matches!(kind, Kind::Preview(_) | Kind::Toast(_) | Kind::Switcher) { 0 } else { self.panel_game() };
+        let over = kind.quiet() && game != 0;
         // 横幅与面板互不影响
         if !matches!(kind, Kind::Toast(_)) {
             if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.icons.apps_close(); }
@@ -737,6 +747,7 @@ impl App {
                 self.stash_switcher(old);
             }
             self.cancel_menu_sub();
+            self.hold_chrome(0);
             // 前一个面板一收，焦点就掉回后面的游戏：先接到自己手里
             if over { self.take_front(); }
             self.pop = None;
@@ -797,6 +808,7 @@ impl App {
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         if let Kind::Preview(k) = &p.kind { let k = k.clone(); self.remember_shots(Some(&k)); }
         self.pop = Some(p);
+        self.hold_chrome(game);
         crate::media::want_preview(self.any_preview_open(), self.ctl);
         if switcher {
             self.switcher.open_outcome.set(crate::switcher::OpenOutcome::Shown);
@@ -831,6 +843,16 @@ impl App {
         }
     }
 
+    fn hold_chrome(&mut self, game: isize) {
+        if self.dock.panel_game != game {
+            self.dock.panel_game = game;
+            let panel = self.pop.as_ref().filter(|_| game != 0).map_or(0, |p| p.surf.hwnd.0 as isize);
+            crate::quiet::watch_panel(panel, self.ctl);
+            self.dock.dirty = true;
+            self.bar.dirty = true;
+        }
+    }
+
     pub fn close_pop(&mut self) { self.close_pop_ex(true); }
     pub(crate) fn close_pop_ex(&mut self, restore_fg: bool) {
         self.tray_menu = None;
@@ -839,6 +861,7 @@ impl App {
         self.cancel_menu_sub();
         self.pop_fx();
         let Some(p) = self.pop.take() else { return };
+        self.hold_chrome(0);
         crate::media::want_preview(self.any_preview_open(), self.ctl);
         if matches!(p.kind, Kind::Switcher) { self.switcher_clear_state(); }
         if p.quiet { crate::quiet::watch(false, self.ctl); }
@@ -1678,12 +1701,14 @@ impl App {
                     let r = R::new(x, M + PREV_OUT, cw, ch);
                     let hv = r.has(mx, my);
                     if hv { g.fill(r, rad_card, g.hover()); }
-                    g.text(&w.title, R::new(r.x + 6.0, r.y + 1.0, cw - 32.0, 22.0), 12.0, false, Al::L, fg);
+                    let (icon, title, c) = preview_header(r, app_icon.is_some());
+                    if let Some(ic) = &app_icon { g.image(ic, icon, 1.0); }
+                    g.text(&w.title, title, 12.0, false, Al::L, fg);
                     hits.push((r, Act::Activate(w.hwnd)));
-                    let c = R::new(r.x + cw - 23.0, r.y + 2.0, 20.0, 20.0);
                     if hv {
-                        g.circle(c.x + 10.0, c.y + 10.0, 8.5, if c.has(mx, my) { rgba(0xFF5F57, 1.0) } else { g.hover() });
-                        g.glyph(0xE711, c, 8.0, if c.has(mx, my) { white } else { fg });
+                        let hot = c.has(mx, my);
+                        g.fill(c, g.soft(5.0), if hot { rgba(0xC42B1C, 1.0) } else { g.hover() });
+                        g.glyph(0xE711, c, 11.0, if hot { white } else { fg });
                     }
                     hits.push((c, Act::CloseWin(w.hwnd)));
                     let t = R::new(r.x + PREV_PAD, r.y + PREV_HEAD, tw, row_th);
@@ -1931,7 +1956,11 @@ impl App {
                 let extra = if outs.len() > 1 { outs.len().min(6) as f32 * 26.0 + 6.0 } else { 0.0 };
                 g.fill(R { h: 62.0 + extra, ..r }, g.soft(14.0), g.card());
                 let (v, m) = self.st.vol.unwrap_or((0.0, true));
-                g.text(t!("control.sound"), R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
+                g.text(t!("control.sound"), R::new(r.x + 14.0, y + 6.0, cw - 192.0, 18.0), 12.0, true, Al::L, g.fg());
+                let mixer = R::new(r.x + cw - 174.0, y + 3.0, 110.0, 23.0);
+                if mixer.has(mx, my) { g.fill(mixer, 6.0, g.hover()); }
+                g.text(t!("control.mixer"), mixer, 11.0, false, Al::C, g.accent);
+                hits.push((mixer, l(if sys::win10() { "sndvol.exe" } else { "ms-settings:apps-volume" })));
                 let mr = R::new(r.x + cw - 60.0, y + 5.0, 48.0, 19.0);
                 g.text(if m { t!("control.unmute") } else { t!("island.mute") }, mr, 11.0, false, Al::R, g.accent);
                 hits.push((mr, Act::Mute));
@@ -2321,7 +2350,13 @@ impl App {
         let is_apps = !toast && matches!(p.kind, Kind::Apps);
         let m = p.mouse;
         let a = p.hit().map(|i| p.hits[i].1.clone());
-        if p.focus.is_some() && !matches!(&a, Some(Act::PlugFocus(k) | Act::PlugFieldDrop(k)) if Some(k) == p.focus.as_ref()) { self.commit(); }
+        if matches!(p.kind, Kind::Settings) && p.focus.is_some() && !matches!(&a, Some(Act::PlugFocus(k) | Act::PlugFieldDrop(k)) if Some(k) == p.focus.as_ref()) { self.commit(); }
+        if b == 0 && matches!(a, Some(Act::PlugFocus(_) | Act::AppsFocus | Act::Group(crate::launcher::Do::NameFocus) | Act::InputFocus)) {
+            if let Some(p) = &mut self.pop {
+                p.cursor.motion.set(Some(Motion::Click(m.0, m.1)));
+                p.sel_all = false;
+            }
+        }
         if is_apps && b == 1 {
             if let Some(p) = &mut self.pop { p.tip_key.clear(); p.tip_ready = false; }
             self.untimer(T_APPS_TIP);
@@ -2487,8 +2522,26 @@ impl App {
         clear_space_ate();
         let (panel_live, stale, sel_act, esc_act) = (self.panel_input_live().is_some(), self.panel_stale(), self.panel_sel_act(), self.panel_esc_act());
         let opt_sel = sel_act.is_some();
+        let has_input = self.panel_input().is_some();
         let Some(p) = &mut self.pop else { return };
-        match (VIRTUAL_KEY(k), &p.kind) {
+        let key = VIRTUAL_KEY(k);
+        let multiline = matches!(p.kind, Kind::Settings) && p.focus.as_deref() == Some(crate::feedback::FOCUS);
+        let editing = match p.kind {
+            Kind::Settings => p.focus.is_some(),
+            Kind::Apps => crate::launcher::naming(p) || p.sel_all || !p.query.is_empty() && p.sel == 0,
+            Kind::Panel(_) => has_input,
+            Kind::Wifi => p.page.is_some(),
+            _ => false,
+        };
+        if editing && (matches!(key, VK_LEFT | VK_RIGHT | VK_HOME | VK_END) || multiline && matches!(key, VK_UP | VK_DOWN)) {
+            let key = match (p.sel_all, key) { (true, VK_LEFT) => VK_HOME, (true, VK_RIGHT) => VK_END, _ => key };
+            p.sel_all = false;
+            p.cursor.motion.set(Some(Motion::Key(key)));
+            self.draw_pop();
+            return self.apps_focus();
+        }
+        let erase = if key == VK_DELETE { Edit::Delete } else { Edit::Back(unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0) };
+        match (key, &p.kind) {
             (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_DELETE | VK_RETURN | VK_ESCAPE | VK_TAB, Kind::Switcher) => self.switcher_key(k),
             (VK_RETURN, Kind::Settings) if p.focus.as_deref() == Some(crate::settings::FIND) => { if !p.found.is_empty() { let i = p.sel; self.commit(); self.setting(Act::Jump(i)); } }
             (VK_ESCAPE, Kind::Settings) if p.focus.as_deref() == Some(crate::settings::FIND) => { p.unfind(); p.scroll = 0.0; self.commit(); }
@@ -2497,11 +2550,9 @@ impl App {
                 p.sel = if k == VK_DOWN.0 { (p.sel + 1).min(n - 1) } else { p.sel.saturating_sub(1) };
                 self.find_show();
             }
-            (VK_RETURN, Kind::Settings) if p.focus.as_deref() == Some(crate::feedback::FOCUS) => self.edit(|s| s.push('\n')),
-            (VK_BACK, Kind::Settings) => self.edit(|s| { s.pop(); }),
+            (VK_RETURN, Kind::Settings) if multiline => self.edit(Edit::Insert("\n")),
+            (VK_BACK | VK_DELETE, Kind::Settings) if editing => self.edit(erase),
             (VK_RETURN | VK_ESCAPE, Kind::Settings) => self.commit(),
-            // 输入框处于全选时，按左右方向键取消全选保留原文字
-            (VK_LEFT | VK_RIGHT, Kind::Apps) if p.sel_all => { p.sel_all = false; self.draw_pop(); }
             // 应用面板方向键导航（非起名输入模式）
             (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN, Kind::Apps) if !crate::launcher::naming(p) => self.apps_nav_key(k),
             // 正在给分组勾选应用：方向键选中时回车切换该项，否则勾选搜到的第一个，没在搜索就是选完了
@@ -2534,12 +2585,8 @@ impl App {
                 self.draw_pop();
                 self.apps_focus();
             }
-            (VK_LEFT | VK_RIGHT, Kind::Panel(_)) if panel_live && p.sel_all => {
-                p.sel_all = false;
-                self.draw_pop();
-            }
-            (VK_BACK, Kind::Panel(_)) => {
-                if p.sel_all { p.query.clear(); p.sel_all = false; } else { p.query.pop(); }
+            (VK_BACK | VK_DELETE, Kind::Panel(_)) if has_input => {
+                p.edit_query(erase);
                 if panel_live {
                     let picked = p.sel > 0;
                     (p.scroll, p.sel) = (0.0, 0);
@@ -2605,7 +2652,7 @@ impl App {
                 }
             }
             (VK_ESCAPE, Kind::Wifi) if p.page.is_some() => { p.page = None; p.query.clear(); self.draw_pop(); }
-            (VK_BACK, Kind::Wifi) => { p.query.pop(); self.draw_pop(); }
+            (VK_BACK | VK_DELETE, Kind::Wifi) if editing => { p.edit_query(erase); self.draw_pop(); }
             (VK_RETURN, Kind::Wifi) => self.wifi_do(&crate::wifi::Do::Join),
             (VK_ESCAPE | VK_LEFT, Kind::Menu(_)) if p.child.is_some() => {
                 if p.child.as_deref().is_some_and(|c| c.child.is_none()) {
@@ -2631,14 +2678,13 @@ impl App {
                 }
             }
             (VK_ESCAPE, _) => self.close_pop(),
-            (VK_BACK, Kind::Apps) => {
+            (VK_BACK | VK_DELETE, Kind::Apps) => {
                 let is_naming = crate::launcher::naming(p);
-                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-                p.apps_backspace(ctrl);
+                p.edit_query(erase);
                 if !is_naming { p.scroll = 0.0; }
                 p.sel = 0;
                 self.draw_pop();
-                if is_naming { self.apps_focus(); }
+                self.apps_focus();
             }
             (VK_RETURN, Kind::Apps) => {
                 if p.sel > 0 {
@@ -2671,15 +2717,24 @@ impl App {
         }
     }
     pub fn pop_char(&mut self, c: u16) {
-        if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) {
-            // Ctrl+F 搜索，Ctrl+V 粘贴
-            if c == 6 { return self.setting(Act::PlugFocus(crate::settings::FIND.into())); }
-            if c == 22 { let bug = self.pop.as_ref().is_some_and(|p| p.focus.as_deref() == Some(crate::feedback::FOCUS)); let t = if bug { tasks::clip_all() } else { tasks::clip_text() }; self.edit(|s| s.push_str(&t)); }
-            else if c >= 32 && c != 127 { if let Some(c) = char::from_u32(c as u32) { self.edit(|s| s.push(c)); } }
+        if (c < 32 && !matches!(c, 1 | 3 | 6 | 22)) || c == 127 { return; }
+        let Some(p) = self.pop.as_ref() else { return };
+        if c == 6 {
+            if matches!(p.kind, Kind::Settings) { self.setting(Act::PlugFocus(crate::settings::FIND.into())); }
             return;
         }
-        if (c < 32 && c != 22 && c != 1 && c != 3) || c == 127 { return; }
-        if matches!(self.pop, Some(Popup { kind: Kind::Wifi, .. })) { return self.wifi_type(c); }
+        let Some(ch) = p.cursor.decode(c) else { return };
+        if matches!(p.kind, Kind::Settings) {
+            if p.focus.is_none() { return; }
+            if c == 22 {
+                let multiline = p.focus.as_deref() == Some(crate::feedback::FOCUS);
+                let mut t = if multiline { tasks::clip_all() } else { tasks::clip_text() };
+                t.retain(|c| multiline && c == '\n' || !c.is_control());
+                self.edit(Edit::Insert(&t));
+            } else if !ch.is_control() { self.edit(Edit::Insert(ch.encode_utf8(&mut [0; 4]))); }
+            return;
+        }
+        if matches!(p.kind, Kind::Wifi) { return self.wifi_type(c); }
         let typing = self.panel_input().is_some();
         let live_panel = typing && self.panel_input_live().is_some();
         let stale = live_panel && self.panel_stale();
@@ -2694,8 +2749,7 @@ impl App {
                     return;
                 }
                 let is_naming = crate::launcher::naming(p);
-                if p.sel_all { p.query.clear(); p.sel_all = false; }
-                if c == 22 { p.query += &tasks::clip_text(); } else if let Some(c) = char::from_u32(c as u32) { p.query.push(c); }
+                if c == 22 { p.edit_query(Edit::Insert(&tasks::clip_text())); } else { p.edit_query(Edit::Insert(ch.encode_utf8(&mut [0; 4]))); }
                 if !is_naming {
                     p.scroll = 0.0;
                     if crate::launcher::picking(p).is_none() { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; }
@@ -2724,8 +2778,7 @@ impl App {
                     }
                     return;
                 }
-                if p.sel_all { p.query.clear(); p.sel_all = false; }
-                if c == 22 { p.query += &tasks::clip_text(); } else if let Some(c) = char::from_u32(c as u32) { p.query.push(c); }
+                if c == 22 { p.edit_query(Edit::Insert(&tasks::clip_text())); } else { p.edit_query(Edit::Insert(ch.encode_utf8(&mut [0; 4]))); }
                 if live_panel {
                     let picked = p.sel > 0;
                     (p.scroll, p.sel) = (0.0, 0);
@@ -2830,22 +2883,16 @@ impl App {
                 return self.group_do(d);
             }
             Act::AppsJump(y) => return self.pop_roll(*y),
+            Act::InputFocus => { self.draw_pop(); return self.apps_focus(); }
             Act::AppsFocus => {
-                let mut redraw = false;
                 let cancel_inline = self.pop.as_ref().is_some_and(|p| crate::launcher::naming(p) && !self.search_is_naming(p));
                 if let Some(p) = &mut self.pop {
-                    if cancel_inline {
-                        p.page = None;
-                        p.query.clear();
-                        p.sel_all = false;
-                        redraw = true;
-                    } else if p.sel_all {
-                        p.sel_all = false;
-                        redraw = true;
-                    }
+                    if cancel_inline { p.page = None; p.query.clear(); }
+                    p.sel_all = false;
+                    p.sel = 0;
                     unsafe { let _ = SetForegroundWindow(p.surf.hwnd); let _ = SetFocus(Some(p.surf.hwnd)); }
                 }
-                if redraw { self.draw_pop(); }
+                self.draw_pop();
                 return self.apps_focus();
             }
             Act::AppsClear => { if let Some(p) = &mut self.pop { p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); } return self.draw_pop(); }
@@ -3086,6 +3133,7 @@ impl App {
             Act::NoteOpen(id, m) => self.open_note(id, m),
             Act::NoteAsk => notify::send(notify::Cmd::Ask),
             Act::Tray(h, u) => self.tray_click(h, u, 0),
+            Act::DockWake(key, h, u) => self.dock_wake(key, h, u),
             _ => {}
         }
     }
@@ -3146,6 +3194,7 @@ impl App {
                     p.scroll = p.max;
                 }
                 p.sel_all = !prefill.is_empty();
+                p.cursor = Cursor::default();
                 p.query = prefill.clone();
                 p.tip_key.clear();
                 p.tip_ready = false;
@@ -3356,12 +3405,11 @@ impl App {
                 return;
             }
             Do::NameFocus => {
-                let mut redraw = false;
                 if let Some(p) = &mut self.pop {
-                    if p.sel_all { p.sel_all = false; redraw = true; }
+                    p.sel_all = false;
                     unsafe { let _ = SetForegroundWindow(p.surf.hwnd); let _ = SetFocus(Some(p.surf.hwnd)); }
                 }
-                if redraw { self.draw_pop(); }
+                self.draw_pop();
                 self.apps_focus();
                 return;
             }
@@ -3824,15 +3872,15 @@ mod tests {
         let _lock = crate::fx::z_test_lock();
         let mut p = Popup::new(Kind::Apps, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), At::Center);
         p.query = "Visual Studio  编辑器".into();
-        p.apps_backspace(false);
+        p.edit_query(Edit::Back(false));
         assert_eq!(p.query, "Visual Studio  编辑");
-        p.apps_backspace(true);
+        p.edit_query(Edit::Back(true));
         assert_eq!(p.query, "Visual Studio  ");
-        p.apps_backspace(true);
+        p.edit_query(Edit::Back(true));
         assert_eq!(p.query, "Visual ");
         p.query = "Visual Studio".into();
         p.sel_all = true;
-        p.apps_backspace(true);
+        p.edit_query(Edit::Back(true));
         assert!(p.query.is_empty());
         assert!(!p.sel_all);
     }
@@ -3945,6 +3993,20 @@ mod tests {
         assert_eq!(tray_menu_step(true, 600, false, true, false, true, false), (true, MenuAct::Done));
         // 应用本身忽略右键、500ms 未弹出菜单：停止轮询且保持打开
         assert_eq!(tray_menu_step(false, 520, false, true, false, true, false), (false, MenuAct::Done));
+    }
+    #[test]
+    fn preview_header_keeps_controls_clear_of_text_and_thumbnail() {
+        for width in [PREV_TW_MIN, PREV_TW_MAX] {
+            let card = R::new(17.0, 17.0, width + 2.0 * PREV_PAD, PREV_HEAD + PREV_TH);
+            let (icon, text, close) = preview_header(card, true);
+            let (_, plain, same) = preview_header(card, false);
+            assert_eq!(close, same);
+            assert_eq!((close.w, close.h), (28.0, 28.0));
+            assert!(icon.x + icon.w < text.x && text.w > 0.0 && text.x + text.w < close.x);
+            assert_eq!(plain.x, icon.x);
+            assert_eq!(plain.x + plain.w, text.x + text.w);
+            assert!(close.x + close.w <= card.x + card.w && close.y + close.h <= card.y + PREV_HEAD);
+        }
     }
     #[test]
     fn preview_slot_adapts_aspect_and_validates_dwm_size() {

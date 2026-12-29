@@ -228,6 +228,11 @@ mod tests {
         // 大过一次发送的块，确认分块上传一个字节不差
         let z: Vec<u8> = (0..3_000_001u32).map(|i| (i * 7 >> 3) as u8).collect();
         let (up, down) = ["up", "down"].map(|n| std::env::temp_dir().join(format!("deskglaze-dav-{n}-{}", std::process::id()))).into();
+        struct Files<'a>([&'a std::path::Path; 2]);
+        impl Drop for Files<'_> {
+            fn drop(&mut self) { for p in self.0 { let _ = std::fs::remove_file(p); } }
+        }
+        let _cleanup = Files([&up, &down]);
         for mv in [true, false] {
             // 另一轮用小的：和请求头一起发出去
             let z = if mv { &z[..] } else { &z[..500] };
@@ -248,6 +253,6 @@ mod tests {
         let bad = Account { url: format!("{base}/dav"), user: "u".into(), pass: "x".into() };
         assert_eq!(upload(&bad, &up), Err(t!("dav.err.auth").to_string()));
         h.join().unwrap();
-        for f in [up, down] { std::fs::remove_file(f).unwrap(); }
+        for f in [&up, &down] { std::fs::remove_file(f).unwrap(); }
     }
 }

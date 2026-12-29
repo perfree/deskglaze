@@ -349,6 +349,8 @@ impl App {
         let h = f.0 as isize;
         let rect = |h: isize| { let mut r = RECT::default(); unsafe { let _ = GetWindowRect(tasks::hw(h), &mut r); } r };
         let own = h != 0 && taskbar::pid_of(f) == std::process::id();
+        // 只让主动唤出的本屏面板打断全屏，避免多屏下沿用上一轮的 full_win。
+        if self.dock.panel_game != 0 && (self.dock.panel_game == h || own && self.is_pop(h)) { return 0; }
         let shell = h == 0 || is_shell(&tasks::class_of(f));
         let zoomed = unsafe { IsZoomed(f) }.as_bool();
         if !own && !shell && !(zoomed && maximized_can_fill(&self.cfg)) && covers(rect(h), self.screen, zoomed) { return h; }
@@ -376,12 +378,12 @@ impl App {
         // 开始菜单、我们的面板不在窗口列表里，这里找到的是它们后面的那个
         self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h)).filter(|k| fills(tasks::hw(*k))).unwrap_or(0)
     }
-    /// 这块屏的顶栏、Dock 正露在铺满屏幕的游戏上面（按 Win 键打开了应用面板）。
-    /// 全屏中用快捷键打开面板时它们没露出来，不算；游戏在别的屏上也不算
-    pub fn over_game(&self) -> bool {
-        if self.full { return false; }
+    /// 记住主动唤出面板时所在屏幕的全屏窗口。菜单之间切换时沿用同一个目标。
+    pub fn panel_game(&self) -> isize {
+        if self.dock.panel_game != 0 { return self.dock.panel_game; }
+        if self.full { return self.full_win; }
         let k = self.behind();
-        k != 0 && mon_of(k) == self.mon
+        if k != 0 && mon_of(k) == self.mon { k } else { 0 }
     }
     /// 后面是铺满屏幕的游戏时，先把焦点接到自己手里，和点系统任务栏一样。
     /// 要在收起面板之前调用：收起时焦点会还给游戏，很多窗口化全屏的游戏一拿到焦点就置顶，把 Dock 和要打开的应用都压在下面

@@ -101,9 +101,11 @@ every=2
 menu=任务管理器 | open=taskmgr.exe
 ```
 
-更多例子见[桌面时钟](examples/plugins/desk-clock)、[应用搜索](examples/plugins/js-search)、[和 Dock 图标互动](examples/plugins/dock-paw)、[主题](examples/plugins/theme-paper)和[图标包](examples/plugins/icon-pack)。开发文档包括[插件编写说明](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)、[JS 插件与界面扩展](https://github.com/perfree/deskglaze-plugins/blob/main/docs/js.md)和[托盘子窗口插槽](docs/slot-plugin-guide.md)。
+更多例子见[桌面时钟](examples/plugins/desk-clock)、[应用搜索](examples/plugins/js-search)、[和 Dock 图标互动](examples/plugins/dock-paw)、[主题](examples/plugins/theme-paper)和[图标包](examples/plugins/icon-pack)。
 
 </details>
+
+**[插件开发手册](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)** · [English](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md)　从第一个插件开始，按需查阅灵动岛、原生接口、桌面图层、托盘插槽、调试与发布。
 
 欢迎到[插件仓库](https://github.com/perfree/deskglaze-plugins)分享自己的插件。
 

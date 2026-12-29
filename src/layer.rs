@@ -409,7 +409,11 @@ impl App {
         l.dirty = true;
     }
     /// 顶栏上的小窗至少要多高（物理像素），0 是不限
-    pub fn slot_tall(&self) -> i32 { tall(self.cfg.tray_host && self.cfg.bar_on() && self.plugins.has_slots(), self.cfg.bar_h, self.scale) }
+    pub fn slot_tall(&self) -> i32 { self.slot_height(&self.id, !self.away(), self.scale) }
+    fn slot_height(&self, id: &str, home: bool, scale: f32) -> i32 {
+        let slots = self.cfg.tray_host && self.plugins.has_slots() && self.slot_on(id, home) && self.cfg.view_bar_opts(id).bar_on();
+        tall(slots, self.cfg.bar_h, scale)
+    }
     /// 有插件要用图层时才定时看布局；都关了就收掉
     pub fn layer_sync(&mut self) {
         if self.plugins.layered() { self.timer(T_LAYER, LOOK); self.layer_tick(); }
@@ -471,8 +475,11 @@ impl App {
         if self.layers.iter().any(|l| l.pick.is_some_and(|t| t.elapsed().as_secs() >= PICKED)) { self.layer_unpick(); }
         self.layer_draw();
     }
-    /// 任务栏小工具只托管在主位的顶栏上，别的屏不用加高
-    fn layer_tall(&self, p: &Spot) -> i32 { if p.at.is_none() { self.slot_tall() } else { 0 } }
+    /// 插槽可以指定副屏，也可以镜像到各屏。按图层所在屏的顶栏和缩放留高。
+    fn layer_tall(&self, p: &Spot) -> i32 {
+        let id = p.at.map_or(&self.id, |at| &self.rest[at].id);
+        self.slot_height(id, p.at.is_none(), p.scale)
+    }
     /// 关掉的、重新载入的插件，它的图层都收掉，用过的图也不留
     fn layer_clean(&mut self) {
         let born = std::mem::take(&mut self.plugins.born);
@@ -783,10 +790,7 @@ impl App {
         let order = plugin_layer_order(&hit_plugs, visible, &ranks);
         let group: Vec<_> = order.iter().map(|&(_, i)| &self.layers[i].surf).collect();
         let chrome: Vec<_> = self.chrome_surfaces().collect();
-        let main = self.at.and_then(|i| self.rest.get(i)).map_or(&self.bar, |v| &v.bar).surf.hwnd;
-        repair_group(&group, &chrome, &ranks, |h| self.above_layers(h), |h| {
-            if h == main { crate::tray::raise_bar(h); }
-        }, out);
+        repair_group(&group, &chrome, &ranks, |h| self.above_layers(h), crate::tray::raise_bar, out);
     }
     /// 保持非桌面插件图层（如桌面宠物）位于刚提顶的顶栏/Dock 之上
     pub(crate) fn raise_top_layers(&self, chrome: &crate::gfx::Surface, raised: &mut Vec<crate::app::Obstruction>) {
@@ -1156,7 +1160,8 @@ fn repair_group(group: &[&Surface], chrome: &[&Surface], ranks: &std::collection
     let mut limit = rank(tail).unwrap_or(usize::MAX);
     if let Some((floor, ceil)) = ceiling {
         let anchor = below_ceiling(ceil, |h| unsafe { GetWindow(h, GW_HWNDNEXT) }.ok().filter(|w| on_top(*w)), |h| {
-            if group.iter().any(|s| s.contains_hwnd(h)) { return None; }
+            // 插槽会异步跟随宿主栏，不能把它当成独立的固定前驱。
+            if h == crate::tray::own() || group.iter().any(|s| s.contains_hwnd(h)) { return None; }
             let a = chrome.iter().find(|s| s.contains_hwnd(h)).map_or(h, |s| last(s));
             if rank(a)? < floor || !crate::zorder::safe_anchor(a, true) { return None; }
             first.raise_behind(a).then_some(a)
@@ -1311,18 +1316,27 @@ mod tests {
             let hi = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().into();
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: crate::GLASS_CLASS, ..Default::default() });
             let src = CreateWindowExW(WS_EX_NOACTIVATE, windows::core::w!("Static"), None, WS_POPUP | WS_VISIBLE, -28200, -28500, 128, 128, None, None, None, None).unwrap();
+            let island = surface(-28300, true);
+            let beat = surface(-28300, false);
             let panel = surface(-28100, true);
-            let island = surface(-28300, false);
             let glass = panel.under_hwnd().unwrap();
             let g = crate::glance::Glance::new(src.0 as isize, glass).unwrap();
             let b = surface(-28700, true);
             let a = surface(-28500, true);
             let bar = surface(-28500, true);
-            let protect = |h| panel.contains_hwnd(h) || island.contains_hwnd(h) || g.contains_hwnd(h);
+            let protect = |h| panel.contains_hwnd(h) || island.contains_hwnd(h) || beat.contains_hwnd(h) || g.contains_hwnd(h);
             let mut out = vec![];
             repair_group(&[&a, &b], &[&bar], &win_z_ranks(), protect, |_| {}, &mut out);
             assert_eq!(out.len(), 2);
-            ordered(&[island.hwnd, panel.hwnd, glass, g.hwnd(), a.hwnd, a.under_hwnd().unwrap(), b.hwnd, b.under_hwnd().unwrap(), bar.hwnd]);
+            ordered(&[panel.hwnd, glass, g.hwnd(), beat.hwnd, island.hwnd, island.under_hwnd().unwrap(), a.hwnd, a.under_hwnd().unwrap(), b.hwnd, b.under_hwnd().unwrap(), bar.hwnd]);
+            // 岛换到最前时，最低的弹层变成大预览，重排也得留在它后面。
+            island.raise();
+            beat.raise();
+            bar.raise();
+            out.clear();
+            repair_group(&[&a, &b], &[&bar], &win_z_ranks(), protect, |_| {}, &mut out);
+            assert_eq!(out.len(), 2);
+            ordered(&[beat.hwnd, island.hwnd, island.under_hwnd().unwrap(), panel.hwnd, glass, g.hwnd(), a.hwnd, b.hwnd, bar.hwnd]);
             panel.raise();
             g.follow(glass);
             ordered(&[panel.hwnd, glass, g.hwnd(), island.hwnd, a.hwnd, b.hwnd]);

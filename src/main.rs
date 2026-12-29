@@ -3,6 +3,8 @@
 //! 单 UI 线程 + 事件驱动；空闲时阻塞在 GetMessage，不占 CPU。
 #[macro_use]
 mod lang;
+mod pace;
+use pace::vsync;
 mod layer;
 mod admin;
 mod app;
@@ -22,6 +24,7 @@ mod drop;
 mod fade;
 mod feedback;
 mod end;
+mod input;
 mod fan;
 mod flyout;
 mod fx;
@@ -82,6 +85,8 @@ mod weather;
 mod wifi;
 mod winkey;
 mod quiet;
+mod slots;
+mod compat;
 mod tasks;
 mod tray;
 mod zorder;
@@ -90,26 +95,6 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::DwmFlush;
-
-/// 等到屏幕下一次刷新。Windows 11 有专门的节拍可等，比等一次合成提交准；没有时照旧
-pub fn vsync() {
-    type Wait = unsafe extern "system" fn(u32, *const core::ffi::c_void, u32) -> u32;
-    static CLOCK: std::sync::OnceLock<Option<Wait>> = std::sync::OnceLock::new();
-    let clock = CLOCK.get_or_init(|| unsafe {
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        if std::env::var("DESKGLAZE_PACE").as_deref() == Ok("flush") { return None; }
-        let f = GetProcAddress(LoadLibraryW(windows::core::w!("dcomp.dll")).ok()?, windows::core::s!("DCompositionWaitForCompositorClock"))?;
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Wait>(f))
-    });
-    unsafe {
-        match clock {
-            // 返回 0 是到点了；别的（超时、出错）就按旧办法等，免得空转
-            Some(f) if f(0, std::ptr::null(), 100) == 0 => {}
-            _ => if DwmFlush().is_err() { std::thread::sleep(std::time::Duration::from_millis(8)); }
-        }
-    }
-}
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -494,8 +479,9 @@ unsafe fn run() -> windows::core::Result<()> {
     taskbar::restore(false);
     fx::rescue();
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
+    let icon = LoadIconW(Some(hi), PCWSTR(1 as _)).unwrap_or_default();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ctl_proc), hInstance: hi, lpszClassName: CTL_CLASS, ..Default::default() });
-    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, lpszClassName: SURF_CLASS, ..Default::default() });
+    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, hIcon: icon, lpszClassName: SURF_CLASS, ..Default::default() });
     unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: GLASS_CLASS, ..Default::default() });
     let ctl = ctl_window(w!("main"))?;

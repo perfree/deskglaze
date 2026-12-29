@@ -137,7 +137,7 @@ macro_rules! opts {
 opts! {
     flag {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
-        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
+        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
@@ -287,6 +287,8 @@ pub struct Config {
     /// 各显示器：(标识, 显示顶栏, 显示 Dock)，只记关掉过的；以及托盘、灵动岛、通知放在哪块屏，空是跟随系统主屏
     pub screens: Vec<(String, bool, bool)>,
     pub home: String,
+    /// 原生托盘插槽所在的显示器设备路径。空串表示在所有可见顶栏上显示。
+    pub slot_screen: String,
     /// 主题插件盖住的选项：(插件, 选项, 主人自己的值, 主题的值)。不存盘，存盘时写主人自己的
     pub over: Vec<(String, String, String, String)>,
     /// 主题插件的配色：深色、浅色各自的 (底色, 文字)
@@ -308,15 +310,36 @@ pub fn dir() -> PathBuf {
     }).clone()
 }
 
+const LOG_BYTES: u64 = 256 * 1024;
+
 pub fn log(s: &str) {
+    // 测试里的模拟更新、回滚等消息交给测试框架捕获，避免混入安装版的故障记录。
+    if cfg!(test) { eprintln!("{s}"); return; }
+    // 同一进程的多个工作线程不能同时判断轮转、改名和追加。
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = append_log(&dir(), s);
+}
+
+fn append_log(home: &std::path::Path, s: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let p = dir().join("log.txt");
-    // 写满了留一份旧的，反馈问题时两份都看
-    if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) { let _ = std::fs::rename(&p, dir().join("log.old.txt")); }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let _ = writeln!(f, "{:02}-{:02} {:02}:{:02}:{:02} {s}", t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let mut line = format!("{:02}-{:02} {:02}:{:02}:{:02} ", t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let room = LOG_BYTES as usize - line.len() - 1;
+    if s.len() > room {
+        line.push_str(&s[..s.floor_char_boundary(room - "…".len())]);
+        line.push('…');
+    } else { line.push_str(s); }
+    line.push('\n');
+    let p = home.join("log.txt");
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p)?;
+    // 旧日志被占用时跳过本次写入，下次再试，避免轮转失败后无限追加。
+    if f.metadata()?.len() > LOG_BYTES - line.len() as u64 {
+        drop(f);
+        std::fs::rename(&p, home.join("log.old.txt"))?;
+        f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
     }
+    f.write_all(line.as_bytes())
 }
 
 
@@ -336,7 +359,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
@@ -405,7 +428,7 @@ impl Config {
                 "plugin_order" => if !v.is_empty() && !c.plug_order.iter().any(|p| p == v) { c.plug_order.push(v.into()) },
                 "set" => {
                     let mut p = raw_v.trim_start().splitn(3, '|');
-                    if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(a.trim(), b.trim(), x.into()); }
+                    if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(crate::plugin::settings_owner(a.trim(), b.trim()), b.trim(), x.into()); }
                 }
                 "hotkey" => {
                     let mut p = v.splitn(3, '|').map(|s| s.trim().to_string());
@@ -432,6 +455,7 @@ impl Config {
                 "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
+                "slot_screen" => c.slot_screen = v.into(),
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
@@ -482,6 +506,7 @@ impl Config {
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
+        if !self.slot_screen.is_empty() { s += &format!("slot_screen={}\n", self.slot_screen); }
         if self.win.0 > 0.0 { s += &format!("prefs_size={:.0}x{:.0}\n", self.win.0, self.win.1); }
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
@@ -776,6 +801,36 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compatibility_and_slot_screen_round_trip() {
+        let mut c = Config::default();
+        assert!(c.game_mode && c.slot_screen.is_empty());
+        c.game_mode = false;
+        c.slot_screen = r"\\?\DISPLAY#ABC#2".into();
+        let saved = Config::parse(&c.text());
+        assert!(!saved.game_mode);
+        assert_eq!(saved.slot_screen, c.slot_screen);
+    }
+    #[test]
+    fn log_rotation_limits_utf8_and_retries_after_failure() {
+        let d = std::env::temp_dir().join(format!("deskglaze-log-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let (now, old) = (d.join("log.txt"), d.join("log.old.txt"));
+        append_log(&d, &"中".repeat(LOG_BYTES as usize)).unwrap();
+        let before = std::fs::read_to_string(&now).unwrap();
+        assert!(before.len() <= LOG_BYTES as usize && before.ends_with("…\n"));
+        std::fs::create_dir(&old).unwrap();
+        assert!(append_log(&d, "blocked").is_err());
+        assert_eq!(std::fs::read_to_string(&now).unwrap(), before);
+        std::fs::remove_dir(&old).unwrap();
+        append_log(&d, "next").unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), before);
+        assert!(std::fs::read_to_string(&now).unwrap().ends_with("next\n"));
+        append_log(&d, &"x".repeat(LOG_BYTES as usize)).unwrap();
+        assert_eq!(std::fs::metadata(&now).unwrap().len(), LOG_BYTES);
+        assert!(std::fs::read_to_string(&old).unwrap().ends_with("next\n"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
     #[test]
     fn alt_tab_defaults() {
         let d = Config::default();

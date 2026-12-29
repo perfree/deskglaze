@@ -84,6 +84,7 @@ pub struct BarFit {
 }
 
 pub struct Bar {
+    pub slot: crate::slots::Slot,
     pub surf: Surface,
     pub sensor: Surface,
     pub hits: Vec<(R, Hit)>,
@@ -133,6 +134,7 @@ impl Bar {
         let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, false); }
         Ok(Bar {
+            slot: Default::default(),
             surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
         })
     }
@@ -317,7 +319,7 @@ impl App {
             }
             "plugins" => {
                 let mut v: Vec<Piece> = self.plugins.lineup(&c.plugins, crate::plugin::Place::Bar).into_iter().filter(|i| !self.stands(&self.plugins.list[*i])).flat_map(|i| self.plug_piece(i)).collect();
-                if !self.away() && c.tray_host && self.plugins.has_slots() && self.slot_alone().is_none() {
+                if c.tray_host && self.plugins.has_slots() && self.slot_here() && self.slot_alone().is_none() {
                     let w = tray::slot_snap().total_w;
                     v.push(Piece { w, hit: Hit::Gap, d: D::Slot });
                 }
@@ -325,7 +327,7 @@ impl App {
             }
             m if m.starts_with('@') => {
                 let id = &m[1..];
-                if !self.away() && c.tray_host && self.plugins.has_slots() && self.slot_alone() == Some(id) {
+                if c.tray_host && self.plugins.has_slots() && self.slot_here() && self.slot_alone() == Some(id) {
                     vec![Piece { w: tray::slot_snap().total_w, hit: Hit::Gap, d: D::Slot }]
                 } else {
                     self.plugins.list.iter().position(|p| p.id == id).and_then(|i| self.plug_piece(i)).into_iter().collect()
@@ -406,7 +408,7 @@ impl App {
     }
     /// 代替内置模块 m 的插件；它没有内容时返回 None，照常显示内置的
     fn stand_in(&self, m: &str) -> Option<Piece> {
-        let i = self.plugins.list.iter().position(|p| p.on && !self.cfg.alone(&p.id) && p.visible() && p.replaces.iter().find(|r| self.cfg.in_zones(r)).is_some_and(|r| r == m))?;
+        let i = self.plugins.replacement(&self.cfg, m)?;
         self.plug_piece(i)
     }
     /// 有没有插件要在顶栏上显示
@@ -446,7 +448,7 @@ impl App {
         if self.full || !self.cfg.bar_on() || self.bar.hidden() { self.bar.carry = None; self.bar.sweep.set(vec![], (0, 0), 1.0); }
         if self.full {
             if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
-            if !self.away() { tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() })); }
+            self.place_slot(None);
             return;
         }
         if !self.cfg.bar_on() {
@@ -454,8 +456,8 @@ impl App {
             if !self.away() {
                 *tray::BAR.lock().unwrap() = None;
                 *tray::MORE.lock().unwrap() = None;
-                tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() }));
             }
+            self.place_slot(None);
             self.bar.hits.clear();
             self.bar.eq = None;
             return;
@@ -466,7 +468,7 @@ impl App {
             self.bar.surf.glass(None, 0.0, 0.0);
             if self.bar.surf.shown.get() { self.bar.surf.show(false); }
             self.sync_bar_sensor();
-            if !self.away() { tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() })); }
+            self.place_slot(None);
             return;
         }
         let appearing = !self.bar.surf.shown.get();
@@ -782,20 +784,17 @@ impl App {
             let (l, t) = (self.screen.left, self.bar.surf.y);
             *tray::MORE.lock().unwrap() = hits.iter().find(|h| h.1 == Hit::More).map(|(r, _)| RECT { left: l + (r.x * s) as i32, top: t + (r.y * s) as i32, right: l + ((r.x + r.w) * s) as i32, bottom: t + ((r.y + r.h) * s) as i32 });
             *tray::BAR.lock().unwrap() = Some((RECT { left: self.screen.left, top, right: self.screen.right, bottom: top + (h * s).round() as i32 }, if c.low() { 3 } else { 1 }));
-            let has_slots = c.tray_host && self.plugins.has_slots();
+        }
+        let slot_host = slot_right.map(|slot_right| {
             let bar_rc = RECT {
                 left: self.screen.left + (plate.x * s).round() as i32,
                 top: self.bar.surf.y + (plate.y * s).round() as i32,
                 right: self.screen.left + ((plate.x + plate.w) * s).round() as i32,
                 bottom: self.bar.surf.y + ((plate.y + plate.h) * s).round() as i32,
             };
-            let host = match (slot_right, has_slots) {
-                (Some(sr), true) => tray::SlotHost { bar: bar_rc, slot_right: sr, scale: s, visible: true },
-                _ => tray::SlotHost { visible: false, ..Default::default() },
-            };
-            tray::set_slot_host(Some(host));
-            if host.visible { tray::raise_bar(self.bar.surf.hwnd); }
-        }
+            tray::SlotHost { bar: bar_rc, slot_right, scale: s, visible: true }
+        });
+        self.place_slot(slot_host);
         // 完全收起时 surf 不可见。首次绘制的 show(true) 会提顶，随后再恢复插件和各屏弹层。
         if appearing && self.bar.surf.shown.get() { self.raise_view_chrome(&self.bar.surf); }
         self.bar.hits = hits;

@@ -69,6 +69,14 @@ impl Item {
     }
     /// 再次打开的办法没有把握的（如 Minecraft，要由它的启动器打开）不能固定，也不能新开窗口
     pub fn can_open(&self) -> bool { !self.hosted() || !self.args.is_empty() }
+    /// Everything 可配置为双击托盘才打开。沿用固定项和参数唤醒对应实例，
+    /// 避免先单击再补双击时切换两次。直接操作托盘图标仍按真实鼠标事件发送。
+    pub fn use_tray_click(&self) -> bool {
+        if !self.wins.is_empty() { return false; }
+        let exe = if self.exe.is_empty() { &self.key } else { &self.exe };
+        let name = exe.rsplit(['\\', '/']).next().unwrap_or_default();
+        !["Everything.exe", "Everything64.exe", "Everything32.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
+    }
     pub fn folder(&self) -> bool { self.pinned && !self.target.starts_with("\\\\") && !self.target.is_empty() && is_dir(&self.target) }
     /// 图标缓存键：自定义图标换了文件就换键
     pub fn icon_key(&self) -> std::borrow::Cow<'_, str> { if self.icon.is_empty() { (&self.key).into() } else { format!("{}#{}", self.key, self.icon).into() } }
@@ -89,6 +97,19 @@ fn is_dir(p: &str) -> bool {
 
 pub const LAUNCH_GUARD_MS: u128 = 800;
 pub const WAKE_GUARD_MS: u128 = 500;
+/// Dock 单击托盘后保留这次操作的目标，只给仍未开窗的同一图标补发双击。
+pub struct TrayWake {
+    pub key: String,
+    icon: (isize, u32),
+    foreground: HWND,
+    started: Instant,
+}
+impl TrayWake {
+    fn retry(&self, icon: Option<(isize, u32)>, foreground: HWND, visible: bool) -> bool {
+        !visible && self.started.elapsed() < Duration::from_secs(1)
+            && icon == Some(self.icon) && foreground == self.foreground
+    }
+}
 pub const LAUNCH_FOCUS_MS: u128 = 6000;
 /// 点击图标后，鼠标至少移动该物理像素并落到别处才解除悬停静默
 pub const MUTE_MOVE_PX: i32 = 8;
@@ -319,6 +340,8 @@ pub struct Dock {
     pub duck: bool,
     /// 有窗口正往图标里收：收起着的先探出来接
     pub peek: bool,
+    /// 全屏应用上主动唤出的面板关闭前，保留本屏顶栏和 Dock。
+    pub panel_game: isize,
     /// 自动隐藏：鼠标刚离开，等到这时再收起；中途回来就不收
     stay: Option<Instant>,
     /// 0 底边 1 左 2 右。内部一律按「底边」计算，落笔和取鼠标坐标时再转
@@ -368,7 +391,7 @@ impl Dock {
         Ok(Dock {
             order: vec![],
             surf, sensor, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), pokes: vec![], drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, over_win: false, duck: false, peek: false, pos: 0,
+            bounce: HashMap::new(), pokes: vec![], drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, pos: 0,
         })
     }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
@@ -389,7 +412,7 @@ impl Dock {
         self.drag.as_ref().is_some_and(|d| d.on && live_cursor() && (d.kept || !button_down())) || self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty() || !self.pokes.is_empty() || self.carry.as_ref().is_some_and(|c| c.moving()) || self.go.moving()
     }
     fn amp_to(&self, c: &Opts) -> f32 { if c.magnify && self.mouse.is_some() && self.drag.as_ref().is_none_or(|d| !d.on) { 1.0 } else { 0.0 } }
-    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.stay.is_none() && !self.peek) { 1.0 } else { 0.0 } }
+    fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.stay.is_none() && !self.peek && self.panel_game == 0) { 1.0 } else { 0.0 } }
 
     pub fn step(&mut self, c: &Opts) {
         // 歇着的时候不走这里，隔了很久才来的第一步只算半帧，否则一上来就跳掉大半截
@@ -700,7 +723,7 @@ impl App {
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
         if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
-        let plugs: Vec<Item> = self.plugins.lineup(&self.cfg.plugins, plugin::Place::Dock).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.on).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
+        let plugs: Vec<Item> = self.plugins.dock_order(&self.cfg.plugins).into_iter().map(|i| &self.plugins.list[i]).filter(|p| p.on).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.dock_fill() {
             let mut w: Vec<Item> = self.fill_plugs().into_iter().map(|i| &self.plugins.list[i]).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("{FILL}{}", p.id)) }).collect();
@@ -1317,7 +1340,17 @@ impl App {
     pub fn shift_item(&mut self, from: usize, to: usize) {
         let k = self.dock.items[from].k;
         if to == from || class(self.dock.items[to].k) != class(k) || class(k) == 0 { return; }
-        if k == K::Plug { let (a, b) = (self.dock.items[from].target.clone(), self.dock.items[to].target.clone()); self.plug_move(&a, &b); }
+        if k == K::Plug {
+            let (a,b)=(&self.dock.items[from],&self.dock.items[to]);
+            if a.key.starts_with("#plug:") && b.key.starts_with("#plug:") && self.plugins.list.iter().any(|p|p.ext.dock.is_some()) {
+                let mut ids:Vec<_>=self.dock.items.iter().filter(|x|x.key.starts_with("#plug:")).map(|x|x.target.clone()).collect();
+                if let (Some(i),Some(j))=(ids.iter().position(|s|s==&a.target),ids.iter().position(|s|s==&b.target)) {
+                    let id=ids.remove(i);ids.insert(j,id);
+                    self.cfg.put(":dock",":order",ids.join(","));
+                    self.plugins.set(&self.cfg.sets);
+                }
+            } else {self.plug_move(&a.target.clone(),&b.target.clone());}
+        }
         let pin = self.dock.items[to].pinned;
         // 固定项不会因为划过「运行中」区域而被取消固定（向上拖出 Dock 才是移除）
         if self.dock.items[from].pinned && !pin || pin && !self.dock.items[from].can_open() { return; }
@@ -1531,6 +1564,10 @@ impl App {
             K::Bin => { self.close_pop(); tasks::launch("shell:RecycleBinFolder", ""); }
             K::Sep => {}
             K::Prefs => { self.close_pop(); self.prefs_click(); }
+            K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.ext.dock_line.as_ref().is_some_and(|l| !l.act.is_empty())) => {
+                let act = self.plugins.list.iter().find(|p| p.id == it.target).unwrap().ext.dock_line.as_ref().unwrap().act.clone();
+                self.plugins.act(self.ctl, &it.target, &act, "");
+            }
             K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "monitor") => { let at = self.above(i); self.open_monitor(at); self.pop_from = it.key; }
             K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "custom") => {
                 let float = self.plugins.list.iter().any(|p| p.id == it.target && p.panel_float);
@@ -1560,6 +1597,27 @@ impl App {
         if !self.cfg.wins_jump || !self.cfg.wins_here || !it.wins.is_empty() || it.folder() { return vec![]; }
         self.wins.iter().filter(|w| !w.away && w.key == it.key).map(|w| w.hwnd).collect()
     }
+    pub fn dock_wake(&mut self, key: String, h: isize, uid: u32) {
+        self.tray_click(h, uid, 0);
+        self.pending_wake = Some(TrayWake {
+            key, icon: (h, uid), foreground: unsafe { GetForegroundWindow() }, started: Instant::now(),
+        });
+        self.timer(T_DOCK_WAKE, 450);
+    }
+    pub fn dock_wake_due(&mut self) {
+        self.untimer(T_DOCK_WAKE);
+        let Some(a) = self.pending_wake.take() else { return };
+        let (h, uid) = a.icon;
+        let visible = self.wins.iter().any(|w| w.key == a.key) || crate::fx::visible_main(h).is_some();
+        if !a.retry(tray::target_for(&a.key), unsafe { GetForegroundWindow() }, visible) { return; }
+        let icon = tray::ICONS.lock().unwrap().iter().find(|i| i.hwnd == h && i.uid == uid
+            && tray::matches_key(&a.key, &i.exe, &i.aumid)).cloned();
+        if let Some(icon) = icon {
+            let (x, y) = cursor_pt();
+            // 不再发送第二次单击或启动进程，避免把已经打开的窗口切回托盘。
+            tray::click(&icon, 0, tray::Phase::Dbl, x, y);
+        }
+    }
     fn app_click(&mut self, it: &Item) {
         {
             {
@@ -1568,7 +1626,7 @@ impl App {
                 self.step_out();
                 self.close_pop();
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                let tray_hit = (it.wins.is_empty() && !self.wins.iter().any(|w| w.key == it.key))
+                let tray_hit = (it.use_tray_click() && !self.wins.iter().any(|w| w.key == it.key))
                     .then(|| tray::target_for(&it.key))
                     .flatten();
                 let act = wins.contains(&self.fg) && !unsafe { IsIconic(tasks::hw(self.fg)) }.as_bool();
@@ -1581,7 +1639,7 @@ impl App {
                     }
                     ClickAct::TrayWake => if let Some((h, u)) = tray_hit {
                         self.dock.last_click = Some((it.key.clone(), ClickKind::Tray, Instant::now()));
-                        self.tray_click(h, u, 0);
+                        self.dock_wake(it.key.clone(), h, u);
                     },
                     ClickAct::Min => {
                         self.dock.last_click = Some((it.key.clone(), ClickKind::Min, Instant::now()));
@@ -1767,6 +1825,8 @@ fn tray_icon(g: &Gfx, r: R) {
     g.glyph(0xE70E, q, q.h * 0.40, rgba(0xFFFFFF, 1.0));
 }
 fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
+    let bar = p.ext.dock_line.as_ref().unwrap_or(&p.bar);
+    let sub = if p.ext.dock_line.is_some() { &p.ext.dock_sub } else { &p.sub };
     let q = r.inset(r.w * 0.05);
     let rad = q.w * 0.23;
     if p.cover {
@@ -1775,21 +1835,21 @@ fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Grap
     g.fill(q, rad, rgba(0x1C1C1E, 0.94));
     g.stroke(q.inset(0.5), rad, rgba(0xFFFFFF, 0.16), 1.0);
     let white = rgba(0xFFFFFF, 1.0);
-    let c = p.bar.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
-    let (t, cx, cy) = (&p.bar.text, q.x + q.w / 2.0, q.y + q.h / 2.0);
+    let c = bar.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
+    let (t, cx, cy) = (&bar.text, q.x + q.w / 2.0, q.y + q.h / 2.0);
     // 文字按宽度缩小，保证放得下
     let fit = |s: &str, size: f32, w: f32| { let tw = g.width(s, 20.0, true) * size / 20.0; if tw > w { size * w / tw } else { size } };
-    if let Some(v) = p.bar.value {
-        let c = if p.bar.color.is_none() && v >= 85 { rgba(0xFF453A, 1.0) } else { c };
+    if let Some(v) = bar.value {
+        let c = if bar.color.is_none() && v >= 85 { rgba(0xFF453A, 1.0) } else { c };
         let (rr, w) = (q.w * 0.37, q.w * 0.085);
         g.ring(cx, cy, rr, w, 1.0, rgba(0x3A3A3C, 1.0));
         g.ring(cx, cy, rr, w, v as f32 / 100.0, c);
         g.text(t, q, fit(t, q.h * 0.25, q.w * 0.56), true, Al::C, white);
-    } else if !p.sub.is_empty() {
-        g.text(&p.sub, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.30), fit(&p.sub, q.h * 0.20, q.w * 0.88), true, Al::C, c);
+    } else if !sub.is_empty() {
+        g.text(&sub, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.30), fit(&sub, q.h * 0.20, q.w * 0.88), true, Al::C, c);
         g.text(t, R::new(q.x, q.y + q.h * 0.38, q.w, q.h * 0.46), fit(t, q.h * 0.36, q.w * 0.88), true, Al::C, white);
     } else {
-        let ic = if p.bar.icon != 0 { p.bar.icon } else if p.cover { 0xE8D6 } else { 0xEA86 };
+        let ic = if bar.icon != 0 { bar.icon } else if p.cover { 0xE8D6 } else { 0xEA86 };
         if t.is_empty() { return g.glyph(ic, q, q.h * 0.44, white); }
         g.glyph(ic, R::new(q.x, q.y + q.h * 0.10, q.w, q.h * 0.42), q.h * 0.30, c);
         g.text(t, R::new(q.x, q.y + q.h * 0.52, q.w, q.h * 0.36), fit(t, q.h * 0.23, q.w * 0.86), true, Al::C, white);
@@ -2070,6 +2130,32 @@ mod tests {
         assert!(overlay_is_badge("", ""));
     }
     #[test]
+    fn tray_retry_requires_same_hidden_target_and_foreground() {
+        let mut wake = TrayWake { key: "app".into(), icon: (123, 8), foreground: HWND::default(), started: Instant::now() };
+        assert!(wake.retry(Some(wake.icon), wake.foreground, false));
+        assert!(!wake.retry(Some(wake.icon), wake.foreground, true));
+        assert!(!wake.retry(Some((123, 9)), wake.foreground, false));
+        assert!(!wake.retry(None, wake.foreground, false));
+        assert!(!wake.retry(Some(wake.icon), tasks::hw(10), false));
+        wake.started -= Duration::from_secs(2);
+        assert!(!wake.retry(Some(wake.icon), wake.foreground, false));
+    }
+    #[test]
+    fn everything_reopens_through_its_pin() {
+        let mut it = super::groups::app(r"c:\tools\everything.exe", "");
+        it.target = r"D:\Shortcuts\Search.lnk".into();
+        it.tray = true;
+        let click = |it: &Item, prev| decide_click(it.wins.len(), false, it.tray && it.use_tray_click(), false, true, 0, prev);
+        assert_eq!(click(&it, None), ClickAct::Launch);
+        it.exe = r"C:\Tools\Everything64.EXE".into();
+        assert_eq!(click(&it, Some((ClickKind::Launch, 100))), ClickAct::Ignore);
+        it.wins.push(42);
+        assert_eq!(click(&it, None), ClickAct::Show);
+        it.wins.clear();
+        it.exe = r"C:\Everything\MyEverything.exe".into();
+        assert_eq!(click(&it, None), ClickAct::TrayWake);
+    }
+    #[test]
     fn dock_click_tray_and_double_click_guard() {
         let decide_click = |n, act, tray, shift, min, prev| super::decide_click(n, act, tray, shift, min, WAKE_GUARD_MS, prev);
         // 缩进托盘的后台应用：优先唤醒托盘，Shift 仍可强制新开
@@ -2219,7 +2305,7 @@ mod tests {
 #[cfg(test)]
 mod groups {
     use super::*;
-    fn app(n: &str, group: &str) -> Item { Item { k: K::App, key: n.into(), name: n.into(), target: format!("{n}.exe"), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: group.into(), kids: vec![] } }
+    pub(super) fn app(n: &str, group: &str) -> Item { Item { k: K::App, key: n.into(), name: n.into(), target: format!("{n}.exe"), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false, group: group.into(), kids: vec![] } }
     fn names(v: &[Item]) -> Vec<String> { v.iter().map(|i| i.name.clone()).collect() }
     #[test]
     fn folds_and_unfolds() {

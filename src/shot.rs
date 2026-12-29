@@ -1689,7 +1689,7 @@ pub fn run() {
                 let idle = || { let t = Instant::now(); while !dav::state().busy.is_empty() && t.elapsed().as_secs() < 30 { pump(50); } pump(300); };
                 with(|a| { a.open_prefs(); a.in_prefs(|a| a.setting(popup::Act::Tab(10))); });
                 for (k, t) in [(dav::URL, v), (dav::USER, "u"), (dav::PASS, "p")] {
-                    with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(k.into())); a.edit(|s| *s = t.into()); a.commit(); }));
+                    with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(k.into())); a.edit(input::Edit::Replace(t)); a.commit(); }));
                 }
                 say(format!("存下来的: {}", std::fs::read_to_string(out.join("webdav.ini")).unwrap_or_default().replace("\r", "").replace('\n', " ")));
                 with(|a| { a.cfg.icon = 61.0; a.run(popup::Act::Dav(0)); });
@@ -1972,7 +1972,7 @@ pub fn run() {
                 to(300.0, 60.0); run("移开"); same("移开");
             }
             "tab" => { with(|a| if a.prefs.is_none() { a.open_prefs(); }); with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
-            "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(|s| *s = v.into()); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }
+            "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(input::Edit::Replace(v)); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }
             // 拖设置窗口：pull:边,横,竖（边 0 是标题栏）。鼠标不动，改起点来模拟
             "pull" => {
                 let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();

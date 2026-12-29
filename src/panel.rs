@@ -577,16 +577,10 @@ impl App {
                     g.fill(q, 9.0, g.track());
                     let lead = if e.icon != 0 { g.glyph(e.icon, R::new(q.x + 8.0, q.y, 18.0, q.h), 13.0, fg2); 22.0 } else { 0.0 };
                     let tx = q.x + 10.0 + lead;
-                    let tw = g.width(&p.query, 12.5, false);
-                    let room = (q.w - 22.0 - lead).max(20.0);
-                    // 太长时显示末尾
-                    let mut t = &p.query[..];
-                    if tw > room { for (k, _) in p.query.char_indices() { t = &p.query[k..]; if g.width(t, 12.5, false) <= room { break; } } }
-                    if p.sel_all && !t.is_empty() { g.fill(R::new(tx - 2.0, q.y + 5.0, tw.min(room) + 4.0, 20.0), 4.0, rgba(0x0A84FF, 0.28)); }
-                    if t.is_empty() { g.text(&e.text, R::new(tx + 2.0, q.y, room, q.h), 12.5, false, Al::L, fg2); }
-                    g.text(t, R::new(tx, q.y, room + 4.0, q.h), 12.5, false, Al::L, fg);
-                    let cx = tx + if t.is_empty() { 0.0 } else { tw.min(room) + 1.0 };
-                    g.fill(R::new(cx, q.y + 7.0, 1.5, 16.0), 0.0, g.accent);
+                    let area = R::new(tx, q.y, (q.w - 22.0 - lead).max(20.0), q.h);
+                    if p.query.is_empty() { g.text(&e.text, area, 12.5, false, Al::L, fg2); }
+                    let cx = p.cursor.draw(g, &p.query, area, 12.5, p.sel_all, true);
+                    inside(hits, q, Act::InputFocus);
                     self.caret.set((cx, q.y + 6.0));
                 }
                 Tag::Line => g.fill(R::new(r.x, r.y + 4.0, r.w, 1.0), 0.0, g.line()),

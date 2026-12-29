@@ -48,10 +48,16 @@ pub static CUT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync
 /// 常规 UI 字号上限：不超过此字号增强灰度对比度（常规字用 NATURAL 纵向贴像素，粗体用 NATURAL_SYMMETRIC 保持首字母与小写粗细均匀）
 const CRISP_MAX: f32 = 18.0;
 
-/// 显卡上的画布：画好后读回内存，再照旧交给分层窗口。所有窗口轮流用同一张，不够大就换大的，大的闲久了再缩回去（见 slim）。
-/// 读回用的那张另外记大小：直接上屏的窗口用不着它，往往大的正是这些窗口
+/// 分层窗口共用绘制和读回画布，不够大就扩容，闲置后缩小（见 slim）。
+/// 直接上屏的窗口画进交换链保留的纹理，两张公共画布都不占。
 struct Gpu { dev: ID3D11Device, ctx: ID3D11DeviceContext, dc: ID2D1DeviceContext, pad: RefCell<Option<Pad>>, back: RefCell<Option<ID3D11Texture2D>>, room: std::cell::Cell<Room>, back_room: std::cell::Cell<Room>, grew: std::cell::Cell<bool> }
 struct Pad { tex: ID3D11Texture2D, bmp: ID2D1Bitmap1 }
+
+/// 公共画布和交换链保留的完整画面都能直接作为 D2D 的绘制目标。
+pub(crate) unsafe fn target_bitmap(dc: &ID2D1DeviceContext, tex: &ID3D11Texture2D) -> Result<ID2D1Bitmap1> {
+    let q = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, colorContext: std::mem::ManuallyDrop::new(None) };
+    dc.CreateBitmapFromDxgiSurface(&tex.cast::<IDXGISurface>()?, Some(&q))
+}
 
 /// 画布的大小：at 是现在的（刚放掉的话是下次要建的），peak 是上次查看以来用到的最宽、最高
 #[derive(Clone, Copy, Default)]
@@ -110,8 +116,7 @@ impl Gpu {
         if grow || p.is_none() {
             *p = None;
             let tex = self.tex(Self::desc(room.at))?;
-            let q = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, colorContext: std::mem::ManuallyDrop::new(None) };
-            let bmp = self.dc.CreateBitmapFromDxgiSurface(&tex.cast::<IDXGISurface>()?, Some(&q))?;
+            let bmp = target_bitmap(&self.dc, &tex)?;
             *p = Some(Pad { tex, bmp });
         }
         Ok(std::cell::RefMut::map(p, |p| p.as_mut().unwrap()))
@@ -1614,7 +1619,7 @@ impl Surface {
             let all = RECT { left: 0, top: 0, right: self.w, bottom: self.h };
             // 直接上屏的窗口手里没有上一帧（刚建好、换了大小或显卡）：整个画
             let part = part.filter(|_| self.swap.borrow().as_ref().is_none_or(|s| g.gpu.as_ref().is_some_and(|u| s.ready(&u.dev, self.w, self.h))));
-            // 只画一块时，画布也只绑这一块：绑定和收尾都要把绑住的像素整个过一遍，绑整窗的话画得再少也省不下来
+            // 局部重画对齐到像素边界，直接上屏时原地裁剪，其他窗口只读回这一块。
             let (px, part) = match part {
                 Some(r) => {
                     let Some((px, aligned)) = align_part_rect(r, self.w, self.h, s) else { return false };
@@ -1628,16 +1633,27 @@ impl Surface {
             };
             #[cfg(feature = "shot")] let lap = std::time::Instant::now();
             let (pw, ph) = ((px.right - px.left) as u32, (px.bottom - px.top) as u32);
-            let pad = match (&g.gpu, &g.soft) {
-                (Some(u), _) => { let Ok(p) = u.pad(pw, ph) else { return false }; u.dc.SetTarget(&p.bmp); Some((u, p)) }
-                (_, Some(d)) => { if d.BindDC(self.dc, &px).is_err() { return false; } None }
-                _ => return false,
+            // 直接上屏已有完整画面，在原处裁剪重画。分层窗口才借公共画布，从左上角读回。
+            let pad = if let Some(u) = &g.gpu {
+                if let Some(s) = self.swap.borrow_mut().as_mut() {
+                    if let Err(e) = s.bind(&u.dev, &u.dc, self.w, self.h) { g.lost(&e); return false; }
+                    None
+                } else {
+                    let Ok(p) = u.pad(pw, ph) else { return false };
+                    u.dc.SetTarget(&p.bmp);
+                    Some(p)
+                }
+            } else {
+                let Some(d) = &g.soft else { return false };
+                if d.BindDC(self.dc, &px).is_err() { return false; }
+                None
             };
             g.rt.SetDpi(96.0 * self.scale, 96.0 * self.scale);
             g.rt.BeginDraw();
-            g.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: -px.left as f32 / s, M32: -px.top as f32 / s });
+            let (dx, dy) = if g.gpu.is_some() && pad.is_none() { (0.0, 0.0) } else { (-px.left as f32 / s, -px.top as f32 / s) };
+            g.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: dx, M32: dy });
             // 显卡上的画布比窗口大，整窗重画时也要圈住
-            let ring = part.or(pad.is_some().then(|| R::new(0.0, 0.0, self.w as f32 / s, self.h as f32 / s)));
+            let ring = part.or(g.gpu.is_some().then(|| R::new(0.0, 0.0, self.w as f32 / s, self.h as f32 / s)));
             if ring.is_some() { g.clip(ring); }
             g.rt.Clear(Some(&rgba(0, 0.0)));
             #[cfg(feature = "shot")] let lap = { g.flush(); crate::shot::lap(7, lap) };
@@ -1647,18 +1663,18 @@ impl Surface {
             if ring.is_some() { g.clip(None); }
             #[cfg(feature = "shot")] let lap = { g.flush(); crate::shot::lap(1, lap) };
             let done = g.rt.EndDraw(None, None);
-            if let Some((u, p)) = pad {
+            if let Some(u) = &g.gpu {
                 u.dc.SetTarget(None);
                 if let Err(e) = &done { g.lost(e); return false; }
-                let shown = self.swap.borrow_mut().as_mut().map(|s| s.present(&u.dev, &u.ctx, &p.tex, px, self.w, self.h));
-                if let Some(r) = shown {
+                let Some(p) = pad else {
+                    let r = self.swap.borrow().as_ref().ok_or_else(windows::core::Error::empty).and_then(|s| s.present(&u.ctx));
                     if let Err(e) = &r { g.lost(e); return false; }
                     self.follow_swap(alpha);
                     if let Some(a) = self.acrylic.as_ref().filter(|a| a.lifted.get()) { a.clear(); }
                     #[cfg(feature = "shot")] { crate::shot::lap(3, lap); crate::shot::count(4); }
                     if reveal && !self.shown.get() { self.show(true); }
                     return true;
-                }
+                };
                 // 读回这一块，写进窗口的位图
                 let back = match u.back(pw, ph) { Ok(b) => b, Err(e) => { g.lost(&e); return false; } };
                 u.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &p.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: pw, bottom: ph, back: 1 }));
@@ -1955,6 +1971,65 @@ fn follow_after(prev: Result<Option<HWND>>, is_top: impl Fn(HWND) -> bool) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 单独运行，区分画布扩容、首次 Present、销毁交换链和驱动设备的成本。
+    /// cargo test gpu_panel_lifetime -- --ignored --nocapture --test-threads=1
+    #[test]
+    #[ignore = "需要硬件显卡和窗口站，创建隐藏窗口"]
+    fn gpu_panel_lifetime() {
+        use windows::Win32::System::{ProcessStatus::*, Threading::*};
+        unsafe {
+            let sample = |phase: &str| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+                let mut n = 0;
+                GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).unwrap();
+                GetProcessHandleCount(GetCurrentProcess(), &mut n).unwrap();
+                println!("{phase} handles={n} private={:.2} MiB", m.PrivateUsage as f64 / 1048576.0);
+            };
+            let g = Gfx::new(RENDER_GPU).unwrap();
+            assert_eq!(g.kind, RENDER_GPU);
+            let u = g.gpu.as_ref().unwrap();
+            drop(u.pad(2560, 64).unwrap());
+            sample("bar");
+            let (w, h) = (1600, 1100);
+            for i in 1..=10 {
+                let mut s = Surface::plain(&g, w!("STATIC"), 1.25).unwrap();
+                assert!(s.direct());
+                s.place(0, 0, w, h);
+                if i == 1 { sample("composition"); }
+                let full = R::new(0.0, 0.0, 1280.0, 880.0);
+                assert!(s.draw_hidden(&g, 255, |g| g.fill(full, 0.0, rgba(0xff0000, 1.0))));
+                if i == 1 { sample("present"); }
+                let patch = R::new(40.0, 80.0, 20.0, 40.0);
+                assert!(s.draw_then_ex(&g, 255, Some(patch), false, |g| g.fill(full, 0.0, rgba(0x00ff00, 1.0)), |_, _, _| {}));
+                if i == 10 {
+                    let mut pixels = vec![0; (w*h*4) as usize];
+                    s.swap.borrow().as_ref().unwrap().read(&mut pixels);
+                    let at = |x: i32, y: i32| &pixels[((y*w+x)*4) as usize..][..4];
+                    assert_eq!(at(51,101), [0,255,0,255]);
+                    assert_eq!(at(49,101), [0,0,255,255]);
+                    assert_eq!(at(74,150), [0,0,255,255]);
+                    // 改大小后的第一帧即使只请求了局部重画，也必须把新纹理填满。
+                    s.place(0, 0, 800, 550);
+                    assert!(s.draw_then_ex(&g, 255, Some(patch), false, |g| g.fill(full, 0.0, rgba(0x0000ff, 1.0)), |_, _, _| {}));
+                    let mut resized = vec![0; 800*550*4];
+                    s.swap.borrow().as_ref().unwrap().read(&mut resized);
+                    assert_eq!(resized[resized.len()-4..], [255,0,0,255]);
+                }
+                drop(s);
+                u.ctx.Flush();
+                if matches!(i, 1 | 2 | 5 | 10) { sample(&format!("closed-{i}")); }
+            }
+            assert_eq!(u.room.get().at, (2560, 256), "直接上屏不能撑大公共画布");
+            u.slim();
+            drop(u.pad(2560, 64).unwrap());
+            u.slim();
+            relax(&u.dev);
+            sample("slim");
+            drop(g);
+            sample("device-dropped");
+        }
+    }
     #[test]
     fn canvas_slims_to_recent_size() {
         let mut r = Room::default();
