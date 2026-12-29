@@ -186,6 +186,8 @@ impl Appearance {
 
 pub struct Layer {
     appearance: Appearance,
+    /// 上次整组定位中途失败时的原始次序，只跟随这次显示的窗口。
+    retry_rank: std::cell::Cell<Option<usize>>,
     /// 放在哪块屏，空的是主位；见 view::tag
     screen: String,
     last_spot: Option<Spot>,
@@ -267,6 +269,7 @@ impl Layer {
     /// 命中缓存和重新绘制的首帧，都要接回光标并避让已打开的弹层。
     fn on_shown(&self, was_shown: bool, top: &mut Vec<Obstruction>) {
         if was_shown || !self.surf.shown.get() { return; }
+        self.retry_rank.set(None);
         if !self.deep { top.push(Obstruction::new(&self.surf)); }
         if self.cursor != 0 { sync_surf_cursor(self.surf.hwnd, self.cursor); }
     }
@@ -288,6 +291,7 @@ impl Layer {
     fn renew(&mut self, g: &Gfx, scale: f32) -> bool {
         if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) {
             revoke_surf_cursor(self.surf.hwnd);
+            self.retry_rank.set(None);
             (self.over, self.down) = (false, false);
             (self.surf, self.dirty, self.reel, self.stale) = (s, true, Reel::default(), false);
             return true;
@@ -312,7 +316,7 @@ impl Layer {
     }
     fn new(g: &Gfx, plug: &str, name: &str, scale: f32, (hit, deep, glass): (bool, bool, Option<f32>)) -> Option<Layer> {
         let now = Instant::now();
-        Some(Layer { appearance: Appearance::default(), screen: String::new(), last_spot: None, cursor: 0, stale: false, reel: Reel::default(), plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None, hid: None })
+        Some(Layer { retry_rank: Default::default(), appearance: Appearance::default(), screen: String::new(), last_spot: None, cursor: 0, stale: false, reel: Reel::default(), plug: plug.into(), name: name.into(), surf: Self::window(g, scale, hit, deep, glass.is_some())?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit, deep, glass, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now, grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None, hid: None })
     }
 }
 
@@ -795,19 +799,26 @@ impl App {
         }
     }
     /// 按插件整组避让临时系统界面，通过的图层按全局 Z 序共用一条提顶链。
-    fn raise_top_plugin_groups(&self, mut hit_plugs: Vec<&str>, out: &mut Vec<crate::app::Obstruction>) {
+    fn raise_top_plugin_groups<'a>(&'a self, mut hit_plugs: Vec<&'a str>, out: &mut Vec<crate::app::Obstruction>) {
+        let retry = |l: &&Layer| l.retry_rank.get().is_some() && self.visible_top_layer(l);
+        for l in self.layers.iter().filter(retry) {
+            if !hit_plugs.contains(&l.plug.as_str()) { hit_plugs.push(&l.plug); }
+        }
         retain_unblocked_plugs(&mut hit_plugs, |plug| {
             self.layers.iter().any(|l| l.plug == plug && self.visible_top_layer(l) && l.surf.blocked_by_transient())
         });
+        // 上次一起移动的插件必须一起重试，不能让其中一部分先丢掉基准。
+        if self.layers.iter().filter(retry).any(|l| !hit_plugs.contains(&l.plug.as_str())) {
+            hit_plugs.retain(|p| !self.layers.iter().filter(retry).any(|l| l.plug == *p));
+        }
         if hit_plugs.is_empty() { return; }
         let ranks = win_z_ranks();
         let visible = self.layers.iter().enumerate()
             .filter(|(_, l)| self.visible_top_layer(l))
             .map(|(i, l)| (i, l.plug.as_str(), l.surf.hwnd.0 as isize));
         let order = plugin_layer_order(&hit_plugs, visible, &ranks);
-        let group: Vec<_> = order.iter().map(|&(_, i)| &self.layers[i].surf).collect();
         let chrome: Vec<_> = self.chrome_surfaces().collect();
-        repair_group(&group, &chrome, &ranks, |h| self.above_layers(h), crate::tray::raise_bar, out);
+        repair_layers(&self.layers, order, &chrome, &ranks, |h| self.above_layers(h), out);
     }
     /// 保持非桌面插件图层（如桌面宠物）位于刚提顶的顶栏/Dock 之上
     pub(crate) fn raise_top_layers(&self, chrome: &crate::gfx::Surface, raised: &mut Vec<crate::app::Obstruction>) {
@@ -830,7 +841,7 @@ impl App {
         let mut hit_plugs: Vec<&str> = Vec::new();
         for l in &self.layers {
             if !self.visible_top_layer(l) || hit_plugs.contains(&l.plug.as_str()) { continue; }
-            let covered = l.surf.lost_topmost() || layer_covered(&l.surf, |h| self.chrome_surfaces().any(|s| s.contains_hwnd(h)));
+            let covered = l.retry_rank.get().is_some() || l.surf.lost_topmost() || layer_covered(&l.surf, |h| self.chrome_surfaces().any(|s| s.contains_hwnd(h)));
             if covered { hit_plugs.push(&l.plug); }
         }
         if hit_plugs.is_empty() { return; }
@@ -1143,19 +1154,37 @@ pub(crate) fn below_ceiling(first: HWND, mut next: impl FnMut(HWND) -> Option<HW
     None
 }
 
+#[derive(PartialEq)]
+enum GroupRepair { Deferred, Partial, Ordered }
+
+fn repair_layers(layers: &[Layer], mut order: Vec<(usize, usize)>, chrome: &[&Surface],
+    ranks: &std::collections::HashMap<isize, usize>, protected: impl Fn(HWND) -> bool, out: &mut Vec<Obstruction>) {
+    // 实时 Z 序可能已在上次失败时翻转。只在待重试成员占据的位置间还原原序，新成员保持实时位置。
+    let mut retry: Vec<_> = order.iter().filter_map(|&(_, i)| layers[i].retry_rank.get().map(|pos| (pos, i))).collect();
+    retry.sort_unstable();
+    let slots = order.iter_mut().filter(|(_, i)| layers[*i].retry_rank.get().is_some());
+    for ((_, slot), (_, i)) in slots.zip(retry) { *slot = i; }
+    let group: Vec<_> = order.iter().map(|&(_, i)| &layers[i].surf).collect();
+    let result = repair_group(&group, chrome, ranks, protected, crate::tray::raise_bar, out);
+    if result == GroupRepair::Deferred { return; }
+    for (pos, i) in order {
+        layers[i].retry_rank.set((result == GroupRepair::Partial).then_some(pos));
+    }
+}
+
 /// 桌宠下一帧就可能飞到菜单上。自家弹层一律留在前面，外部置顶窗只在相交时避让。
 fn repair_group(group: &[&Surface], chrome: &[&Surface], ranks: &std::collections::HashMap<isize, usize>,
-    protected: impl Fn(HWND) -> bool, mut bar_moved: impl FnMut(HWND), out: &mut Vec<Obstruction>) {
-    let Some(first) = group.first() else { return };
+    protected: impl Fn(HWND) -> bool, mut bar_moved: impl FnMut(HWND), out: &mut Vec<Obstruction>) -> GroupRepair {
+    let Some(first) = group.first() else { return GroupRepair::Deferred };
     let rank = |h: HWND| ranks.get(&(h.0 as isize)).copied();
     let last = |s: &Surface| s.under_hwnd().unwrap_or(s.hwnd);
     let mut ceiling = None;
     let mut sunk = false;
     let mut bars: Vec<(usize, &Surface)> = Vec::new();
     for s in group {
-        if rank(s.hwnd).is_none() { return; }
+        if rank(s.hwnd).is_none() { return GroupRepair::Deferred; }
         let status = s.coverage(s.bounds(), |h, _| crate::taskbar::pid_of(h) != std::process::id() && crate::app::sunk_occluder(h));
-        if status == Coverage::SkipRaise { return; }
+        if status == Coverage::SkipRaise { return GroupRepair::Deferred; }
         sunk |= s.lost_topmost() || status == Coverage::Covered;
     }
     for (&id, &pos) in ranks {
@@ -1175,7 +1204,9 @@ fn repair_group(group: &[&Surface], chrome: &[&Surface], ranks: &std::collection
     }
     bars.sort_by_key(|x| x.0);
     let mut tail = last(group.last().unwrap());
-    let mut limit = rank(tail).unwrap_or(usize::MAX);
+    // 上界已消失时保持首层当前位置，把后续成员接回它后面。原来夹在中间的栏也要让到组尾。
+    let reversed = group.windows(2).any(|p| rank(p[0].hwnd) > rank(p[1].hwnd));
+    let mut limit = rank(if reversed { last(first) } else { tail }).unwrap_or(usize::MAX);
     if let Some((floor, ceil)) = ceiling {
         let anchor = below_ceiling(ceil, |h| unsafe { GetWindow(h, GW_HWNDNEXT) }.ok().filter(|w| on_top(*w)), |h| {
             // 插槽会异步跟随宿主栏，不能把它当成独立的固定前驱。
@@ -1184,28 +1215,29 @@ fn repair_group(group: &[&Surface], chrome: &[&Surface], ranks: &std::collection
             if rank(a)? < floor || !crate::zorder::safe_anchor(a, true) { return None; }
             first.raise_behind(a).then_some(a)
         });
-        let Some(a) = anchor else { return };
+        let Some(a) = anchor else { return GroupRepair::Deferred };
         limit = rank(a).unwrap();
     } else if sunk {
-        if !first.raise_checked() { return; }
+        if !first.raise_checked() { return GroupRepair::Deferred; }
         limit = 0;
     }
     // 只是常驻栏挡住时让栏退一步，避免把插件提到远处的画中画前面。
-    if ceiling.is_some() || sunk {
+    if ceiling.is_some() || sunk || reversed {
         tail = last(first);
         for s in &group[1..] {
-            if !s.raise_behind(tail) { return; }
+            if !s.raise_behind(tail) { return GroupRepair::Partial; }
             tail = last(s);
         }
     }
     for (_, bar) in bars.into_iter().filter(|(pos, _)| *pos <= limit) {
-        if bar.blocked_by_transient() || !bar.raise_behind(tail) { return; }
+        if bar.blocked_by_transient() || !bar.raise_behind(tail) { return GroupRepair::Ordered; }
         tail = last(bar);
         bar_moved(bar.hwnd);
     }
     for s in group {
         if !out.iter().any(|o| o.hwnd == s.hwnd) { out.push(Obstruction::new(s)); }
     }
+    GroupRepair::Ordered
 }
 
 /// 过滤掉组内存在被瞬态系统界面阻断的插件，避免同插件部分提顶永久打乱 Z 序
@@ -1347,6 +1379,39 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_group_repair_retries_in_original_order() {
+        let _lock = crate::fx::z_test_lock();
+        for keep_ceiling in [true, false] {
+            let ceiling = surface(-28500, false);
+            let bar = surface(-28500, true);
+            let mut layers = [test_layer(), test_layer()];
+            layers[1].surf = surface(-28500, true);
+            layers[0].surf = surface(-28500, true);
+            let (a, b) = (&layers[0].surf, &layers[1].surf);
+            let (glass_a, glass_b) = (a.under_hwnd().unwrap(), b.under_hwnd().unwrap());
+            let attempt = |protect: bool| {
+                let ranks = win_z_ranks();
+                let visible = layers.iter().enumerate().map(|(i, l)| (i, l.plug.as_str(), l.surf.hwnd.0 as isize));
+                let order = plugin_layer_order(&[layers[0].plug.as_str()], visible, &ranks);
+                let mut out = vec![];
+                repair_layers(&layers, order, &[&bar], &ranks, |h| protect && h == ceiling.hwnd, &mut out);
+                out
+            };
+            ordered(&[a.hwnd, glass_a, b.hwnd, glass_b, ceiling.hwnd]);
+            // A 能移到上界之后，但其玻璃正在淡出，不能作为 B 的安全前驱。
+            unsafe { SetPropW(glass_a, crate::fx::MARK, Some(HANDLE(1 as _))).unwrap(); }
+            assert!(attempt(true).is_empty());
+            ordered(&[b.hwnd, glass_b, bar.hwnd, ceiling.hwnd, a.hwnd, glass_a]);
+            assert!(layers.iter().all(|l| l.retry_rank.get().is_some()));
+            assert!(attempt(true).is_empty());
+            unsafe { RemovePropW(glass_a, crate::fx::MARK).unwrap(); }
+            assert_eq!(attempt(keep_ceiling).len(), 2);
+            ordered(&[ceiling.hwnd, a.hwnd, glass_a, b.hwnd, glass_b, bar.hwnd, bar.under_hwnd().unwrap()]);
+            assert!(layers.iter().all(|l| l.retry_rank.get().is_none()));
+        }
+    }
+
+    #[test]
     fn chrome_only_repair_does_not_jump_to_the_front() {
         let _lock = crate::fx::z_test_lock();
         let plugin = surface(-28500, true);
@@ -1460,6 +1525,7 @@ mod tests {
     }
     fn test_layer() -> Layer {
         Layer {
+            retry_rank: Default::default(),
             last_spot: None, cursor: 0,
             appearance: Appearance::default(), screen: String::new(), stale: false, surf: Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), reel: Reel::default(), plug: "a".into(), name: "p".into(), at: (0.0, 0.0), size: (300.0, 200.0),
             draw: canvas::parse("circle 1 1 1 fg"), hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: false, down: false, over: false, moved: Instant::now(), down_at: Instant::now(),
