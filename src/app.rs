@@ -1821,7 +1821,12 @@ impl App {
                 self.pending_launch = None;
             }
         }
+        // 收到关闭窗口事件时，暂停中的 QQ 音乐不一定会再发媒体事件。
+        let player_changed = changed && self.island.is_some() && media::get(|n| {
+            island::player_visible(&n.app, n.playing, &self.wins) != island::player_visible(&n.app, n.playing, &w)
+        }).unwrap_or(false);
         self.wins = w;
+        if player_changed { self.island_update(); self.anim(); }
         if self.pending_wake.as_ref().is_some_and(|a| self.wins.iter().any(|w| w.key == a.key)) {
             self.pending_wake = None;
             self.untimer(T_DOCK_WAKE);

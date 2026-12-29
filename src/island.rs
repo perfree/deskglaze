@@ -339,6 +339,14 @@ pub(crate) fn same_app(app: &str, exe: &str, aumid: &str) -> bool {
     let base = |s: &str| s.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
     !app.is_empty() && (app.eq_ignore_ascii_case(aumid) || base(app) == base(exe))
 }
+
+/// QQ 音乐关闭主窗口后，后台进程仍会留下暂停的系统会话。最小化的窗口仍在 wins 里。
+pub(crate) fn player_visible(app: &str, playing: bool, wins: &[tasks::Win]) -> bool {
+    let qq = |name: &str| name.rsplit(['\\', '/']).next().is_some_and(|s| {
+        s.eq_ignore_ascii_case("Tencent.QQMusic") || s.eq_ignore_ascii_case("QQMusic.exe") || s.eq_ignore_ascii_case("QQMusic")
+    });
+    playing || !qq(app) || wins.iter().any(|w| qq(&w.exe) || qq(&w.aumid))
+}
 /// 不上岛的应用，存成「应用?显示名/应用?显示名」，这两个符号都不会出现在文件名里
 pub fn hush_list(s: &str) -> Vec<(&str, &str)> { s.split('/').filter_map(|x| x.split_once('?')).filter(|x| !x.0.is_empty()).collect() }
 /// 名单里没有就加上，有就去掉
@@ -356,7 +364,9 @@ impl App {
     /// 正在播放的内容能不能上岛：视频默认不上，主人还可以单独去掉某个应用
     pub fn isle_hears(&self) -> bool {
         let set = |k| self.cfg.val(plugin::ISLE_PREFS, k).unwrap_or("");
-        media::get(|n| (!n.video || set(plugin::ISLE_VIDEO) == "1") && !hush_list(set(plugin::ISLE_NOPLAY)).iter().any(|x| x.0.eq_ignore_ascii_case(&n.app))).unwrap_or(true)
+        media::get(|n| player_visible(&n.app, n.playing, &self.wins)
+            && (!n.video || set(plugin::ISLE_VIDEO) == "1")
+            && !hush_list(set(plugin::ISLE_NOPLAY)).iter().any(|x| x.0.eq_ignore_ascii_case(&n.app))).unwrap_or(true)
     }
     /// 岛上有正在播放的内容
     fn isle_plays(&self) -> bool { media::playing() && self.isle_hears() }
@@ -955,7 +965,13 @@ impl App {
         let s = &mut self.isle;
         let sec = std::time::Duration::from_secs_f32;
         match d {
-            Do::Media(k) => return self.run(Act::Media(k)),
+            Do::Media(k) => {
+                if let Some(pid) = media::get(media::Now::local_pid).flatten() {
+                    self.bg(move || { crate::ncm::command(pid, k); });
+                    return;
+                }
+                return self.run(Act::Media(k));
+            }
             // 已经有一个在走（暂停的也算）：先问，不直接换掉
             Do::Timer(n) if s.left().is_some_and(|l| l > 0.0) => {
                 (s.ask, s.page) = (Some(n), Some(A::Timer));
@@ -2018,8 +2034,9 @@ impl App {
         let hit = i.hits.iter().rfind(|h| h.0.has(m.0, m.1)).map(|h| h.1);
         match (b, hit) {
             // 点一下胶囊立即展开；中键播放 / 暂停
-            (0, None | Some(Do::Side(_))) if !i.open => {
-                if let Some(Do::Side(a)) = hit { self.isle.page = Some(a); }
+            (0, None | Some(Do::Side(_) | Do::Page(_))) if !i.open => {
+                // 圆点复用展开后的页签动作。收起时要同时展开，否则暂停的音乐仍会缩回圆点。
+                if let Some(Do::Side(a) | Do::Page(a)) = hit { (self.isle.page, self.isle.leaf) = (Some(a), 0); }
                 (i.open, i.flash) = (true, None);
                 self.island_update();
                 self.anim();
@@ -2276,6 +2293,19 @@ pub fn audit(a: &mut App) -> Vec<String> {
     a.isle_do(Do::Lead(A::Shelf));
     a.island.as_mut().unwrap().open = false;
     ck("固定主活动", a.stage().0 == A::Shelf);
+    // 收起时直接点击第一个任务圆点，应展开对应页面。
+    let multi = std::mem::replace(&mut a.cfg.isle_multi, false);
+    paint(a);
+    let dot = a.island.as_ref().unwrap().hits.iter().find(|h| h.1 == Do::Page(A::Job(0))).map(|h| h.0);
+    if let Some(q) = dot {
+        let (x, y) = (((q.x + q.w / 2.0) * a.scale) as i32, ((q.y + q.h / 2.0) * a.scale) as i32);
+        a.island_down(0, x, y);
+        a.island_up(0, x, y);
+    }
+    ck("单击圆点展开对应页面", snap(a).0 && a.stage().0 == A::Job(0) && a.isle.leaf == 0);
+    a.cfg.isle_multi = multi;
+    a.island.as_mut().unwrap().open = false;
+    a.isle.page = None;
     a.isle.shelf.clear();
     ck("它不在时照常排", a.stage().0 == A::Job(0));
     a.isle.lead = None;
@@ -2347,6 +2377,17 @@ mod tests {
 #[cfg(test)]
 mod hush_tests {
     use super::*;
+    #[test]
+    fn paused_qq_needs_a_window() {
+        let qq = tasks::Win { exe: r"C:\Apps\QQMusic.exe".into(), ..Default::default() };
+        let other = tasks::Win { exe: r"C:\Apps\cloudmusic.exe".into(), ..Default::default() };
+        for app in ["Tencent.QQMusic", "QQMusic.exe", "qqmusic"] {
+            assert!(player_visible(app, true, &[]));
+            assert!(!player_visible(app, false, std::slice::from_ref(&other)));
+            assert!(player_visible(app, false, std::slice::from_ref(&qq)));
+        }
+        assert!(player_visible("OtherMusic.exe", false, &[]));
+    }
     #[test]
     fn matches_players() {
         let qq = r"C:\Program Files\QQMusic\QQMusic.exe";
