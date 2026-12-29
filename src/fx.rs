@@ -79,7 +79,7 @@ enum Hurry { No, /** 有命令在等，尽快交出线程 */ Soon, /** 等不起
 
 static TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 /// 透明期间打在窗口上的标记
-const MARK: PCWSTR = w!("DeskGlaze.Fade");
+pub(crate) const MARK: PCWSTR = w!("DeskGlaze.Fade");
 /// 仅由临时预备路径关闭系统过渡时打的标记，方便退出或看门狗兜底恢复
 const QUIET: PCWSTR = w!("DeskGlaze.Quiet");
 

@@ -1132,7 +1132,7 @@ fn layer_covered(s: &Surface, chrome: impl Fn(HWND) -> bool) -> bool {
 }
 
 /// 高权限窗口可能不让我们排在它后面。只往下找，绝不从它上面绕过去。
-fn below_ceiling(first: HWND, mut next: impl FnMut(HWND) -> Option<HWND>, mut place: impl FnMut(HWND) -> Option<HWND>) -> Option<HWND> {
+pub(crate) fn below_ceiling(first: HWND, mut next: impl FnMut(HWND) -> Option<HWND>, mut place: impl FnMut(HWND) -> Option<HWND>) -> Option<HWND> {
     let mut cur = first;
     for _ in 0..2048 {
         if let Some(anchor) = place(cur) { return Some(anchor); }
@@ -1158,7 +1158,6 @@ fn repair_group(group: &[&Surface], chrome: &[&Surface], ranks: &std::collection
         if status == Coverage::SkipRaise { return; }
         sunk |= s.lost_topmost() || status == Coverage::Covered;
     }
-    let visible_top = |h: HWND| unsafe { on_top(h) && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && crate::tasks::cloaked(h) == 0 };
     for (&id, &pos) in ranks {
         let h = HWND(id as _);
         if !visible_top(h) || !protected(h) { continue; }
@@ -1280,6 +1279,38 @@ mod tests {
     }
 
     #[test]
+    fn residents_recover_between_external_topmost_and_raised_desktop() {
+        let _lock = crate::fx::z_test_lock();
+        let bar = surface(-28500, true);
+        let island = surface(-28500, true);
+        let beat = surface(-28500, false);
+        let desk = surface(-28500, false);
+        let distant = surface(-28100, false);
+        let lower = surface(-28500, false);
+        let upper = surface(-28500, false);
+        let desktop = |h| h == desk.hwnd;
+        let external = |h| [upper.hwnd, lower.hwnd, distant.hwnd, desk.hwnd].contains(&h);
+        let recover = |chain: &[&Surface]| raise_residents_with(chain, external, desktop);
+        assert_eq!(bar.coverage(bar.bounds(), |h, _| occludes_topmost(on_top(h), desktop(h))), Coverage::Covered);
+        assert!(recover(&[&bar]));
+        assert!(recover(&[&island, &beat]));
+        ordered(&[upper.hwnd, lower.hwnd, beat.hwnd, island.hwnd, island.under_hwnd().unwrap(),
+            bar.hwnd, bar.under_hwnd().unwrap(), distant.hwnd, desk.hwnd]);
+
+        // 上界暂不可用时向下找另一个安全前驱，不能绕到外部置顶窗口前面。
+        unsafe {
+            crate::zorder::pin_for_test(desk.hwnd);
+            crate::zorder::pin_for_test(distant.hwnd);
+            crate::zorder::pin_for_test(lower.hwnd);
+            crate::zorder::pin_for_test(upper.hwnd);
+            SetPropW(lower.hwnd, crate::fx::MARK, Some(HANDLE(1 as _))).unwrap();
+            assert!(recover(&[&bar]));
+            RemovePropW(lower.hwnd, crate::fx::MARK).unwrap();
+            ordered(&[upper.hwnd, lower.hwnd, distant.hwnd, bar.hwnd, bar.under_hwnd().unwrap(), desk.hwnd]);
+        }
+    }
+
+    #[test]
     fn denied_ceiling_only_searches_downward() {
         let (ceil, busy, bar, glass) = (HWND(1 as _), HWND(2 as _), HWND(3 as _), HWND(4 as _));
         let mut tried = Vec::new();
@@ -1303,7 +1334,7 @@ mod tests {
             let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
             SetWindowPos(plugin.hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, f).unwrap();
             assert!(plugin.lost_topmost() && on_top(glass));
-            let mark = windows::core::w!("DeskGlaze.Fade");
+            let mark = crate::fx::MARK;
             SetPropW(ceiling.hwnd, mark, Some(HANDLE(1 as _))).unwrap();
             assert!(!plugin.raise_behind(ceiling.hwnd));
             assert!(!on_top(plugin.hwnd) && !on_top(glass));

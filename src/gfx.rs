@@ -1036,6 +1036,9 @@ pub fn transient(class: &str) -> bool {
 
 /// 带着置顶标记
 pub(crate) fn on_top(h: HWND) -> bool { unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 } }
+pub(crate) fn visible_top(h: HWND) -> bool {
+    unsafe { on_top(h) && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && crate::tasks::cloaked(h) == 0 }
+}
 /// 从上往下第一个没置顶的窗口，和它前后各三个的类名，写日志用
 pub(crate) fn band_edge() -> String {
     let (mut v, mut edge, mut h) = (Vec::new(), None, unsafe { GetTopWindow(None) }.ok());

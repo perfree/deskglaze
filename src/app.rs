@@ -996,6 +996,29 @@ pub(crate) fn sunk_occluder(h: HWND) -> bool {
     occludes_topmost(crate::gfx::on_top(h), false) || is_desktop_window(h)
 }
 
+/// 常驻栏、岛和音柱按从底到顶的次序恢复，整组共用最低的相交外部置顶窗作为上界。
+pub(crate) fn raise_residents(chain: &[&Surface]) -> bool {
+    raise_residents_with(chain, |h| taskbar::pid_of(h) != std::process::id(), is_desktop_window)
+}
+
+pub(crate) fn raise_residents_with(chain: &[&Surface], external: impl Fn(HWND) -> bool, desktop: impl Fn(HWND) -> bool) -> bool {
+    let Some((first, rest)) = chain.split_first() else { return false };
+    if chain.iter().any(|s| s.blocked_by_transient()) { return false; }
+    let ceiling = tasks::top_windows().into_iter().rev().find(|&h| {
+        let mut r = RECT::default();
+        visible_top(h) && external(h) && !desktop(h) && unsafe { GetWindowRect(h, &mut r) }.is_ok()
+            && chain.iter().any(|s| overlaps(s.bounds(), r))
+    });
+    let Some(ceiling) = ceiling else { return chain.iter().all(|s| s.raise_checked()) };
+    // 没权限紧跟上界时只往下找，不能穿过桌面壳，也不能回退到绝对置顶。
+    let next = |h| unsafe { GetWindow(h, GW_HWNDNEXT) }.ok().filter(|&w| on_top(w) && !desktop(w));
+    let anchor = crate::layer::below_ceiling(ceiling, next, |h| {
+        if h == crate::tray::own() || chain.iter().any(|s| s.contains_hwnd(h)) { return None; }
+        first.raise_behind(h).then_some(h)
+    });
+    anchor.is_some_and(|h| rest.iter().all(|s| s.raise_behind(h)))
+}
+
 fn is_transparent_overlay(p: HWND) -> bool {
     let ex = unsafe { GetWindowLongW(p, GWL_EXSTYLE) as u32 };
     if ex & WS_EX_TRANSPARENT.0 != 0 { return true; }
@@ -2907,8 +2930,7 @@ impl App {
     }
 
     pub fn isle_top(&self) {
-        if self.home_full() || self.island_surfaces().any(Surface::blocked_by_transient) { return; }
-        for s in self.island_surfaces() { if !s.raise_checked() { break; } }
+        if !self.home_full() { raise_residents(&self.island_surfaces().collect::<Vec<_>>()); }
     }
 
     // at_view 只交换当前视图与 rest 中的一项。窗口 Z 序属于整个桌面，
@@ -2947,21 +2969,19 @@ impl App {
     fn raise_overlays(&self, affected: &[Obstruction], retry: bool) {
         if affected.is_empty() && (!retry || self.pending_overlays.borrow().is_empty()) { return; }
         let mut pass = OverlayPass { previous: self.pending_overlays.take(), pending: HashMap::new(), retry };
-        let mut recover = |mon, chain: &[&Surface]| {
+        let mut covered = |mon, chain: &[&Surface]| {
             let key = (mon, chain[0].hwnd.0 as isize);
             let sources = affected.iter().filter(|w| chain.iter().any(|s| w.affects(mon, s.bounds()))).map(|w| w.hwnd);
-            let raise = pass.should_raise(key, sources, |targets| {
+            pass.should_raise(key, sources, |targets| {
                 chain_coverage(chain.iter().map(|s| s.coverage(s.bounds(), |h, _| targets.contains(&h))))
-            });
-            if raise { for s in chain { s.raise(); } }
-            raise
+            })
         };
         let home_full = self.home_full();
         let home = self.at.and_then(|i| self.rest.get(i)).map_or(self.mon, |v| v.mon);
-        if let Some(s) = self.osd.as_ref().filter(|s| s.shown.get()) { recover(home, &[s]); }
+        if let Some(s) = self.osd.as_ref().filter(|s| s.shown.get() && covered(home, &[s])) { s.raise(); }
         if !home_full {
             let island: Vec<_> = self.island_surfaces().collect();
-            if !island.is_empty() { recover(home, &island); }
+            if !island.is_empty() && covered(home, &island) { raise_residents(&island); }
         }
         let roots = std::iter::once((self.mon, self.full, [&self.pop, &self.sub]))
             .chain(self.rest.iter().map(|v| (v.mon, v.full, [&v.pop, &v.sub])))
@@ -2971,7 +2991,8 @@ impl App {
             if !root.surf.shown.get() || !can_raise_panel(&root.kind, full) { continue; }
             let chain: Vec<_> = std::iter::successors(Some(root), |p| p.child.as_deref())
                 .filter(|p| p.surf.shown.get() && can_raise_panel(&p.kind, full)).map(|p| &p.surf).collect();
-            if recover(mon, &chain) {
+            if covered(mon, &chain) {
+                for s in chain { s.raise(); }
                 for p in std::iter::successors(Some(root), |p| p.child.as_deref()) {
                     if let Some(g) = &p.glance { g.follow(p.surf.under_hwnd().unwrap_or(p.surf.hwnd)); }
                 }
@@ -3042,7 +3063,7 @@ impl App {
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 { log(&format!("窗口次序乱了，重新置顶: {}", gfx::band_edge())); }
         for s in lost {
-            if s.raise_unless_transient() {
+            if raise_residents(&[s]) {
                 self.raise_view_chrome(s);
             }
         }
@@ -3081,8 +3102,9 @@ impl App {
         d.dirty = true;
         if crate::dock::live_cursor() {
             fx::warm();
-            if self.dock.surf.covered_by(self.dock_area(), |p| taskbar::pid_of(p) == std::process::id()) {
-                self.dock.surf.raise();
+            if self.dock.surf.covered_by(self.dock_area(), |p| taskbar::pid_of(p) == std::process::id())
+                && raise_residents(&[&self.dock.surf])
+            {
                 self.raise_view_chrome(&self.dock.surf);
             }
         }

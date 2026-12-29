@@ -1134,7 +1134,7 @@ impl App {
         self.dock.sweep.set(runs, from, s);
         if !self.dock.hidden() && live_cursor()
             && (self.dock.surf.lost_topmost() || self.dock.surf.coverage(self.dock_area(), |h, _| crate::app::sunk_occluder(h)) == crate::gfx::Coverage::Covered)
-            && self.dock.surf.raise_unless_transient()
+            && crate::app::raise_residents(&[&self.dock.surf])
         {
             self.raise_view_chrome(&self.dock.surf);
         }
