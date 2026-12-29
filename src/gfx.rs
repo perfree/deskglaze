@@ -993,6 +993,20 @@ unsafe fn glass_window(hi: HINSTANCE, band: Band) -> Result<HWND> {
 
 struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, /** 多张分离的玻璃卡片 */ cards: RefCell<Vec<(SpriteVisual, RectangleClip)>> }
 
+// 伴生窗 -> 应紧跟的前驱。用伴生窗作键，换预览时旧窗析构不会撤销新窗的登记。
+static COMPANIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<isize, isize>>> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn set_companion(back: HWND, front: Option<HWND>) {
+    let mut links = COMPANIONS.lock().unwrap();
+    let key = back.0 as isize;
+    if let Some(h) = front { links.insert(key, h.0 as isize); } else { links.remove(&key); }
+}
+
+fn followed_by_companion(front: HWND) -> bool {
+    let Ok(back) = (unsafe { GetWindow(front, GW_HWNDNEXT) }) else { return false };
+    COMPANIONS.lock().unwrap().get(&(back.0 as isize)) == Some(&(front.0 as isize))
+}
+
 /// 一块屏幕表面 = 内容分层窗口 + 可选的毛玻璃窗口
 pub struct Surface {
     pub hwnd: HWND,
@@ -1179,6 +1193,7 @@ impl Surface {
         let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
         let hwnd = unsafe { self.band.window(GetModuleHandleW(None).unwrap().into(), class, PCWSTR::null(), ex).unwrap() };
         self.acrylic = Some(Acrylic { hwnd, last: RefCell::new((vec![], 255)), lifted: Default::default() });
+        set_companion(hwnd, Some(self.hwnd));
         hwnd
     }
     /// 本应置顶却在 Win+D 等系统操作中被摘掉 WS_EX_TOPMOST
@@ -1301,6 +1316,8 @@ impl Surface {
         #[cfg(feature = "shot")]
         if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return false; }
         if self.band != Band::Top || self.contains_hwnd(anchor) { return false; }
+        // 在实际落锚前检查相邻关系，即使玻璃刚掉出置顶层也不能插到它前面。
+        if followed_by_companion(anchor) { return false; }
         let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         unsafe {
             let put = |z| SetWindowPos(self.hwnd, Some(z), 0, 0, 0, 0, f).is_ok();
@@ -1452,7 +1469,9 @@ impl Surface {
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, band, #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
+            let s = Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, band, #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) };
+            if let Some(back) = s.under() { set_companion(back, Some(hwnd)); }
+            Ok(s)
         }
     }
 
@@ -1630,6 +1649,7 @@ impl Surface {
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
                 shown: std::cell::Cell::new(true), fx: self.fx.clone(), base: self.base.clone(),
             };
+            if let Some(back) = g.under() { set_companion(back, Some(hwnd)); }
             if !g.follow_swap(255) { let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(g.dc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA); }
             #[cfg(feature = "shot")]
             if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return Some(g); }
@@ -1774,12 +1794,31 @@ impl Surface {
 
     /// 很小又每帧都变的图层：直接写像素（预乘 BGRA），不经过显卡再读回来，快几十倍
     pub fn poke(&self, f: impl FnOnce(&mut [u8], i32, i32)) {
-        if !self.bits(|px, (w, h)| { px.fill(0); f(px, w, h); }) { return; }
+        if self.upload_pixels(f) && !self.shown.get() { self.show(true); }
+    }
+    fn upload_pixels(&self, f: impl FnOnce(&mut [u8], i32, i32)) -> bool {
+        if !self.bits(|px, (w, h)| { px.fill(0); f(px, w, h); }) { return false; }
         unsafe {
             let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: self.x, y: self.y }), Some(&SIZE { cx: self.w, cy: self.h }), Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA);
+            UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: self.x, y: self.y }), Some(&SIZE { cx: self.w, cy: self.h }), Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA).is_ok()
         }
-        if !self.shown.get() { self.show(true); }
+    }
+    /// 无玻璃的音柱先参与遮挡检查和整组定位，排好才在原位显示。后续帧只更新像素。
+    pub(crate) fn poke_ordered(&self, f: impl FnOnce(&mut [u8], i32, i32), order: impl FnOnce() -> bool) -> bool {
+        debug_assert!(self.under().is_none());
+        if !self.upload_pixels(f) { return false; }
+        if self.shown.replace(true) { return true; }
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return true; }
+        let visible = order() && self.show_content();
+        self.shown.set(visible);
+        visible
+    }
+    fn show_content(&self) -> bool {
+        unsafe {
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_SHOWWINDOW;
+            SetWindowPos(self.hwnd, None, 0, 0, 0, 0, f).is_ok()
+        }
     }
 
     pub fn show(&self, on: bool) {
@@ -1797,7 +1836,7 @@ impl Surface {
                 return;
             }
             // 内容先在原层级显示，玻璃在同一次定位中紧跟内容并显示，首帧就不会采到面板本身。
-            let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, f | SWP_NOZORDER | SWP_SHOWWINDOW);
+            self.show_content();
             if let Some(g) = self.under() {
                 let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f | SWP_SHOWWINDOW);
             }
@@ -1881,6 +1920,7 @@ impl Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        if let Some(back) = self.under() { set_companion(back, None); }
         unsafe {
             let _ = DestroyWindow(self.hwnd);
             if let Some(g) = &self.glass { let _ = DestroyWindow(g.hwnd); }
@@ -2364,6 +2404,31 @@ mod tests {
         assert!(!s.repair_under());
         s.show(false);
         assert!(!s.repair_under());
+    }
+
+    #[test]
+    fn glass_follows_the_fade_window_until_it_is_dropped() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let hi = GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: crate::GLASS_CLASS, ..Default::default() });
+            let mut s = Surface::bare(w!("Static"), false, 1.0).unwrap();
+            let back = s.test_under();
+            s.place(-28500, -28500, 24, 24);
+            for h in [back, s.hwnd] {
+                SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA).unwrap();
+                SetWindowPos(h, None, s.x, s.y, s.w, s.h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW).unwrap();
+                crate::zorder::pin_for_test(h);
+            }
+            s.shown.set(true);
+            assert!(followed_by_companion(s.hwnd));
+            let ghost = s.ghost().unwrap();
+            drop(s);
+            assert!(followed_by_companion(ghost.hwnd));
+            drop(ghost);
+            assert!(!COMPANIONS.lock().unwrap().contains_key(&(back.0 as isize)));
+        }
     }
 
     #[test]

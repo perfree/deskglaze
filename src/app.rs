@@ -1003,7 +1003,7 @@ pub(crate) fn raise_residents(chain: &[&Surface]) -> bool {
 }
 
 pub(crate) fn raise_residents_with(chain: &[&Surface], external: impl Fn(HWND) -> bool, desktop: impl Fn(HWND) -> bool) -> bool {
-    let Some((first, rest)) = chain.split_first() else { return false };
+    let Some((top, lower)) = chain.split_last() else { return false };
     if chain.iter().any(|s| s.blocked_by_transient()) { return false; }
     let ceiling = tasks::top_windows().into_iter().rev().find(|&h| {
         let mut r = RECT::default();
@@ -1013,11 +1013,18 @@ pub(crate) fn raise_residents_with(chain: &[&Surface], external: impl Fn(HWND) -
     let Some(ceiling) = ceiling else { return chain.iter().all(|s| s.raise_checked()) };
     // 没权限紧跟上界时只往下找，不能穿过桌面壳，也不能回退到绝对置顶。
     let next = |h| unsafe { GetWindow(h, GW_HWNDNEXT) }.ok().filter(|&w| on_top(w) && !desktop(w));
+    // 先排音柱。上界不可用时可暂借仍在置顶层的岛（含玻璃），再把岛接回音柱后面。
     let anchor = crate::layer::below_ceiling(ceiling, next, |h| {
-        if h == crate::tray::own() || chain.iter().any(|s| s.contains_hwnd(h)) { return None; }
-        first.raise_behind(h).then_some(h)
+        if h == crate::tray::own() || top.contains_hwnd(h) { return None; }
+        top.raise_behind(h).then_some(h)
     });
-    anchor.is_some_and(|h| rest.iter().all(|s| s.raise_behind(h)))
+    if anchor.is_none() { return false; }
+    let mut tail = top.under_hwnd().unwrap_or(top.hwnd);
+    for s in lower.iter().rev() {
+        if !s.raise_behind(tail) { return false; }
+        tail = s.under_hwnd().unwrap_or(s.hwnd);
+    }
+    true
 }
 
 fn is_transparent_overlay(p: HWND) -> bool {
@@ -1487,25 +1494,24 @@ impl App {
             // 顶栏滑走时立即隐藏悬浮音柱，避免停在半空
             self.eq_off();
         }
+        let full = self.home_full();
         let Some(i) = &mut self.island else { self.eq2 = None; return };
         let vol = i.beat_c;
-        let at = i.eq.filter(|_| self.beating && i.surf.shown.get() && !i.moving());
-        let was = std::mem::replace(&mut i.live, at.is_some());
-        let (x, y) = (i.surf.x, i.surf.y);
-        match at {
-            Some(r) => {
-                if self.eq2.is_none() { self.eq2 = Surface::bare(SURF_CLASS, false, s).ok().inspect(|s| s.pass()); }
-                if let Some(q) = &mut self.eq2 {
-                    q.place(x + (r.x * s) as i32 - 1, y + (r.y * s) as i32, (r.w * s).ceil() as i32 + 3, ((r.h * s).ceil() as i32 + 1).max(tall));
-                    let fx = |v: f32| v - v.floor();
-                    q.poke(|px, w, h| crate::island::bars_px(px, (w, h), R::new(1.0 + fx(r.x * s), fx(r.y * s), r.w * s, r.h * s), s, &level, vol));
-                    if !was { q.raise_unless_transient(); }
-                }
-                // 小图层已经画好，岛上那份擦掉
-                if !was { self.island_draw(); }
+        let mut live = false;
+        if let Some(r) = i.eq.filter(|_| !full && self.beating && i.surf.shown.get() && !i.moving()) {
+            if self.eq2.is_none() { self.eq2 = Surface::bare(SURF_CLASS, false, s).ok().inspect(|s| s.pass()); }
+            if let Some(q) = &mut self.eq2 {
+                if !i.live && q.shown.get() { q.show(false); }
+                q.place(i.surf.x + (r.x * s) as i32 - 1, i.surf.y + (r.y * s) as i32, (r.w * s).ceil() as i32 + 3, ((r.h * s).ceil() as i32 + 1).max(tall));
+                let fx = |v: f32| v - v.floor();
+                live = q.poke_ordered(
+                    |px, w, h| crate::island::bars_px(px, (w, h), R::new(1.0 + fx(r.x * s), fx(r.y * s), r.w * s, r.h * s), s, &level, vol),
+                    || raise_residents(&[&i.surf, q]));
             }
-            None => { if was { self.island_draw(); } if let Some(q) = self.eq2.as_ref().filter(|q| q.shown.get()) { q.show(false); } }
         }
+        // 菜单等暂时挡住定位时，保留岛上那份音柱，下一帧再试。
+        if std::mem::replace(&mut i.live, live) != live { self.island_draw(); }
+        if let Some(q) = self.eq2.as_ref().filter(|q| !live && q.shown.get()) { q.show(false); }
     }
 
     pub fn wall(&mut self) {

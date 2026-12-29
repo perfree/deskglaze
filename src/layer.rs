@@ -1143,6 +1143,7 @@ fn layer_covered(s: &Surface, chrome: impl Fn(HWND) -> bool) -> bool {
 }
 
 /// 高权限窗口可能不让我们排在它后面。只往下找，绝不从它上面绕过去。
+/// raise_behind 也会拒绝拆开相邻的内容、玻璃和大预览，继续下探到整组尾部。
 pub(crate) fn below_ceiling(first: HWND, mut next: impl FnMut(HWND) -> Option<HWND>, mut place: impl FnMut(HWND) -> Option<HWND>) -> Option<HWND> {
     let mut cur = first;
     for _ in 0..2048 {
@@ -1279,6 +1280,16 @@ mod tests {
         }
     }
 
+    // 创建窗口期间系统可能插入别的置顶窗。先把宿主和玻璃紧贴到上界下面，再模拟拒绝定位。
+    fn block_ceiling_above(ceiling: &Surface, host: &Surface) {
+        assert!(host.raise_behind(ceiling.hwnd));
+        unsafe {
+            assert_eq!(GetWindow(ceiling.hwnd, GW_HWNDNEXT).unwrap(), host.hwnd);
+            assert_eq!(GetWindow(host.hwnd, GW_HWNDNEXT).unwrap(), host.under_hwnd().unwrap());
+            SetPropW(ceiling.hwnd, crate::fx::MARK, Some(HANDLE(1 as _))).unwrap();
+        }
+    }
+
     #[test]
     fn only_chrome_and_its_glass_trigger_topmost_layer_repair() {
         let _lock = crate::fx::z_test_lock();
@@ -1339,6 +1350,87 @@ mod tests {
             assert!(recover(&[&bar]));
             RemovePropW(lower.hwnd, crate::fx::MARK).unwrap();
             ordered(&[upper.hwnd, lower.hwnd, distant.hwnd, bar.hwnd, bar.under_hwnd().unwrap(), desk.hwnd]);
+        }
+    }
+
+    #[test]
+    fn residents_use_island_glass_when_only_the_beat_lost_topmost() {
+        let _lock = crate::fx::z_test_lock();
+        let island = surface(-28500, true);
+        let glass = island.under_hwnd().unwrap();
+        let beat = surface(-28500, false);
+        let desk = surface(-28500, false);
+        let ceiling = surface(-28500, false);
+        let recover = || raise_residents_with(&[&island, &beat], |h| h == ceiling.hwnd || h == desk.hwnd, |h| h == desk.hwnd);
+        let expected = [ceiling.hwnd, beat.hwnd, island.hwnd, glass, desk.hwnd];
+        assert!(recover());
+        ordered(&expected);
+        unsafe {
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            SetWindowPos(beat.hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, f).unwrap();
+            assert!(beat.lost_topmost() && !island.lost_topmost());
+            ordered(&[ceiling.hwnd, island.hwnd, glass, desk.hwnd, beat.hwnd]);
+            block_ceiling_above(&ceiling, &island);
+            assert!(desk.raise_behind(glass));
+            assert_eq!(GetWindow(glass, GW_HWNDNEXT).unwrap(), desk.hwnd);
+            assert!(recover());
+            RemovePropW(ceiling.hwnd, crate::fx::MARK).unwrap();
+        }
+        assert!(!beat.lost_topmost() && !island.lost_topmost());
+        ordered(&expected);
+    }
+
+    #[test]
+    fn denied_ceiling_keeps_other_surfaces_and_glass_together() {
+        let _lock = crate::fx::z_test_lock();
+        let plugin = surface(-28500, false);
+        let island = surface(-28500, true);
+        let desk = surface(-28500, false);
+        let host = surface(-28500, true);
+        let glass = host.under_hwnd().unwrap();
+        let ceiling = surface(-28500, false);
+        let above = |h| h == ceiling.hwnd;
+        block_ceiling_above(&ceiling, &host);
+        assert!(raise_residents_with(&[&island], above, |h| h == desk.hwnd));
+        ordered(&[ceiling.hwnd, host.hwnd, glass, island.hwnd, island.under_hwnd().unwrap(), desk.hwnd]);
+        // 宿主不在常驻栏列表中，图层重排也必须识别它的玻璃。
+        repair_group(&[&plugin], &[], &win_z_ranks(), above, |_| {}, &mut vec![]);
+        unsafe { RemovePropW(ceiling.hwnd, crate::fx::MARK).unwrap(); }
+        ordered(&[ceiling.hwnd, host.hwnd, glass, plugin.hwnd, island.hwnd, island.under_hwnd().unwrap(), desk.hwnd]);
+    }
+
+    #[test]
+    fn beat_first_frame_and_reshow_stay_below_the_ceiling() {
+        let _lock = crate::fx::z_test_lock();
+        thread_local! { static FIRST: std::cell::Cell<Option<HWND>> = const { std::cell::Cell::new(None) }; }
+        unsafe extern "system" fn observe(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == WM_WINDOWPOSCHANGED && FIRST.get().is_none() && IsWindowVisible(h).as_bool() {
+                FIRST.set(Some(GetWindow(h, GW_HWNDPREV).unwrap_or_default()));
+            }
+            DefWindowProcW(h, m, w, l)
+        }
+        unsafe {
+            let name = windows::core::HSTRING::from(module_path!());
+            let class = windows::core::PCWSTR(name.as_ptr());
+            let hi = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(observe), hInstance: hi, lpszClassName: class, ..Default::default() });
+            let island = surface(-28500, true);
+            let desk = surface(-28500, false);
+            let ceiling = surface(-28500, false);
+            let mut beat = Surface::bare(class, false, 1.0).unwrap();
+            beat.pass();
+            beat.place(island.x, island.y, 20, 20);
+            let paint = |px: &mut [u8], _, _| px.fill(1);
+            for _ in 0..2 {
+                FIRST.set(None);
+                assert!(!beat.poke_ordered(paint, || false));
+                assert!(!beat.shown.get() && !IsWindowVisible(beat.hwnd).as_bool() && FIRST.get().is_none());
+                assert!(beat.poke_ordered(paint, || raise_residents_with(&[&island, &beat], |h| h == ceiling.hwnd, |h| h == desk.hwnd)));
+                assert_eq!(FIRST.get(), Some(ceiling.hwnd));
+                assert!(beat.poke_ordered(paint, || panic!("连续帧不应重复定位")));
+                ordered(&[ceiling.hwnd, beat.hwnd, island.hwnd, island.under_hwnd().unwrap(), desk.hwnd]);
+                beat.show(false);
+            }
         }
     }
 
@@ -1456,11 +1548,21 @@ mod tests {
             panel.raise();
             g.follow(glass);
             ordered(&[panel.hwnd, glass, g.hwnd(), island.hwnd, a.hwnd, b.hwnd]);
+            // 即使上界本身不可用，沿途也不能插进另一块面板的内容、玻璃和大预览之间。
+            let ceiling = surface(-28500, false);
+            block_ceiling_above(&ceiling, &panel);
+            g.follow(glass);
+            assert_eq!(GetWindow(glass, GW_HWNDNEXT).unwrap(), g.hwnd());
+            repair_group(&[&a, &b], &[&bar], &win_z_ranks(), |h| h == ceiling.hwnd, |_| {}, &mut out);
+            RemovePropW(ceiling.hwnd, crate::fx::MARK).unwrap();
+            ordered(&[ceiling.hwnd, panel.hwnd, glass, g.hwnd(), a.hwnd, b.hwnd, island.hwnd]);
+            drop(ceiling);
             // 弹出的系统菜单只挡到组里一块时，也不能把另一块单独提到它上面。
             let class = windows::core::w!("Xaml_WindowedPopupClass");
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: class, ..Default::default() });
             let menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, class, None, WS_POPUP | WS_VISIBLE,
                 -28500, -28500, 45, 45, None, None, Some(hi), None).unwrap();
+            crate::zorder::pin_for_test(menu);
             out.clear();
             repair_group(&[&a, &b], &[&bar], &win_z_ranks(), protect, |_| {}, &mut out);
             assert!(out.is_empty());

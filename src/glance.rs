@@ -11,7 +11,10 @@ pub const WAIT: u32 = 250;
 
 pub struct Glance { pub win: isize, hwnd: HWND, thumb: isize, fade: crate::fade::Fade }
 impl Drop for Glance {
-    fn drop(&mut self) { unsafe { if self.thumb != 0 { let _ = DwmUnregisterThumbnail(self.thumb); } let _ = DestroyWindow(self.hwnd); } }
+    fn drop(&mut self) {
+        crate::gfx::set_companion(self.hwnd, None);
+        unsafe { if self.thumb != 0 { let _ = DwmUnregisterThumbnail(self.thumb); } let _ = DestroyWindow(self.hwnd); }
+    }
 }
 impl Glance {
     pub fn hwnd(&self) -> HWND { self.hwnd }
@@ -19,7 +22,9 @@ impl Glance {
     pub fn follow(&self, under: HWND) {
         if !crate::zorder::safe_anchor(under, true) || !crate::gfx::on_top(self.hwnd) { return; }
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(under), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            if SetWindowPos(self.hwnd, Some(under), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER).is_ok() {
+                crate::gfx::set_companion(self.hwnd, Some(under));
+            }
         }
     }
     pub fn moving(&self) -> bool { self.fade.moving() }
@@ -51,6 +56,7 @@ impl Glance {
             if !crate::zorder::safe_anchor(under, true) { return Err(windows::core::Error::empty()); }
             SetWindowPos(host, Some(under), l, t, w, d, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)?;
             if !crate::gfx::on_top(host) { return Err(windows::core::Error::empty()); }
+            crate::gfx::set_companion(host, Some(under));
             Ok(g)
         }
     }
