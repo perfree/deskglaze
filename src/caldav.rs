@@ -153,42 +153,62 @@ pub fn add_source(kind: u8) -> String {
 pub fn save_source(id: &str, name: &str, url: &str, account: &str, password: &str) -> Result<(), String> {
     let mut v = sources();
     let Some(s) = v.iter_mut().find(|s| s.id == id) else { return Err("日历源不存在".into()); };
-    let before = (s.url.clone(), s.account.clone());
+    let before = (s.url.clone(), s.account.clone(), s.name.clone());
     let name = name.trim();
     s.name = if name.is_empty() { if s.kind == "caldav" { "CalDAV 日历" } else { "ICS 订阅" }.into() } else { name.into() };
     s.url = normalize_url(url);
     s.account = account.trim().into();
     let account = s.account.clone();
-    let changed = before != (s.url.clone(), s.account.clone());
+    let renamed = before.2 != s.name;
+    let changed = before != (s.url.clone(), s.account.clone(), s.name.clone());
+    let new_name = s.name.clone();
     save_sources(&v)?;
     if changed { forget(id); }
+    // 只是改了名字：本地缓存里的事件标签也要跟着改，不必等到下次同步
+    if !changed && renamed { rename_events(id, &before.2, &new_name); }
     if password.is_empty() { return Ok(()); }
     std::fs::create_dir_all(dir().join("credentials")).map_err(|e| e.to_string())?;
     let plain = format!("{account}\n{password}").into_bytes();
     std::fs::write(vault(id), protect(&plain, true)?).map_err(|e| e.to_string())
+}
+/// 来源改名后同步更新该来源缓存事件的标签（ICS 的 calendar 就是来源名）
+fn rename_events(id: &str, from: &str, to: &str) {
+    let mut st = state().lock().unwrap();
+    let Some(list) = st.by_source.get_mut(id) else { return };
+    let mut touched = false;
+    for e in list.iter_mut() {
+        if e.calendar_id == from { e.calendar = to.to_string(); e.calendar_id = to.to_string(); touched = true; }
+    }
+    if touched {
+        if let Err(e) = save_cache(id, list) { crate::config::log(&format!("日历：改名后保存缓存失败 {e}")); }
+    }
 }
 fn normalize_url(url: &str) -> String {
     let s = url.trim();
     let s = s.strip_prefix("webcal://").map(|rest| format!("https://{rest}")).unwrap_or_else(|| s.into());
     if s.is_empty() || s.contains("://") { s } else { format!("https://{s}") }
 }
-pub fn set_enabled(id: &str, on: bool) {
+pub fn set_enabled(id: &str, on: bool) -> Result<(), String> {
+    // 先写配置，写成功才换代际；写失败时保持原状态并把原因返回给界面
     let mut v = sources();
     if let Some(s) = v.iter_mut().find(|s| s.id == id) { s.enabled = on; }
-    let _ = save_sources(&v);
+    save_sources(&v)?;
     bump_gen(id);
+    Ok(())
 }
-pub fn remove_source(id: &str) {
+pub fn remove_source(id: &str) -> Result<(), String> {
     // 删配置、换代际、清缓存必须和同步线程的提交段互斥，
     // 否则同步线程可能在两步之间读到旧配置 + 新代际，并把缓存重新写回来
     let mut s = state().lock().unwrap();
+    let mut v = sources(); v.retain(|s| s.id != id);
+    save_sources(&v)?;
     bump_gen(id);
-    let mut v = sources(); v.retain(|s| s.id != id); let _ = save_sources(&v);
     let _ = std::fs::remove_file(cache(id));
     let _ = std::fs::remove_file(version_file(id));
     let _ = std::fs::remove_file(full_stamp(id));
     let _ = std::fs::remove_file(vault(id));
     s.by_source.remove(id);
+    Ok(())
 }
 
 /// 开关、删除来源后立刻按已有的内存缓存重建日程，不等网络返回
@@ -842,7 +862,9 @@ fn expand_rule(base: &Event, rule: &str, ex: &[i64], window: Option<(i64, i64)>,
         let Some(off) = offset_for_wall(wall, zone) else { break; };
         let t = wall - off;
         if t > hi || t > until { break; }
-        if n < max && t >= lo && !ex.contains(&t) && budget.admit(instance_key(base, t, t + duration), text_cost(base))? {
+        // 按时间重叠判断左边界：开始于窗口左边之前、结束于边界之后的多日实例也要保留，
+        // 否则增量合并会把窗口内的旧缓存删掉、新结果又没带上它
+        if n < max && t + duration > lo && !ex.contains(&t) && budget.admit(instance_key(base, t, t + duration), text_cost(base))? {
             out.push(Event { start: t, end: t + duration, ..base.clone() });
         }
         n += 1;
@@ -929,7 +951,11 @@ fn parse_event(block: &str, calendar: &str, calendar_id: &str) -> Option<Event> 
     let de = field(block, "DTEND");
     let all_day = block.lines().find(|l| l.starts_with("DTSTART;")).is_some_and(|l| l.contains("VALUE=DATE"));
     let (start, tz, zone) = parse_time(&block, "DTSTART", &ds, all_day)?;
-    let end = de.as_deref().and_then(|v| parse_time(block, "DTEND", v, all_day)).map(|p| p.0).unwrap_or(start + if all_day { 86400 } else { 3600 });
+    // 显式给出 DTEND 却解析不了（例如时区未知）就整条跳过，不能悄悄换成默认时长
+    let end = match de.as_deref() {
+        Some(v) => parse_time(block, "DTEND", v, all_day)?.0,
+        None => start + if all_day { 86400 } else { 3600 },
+    };
     let title = unescape(&field(block, "SUMMARY").unwrap_or_else(|| "（无标题）".into()));
     let uid = field(block, "UID").unwrap_or_default();
     Some(Event { title, calendar: calendar.into(), start, end, all_day, uid, tz, zone, calendar_id: calendar_id.into() })
@@ -1021,94 +1047,102 @@ fn tz_windows(tzid: &str, local: i64) -> Option<i64> {
     let utc_ts = days_from_civil(utc.wYear as i64, utc.wMonth as i64, utc.wDay as i64) * 86400 + utc.wHour as i64 * 3600 + utc.wMinute as i64 * 60 + utc.wSecond as i64;
     Some(local - utc_ts)
 }
-/// 常见 IANA 时区 → Windows 时区键名；未收录的返回 None（由调用方跳过该事件）
+/// 常见 IANA 时区 → Windows 时区键名（按 CLDR 映射生成，未收录的返回 None，由调用方跳过该事件）
 fn windows_key(tzid: &str) -> Option<&'static str> {
     Some(match tzid {
-        "Europe/London" | "Europe/Dublin" | "Europe/Isle_of_Man" | "Europe/Guernsey" | "Europe/Jersey" => "GMT Standard Time",
-        "Europe/Paris" | "Europe/Berlin" | "Europe/Madrid" | "Europe/Rome" | "Europe/Amsterdam" | "Europe/Brussels" | "Europe/Vienna" | "Europe/Prague" | "Europe/Warsaw" | "Europe/Budapest" | "Europe/Stockholm" | "Europe/Oslo" | "Europe/Copenhagen" => "W. Europe Standard Time",
-        "Europe/Athens" | "Europe/Helsinki" | "Europe/Kyiv" | "Europe/Kiev" | "Europe/Bucharest" | "Europe/Sofia" => "FLE Standard Time",
-        "Europe/Moscow" | "Europe/Istanbul" | "Europe/Minsk" => "Russian Standard Time",
-        "Europe/Lisbon" => "GMT Standard Time",
-        "America/New_York" | "America/Toronto" | "America/Detroit" => "Eastern Standard Time",
-        "America/Chicago" | "America/Winnipeg" => "Central Standard Time",
-        "America/Denver" | "America/Edmonton" => "Mountain Standard Time",
-        "America/Los_Angeles" | "America/Vancouver" => "Pacific Standard Time",
-        "America/Phoenix" => "US Mountain Standard Time",
-        "America/Anchorage" => "Alaskan Standard Time",
-        "Pacific/Honolulu" => "Hawaiian Standard Time",
-        "America/Halifax" => "Atlantic Standard Time",
-        "America/Sao_Paulo" => "E. South America Standard Time",
-        "America/Buenos_Aires" => "Argentina Standard Time",
-        "Africa/Cairo" => "Egypt Standard Time",
-        "Africa/Johannesburg" => "South Africa Standard Time",
-        "Asia/Jerusalem" => "Israel Standard Time",
-        "Asia/Bangkok" | "Asia/Ho_Chi_Minh" => "SE Asia Standard Time",
-        "Asia/Jakarta" => "SE Asia Standard Time",
-        "Asia/Manila" => "Singapore Standard Time",
-        "Asia/Karachi" => "Pakistan Standard Time",
-        "Asia/Tehran" => "Iran Standard Time",
-        "Australia/Sydney" | "Australia/Melbourne" => "AUS Eastern Standard Time",
-        "Australia/Brisbane" => "E. Australia Standard Time",
-        "Australia/Perth" => "W. Australia Standard Time",
-        "Pacific/Auckland" => "New Zealand Standard Time",
-        "America/Bogota" | "America/Lima" | "America/Panama" | "America/Cayman" | "America/Jamaica" | "America/Guayaquil" => "SA Pacific Standard Time",
-        "America/Santiago" => "Pacific SA Standard Time",
-        "America/La_Paz" | "America/Manaus" | "America/Cuiaba" | "America/Campo_Grande" | "America/Porto_Velho" | "America/Rio_Branco" => "SA Western Standard Time",
-        "America/Asuncion" => "Paraguay Standard Time",
-        "America/Montevideo" => "Montevideo Standard Time",
-        "America/Caracas" => "Venezuela Standard Time",
-        "America/Argentina/Buenos_Aires" | "America/Argentina/Cordoba" | "America/Argentina/Salta" | "America/Argentina/Jujuy" | "America/Argentina/Tucuman" | "America/Argentina/Catamarca" | "America/Argentina/La_Rioja" | "America/Argentina/San_Juan" | "America/Argentina/Mendoza" | "America/Argentina/San_Luis" | "America/Argentina/Rio_Gallegos" | "America/Argentina/Ushuaia" => "Argentina Standard Time",
-        "America/Mexico_City" | "America/Monterrey" | "America/Tijuana" | "America/Cancun" | "America/Merida" | "America/Chihuahua" | "America/Hermosillo" | "America/Mazatlan" | "America/Bahia_Banderas" => "Central Standard Time (Mexico)",
-        "America/Puerto_Rico" => "Atlantic Standard Time",
-        "America/St_Johns" => "Newfoundland Standard Time",
-        "America/Regina" | "America/Rankin_Inlet" | "America/Swift_Current" => "Canada Central Standard Time",
-        "America/Whitehorse" | "America/Dawson" | "America/Dawson_Creek" | "America/Fort_Nelson" => "Yukon Standard Time",
-        "Africa/Lagos" | "Africa/Brazzaville" | "Africa/Douala" | "Africa/Kinshasa" | "Africa/Libreville" | "Africa/Luanda" | "Africa/Porto-Novo" | "Africa/Algiers" | "Africa/Tunis" => "W. Central Africa Standard Time",
-        "Africa/Nairobi" | "Africa/Addis_Ababa" | "Africa/Kampala" | "Africa/Dar_es_Salaam" | "Africa/Asmara" | "Africa/Mogadishu" | "Africa/Kigali" | "Africa/Bujumbura" | "Africa/Juba" => "E. Africa Standard Time",
-        "Africa/Abidjan" | "Africa/Accra" | "Africa/Lome" | "Africa/Bamako" | "Africa/Dakar" | "Africa/Conakry" | "Africa/Freetown" | "Africa/Monrovia" | "Africa/Nouakchott" | "Africa/Ouagadougou" | "Africa/Bissau" => "Greenwich Standard Time",
-        "Africa/Casablanca" => "Morocco Standard Time",
-        "Africa/Tripoli" => "Libya Standard Time",
-        "Africa/Khartoum" | "Africa/Windhoek" => "Namibia Standard Time",
-        "Africa/Maputo" | "Africa/Harare" | "Africa/Lusaka" | "Africa/Blantyre" | "Africa/Lubumbashi" | "Africa/Maseru" | "Africa/Mbabane" | "Africa/Gaborone" => "South Africa Standard Time",
-        "Asia/Kathmandu" => "Nepal Standard Time",
-        "Asia/Dhaka" => "Bangladesh Standard Time",
-        "Asia/Colombo" => "Sri Lanka Standard Time",
-        "Asia/Yangon" => "Myanmar Standard Time",
         "Asia/Kabul" => "Afghanistan Standard Time",
-        "Asia/Almaty" | "Asia/Bishkek" | "Asia/Aqtobe" | "Asia/Atyrau" => "Central Asia Standard Time",
-        "Asia/Tashkent" | "Asia/Dushanbe" | "Asia/Ashgabat" | "Asia/Samarkand" => "West Asia Standard Time",
+        "America/Anchorage" => "Alaskan Standard Time",
+        "Asia/Barnaul" => "Altai Standard Time",
+        "Asia/Baghdad" => "Arabic Standard Time",
+        "America/Argentina/Buenos_Aires" | "America/Argentina/Catamarca" | "America/Argentina/Cordoba" | "America/Argentina/Jujuy" | "America/Argentina/La_Rioja" | "America/Argentina/Mendoza" | "America/Argentina/Rio_Gallegos" | "America/Argentina/Salta" | "America/Argentina/San_Juan" | "America/Argentina/San_Luis" | "America/Argentina/Tucuman" | "America/Argentina/Ushuaia" | "America/Buenos_Aires" => "Argentina Standard Time",
+        "Europe/Astrakhan" | "Europe/Ulyanovsk" => "Astrakhan Standard Time",
+        "America/Halifax" => "Atlantic Standard Time",
+        "Australia/Melbourne" | "Australia/Sydney" => "AUS Eastern Standard Time",
         "Asia/Baku" => "Azerbaijan Standard Time",
+        "Asia/Dhaka" => "Bangladesh Standard Time",
+        "Europe/Minsk" => "Belarus Standard Time",
+        "Pacific/Bougainville" => "Bougainville Standard Time",
+        "America/Regina" | "America/Swift_Current" => "Canada Central Standard Time",
+        "Asia/Yerevan" => "Caucasus Standard Time",
+        "America/Belize" | "America/Costa_Rica" | "America/El_Salvador" | "America/Guatemala" | "America/Managua" | "America/Tegucigalpa" => "Central America Standard Time",
+        "Asia/Almaty" | "Asia/Bishkek" => "Central Asia Standard Time",
+        "America/Campo_Grande" | "America/Cuiaba" => "Central Brazilian Standard Time",
+        "Europe/Budapest" | "Europe/Prague" => "Central Europe Standard Time",
+        "Europe/Warsaw" => "Central European Standard Time",
+        "Pacific/Efate" | "Pacific/Guadalcanal" | "Pacific/Noumea" => "Central Pacific Standard Time",
+        "America/Chicago" | "America/Rankin_Inlet" | "America/Winnipeg" => "Central Standard Time",
+        "America/Bahia_Banderas" | "America/Merida" | "America/Mexico_City" | "America/Monterrey" => "Central Standard Time (Mexico)",
+        "America/Havana" => "Cuba Standard Time",
+        "Africa/Addis_Ababa" | "Africa/Asmara" | "Africa/Dar_es_Salaam" | "Africa/Kampala" | "Africa/Mogadishu" | "Africa/Nairobi" => "E. Africa Standard Time",
+        "Australia/Brisbane" => "E. Australia Standard Time",
+        "America/Sao_Paulo" => "E. South America Standard Time",
+        "America/Detroit" | "America/New_York" | "America/Toronto" => "Eastern Standard Time",
+        "America/Cancun" => "Eastern Standard Time (Mexico)",
+        "Africa/Cairo" => "Egypt Standard Time",
+        "Asia/Yekaterinburg" => "Ekaterinburg Standard Time",
+        "Pacific/Fiji" => "Fiji Standard Time",
+        "Europe/Helsinki" | "Europe/Kiev" | "Europe/Kyiv" | "Europe/Sofia" => "FLE Standard Time",
         "Asia/Tbilisi" => "Georgian Standard Time",
-        "Asia/Yerevan" => "Armenian Standard Time",
-        "Asia/Ulaanbaatar" => "Ulaanbaatar Standard Time",
-        "Asia/Vladivostok" => "Vladivostok Standard Time",
-        "Asia/Yakutsk" => "Yakutsk Standard Time",
+        "Europe/Dublin" | "Europe/Guernsey" | "Europe/Isle_of_Man" | "Europe/Jersey" | "Europe/Lisbon" | "Europe/London" => "GMT Standard Time",
+        "Africa/Abidjan" | "Africa/Accra" | "Africa/Bamako" | "Africa/Bissau" | "Africa/Conakry" | "Africa/Dakar" | "Africa/Freetown" | "Africa/Lome" | "Africa/Monrovia" | "Africa/Nouakchott" | "Africa/Ouagadougou" => "Greenwich Standard Time",
+        "Europe/Athens" | "Europe/Bucharest" => "GTB Standard Time",
+        "Pacific/Honolulu" => "Hawaiian Standard Time",
+        "Asia/Tehran" => "Iran Standard Time",
+        "Asia/Jerusalem" => "Israel Standard Time",
+        "Asia/Amman" => "Jordan Standard Time",
+        "Europe/Kaliningrad" => "Kaliningrad Standard Time",
+        "Africa/Tripoli" => "Libya Standard Time",
+        "Asia/Beirut" => "Middle East Standard Time",
+        "America/Montevideo" => "Montevideo Standard Time",
+        "Africa/Casablanca" => "Morocco Standard Time",
+        "America/Denver" | "America/Edmonton" => "Mountain Standard Time",
+        "America/Chihuahua" | "America/Mazatlan" => "Mountain Standard Time (Mexico)",
+        "Asia/Yangon" => "Myanmar Standard Time",
+        "Asia/Novosibirsk" => "N. Central Asia Standard Time",
+        "Africa/Windhoek" => "Namibia Standard Time",
+        "Asia/Kathmandu" => "Nepal Standard Time",
+        "Pacific/Auckland" => "New Zealand Standard Time",
+        "America/St_Johns" => "Newfoundland Standard Time",
         "Asia/Irkutsk" => "North Asia East Standard Time",
         "Asia/Krasnoyarsk" | "Asia/Novokuznetsk" => "North Asia Standard Time",
-        "Asia/Novosibirsk" | "Asia/Barnaul" | "Asia/Tomsk" => "N. Central Asia Standard Time",
         "Asia/Omsk" => "Omsk Standard Time",
-        "Asia/Yekaterinburg" => "Ekaterinburg Standard Time",
-        "Europe/Kaliningrad" => "Kaliningrad Standard Time",
+        "America/Santiago" => "Pacific SA Standard Time",
+        "America/Los_Angeles" | "America/Vancouver" => "Pacific Standard Time",
+        "America/Tijuana" => "Pacific Standard Time (Mexico)",
+        "Asia/Karachi" => "Pakistan Standard Time",
+        "America/Asuncion" => "Paraguay Standard Time",
+        "Europe/Brussels" | "Europe/Copenhagen" | "Europe/Madrid" | "Europe/Paris" => "Romance Standard Time",
         "Europe/Samara" => "Russia Time Zone 3",
-        "Europe/Volgograd" | "Europe/Saratov" => "Volgograd Standard Time",
-        "Europe/Astrakhan" | "Europe/Ulyanovsk" => "Astrakhan Standard Time",
-        "Pacific/Fiji" => "Fiji Standard Time",
-        "Pacific/Port_Moresby" | "Pacific/Bougainville" => "West Pacific Standard Time",
-        "Pacific/Noumea" | "Pacific/Guadalcanal" | "Pacific/Efate" => "Central Pacific Standard Time",
+        "Europe/Moscow" => "Russian Standard Time",
+        "America/Bogota" | "America/Cayman" | "America/Guayaquil" | "America/Jamaica" | "America/Lima" | "America/Panama" | "America/Rio_Branco" => "SA Pacific Standard Time",
+        "America/Aruba" | "America/Barbados" | "America/Curacao" | "America/La_Paz" | "America/Manaus" | "America/Port_of_Spain" | "America/Porto_Velho" | "America/Puerto_Rico" | "America/Santo_Domingo" => "SA Western Standard Time",
         "Pacific/Apia" => "Samoa Standard Time",
-        "Pacific/Tongatapu" => "Tonga Standard Time",
-        "America/Guatemala" | "America/El_Salvador" | "America/Tegucigalpa" | "America/Managua" | "America/Costa_Rica" | "America/Belize" => "Central America Standard Time",
-        "America/Havana" => "Cuba Standard Time",
-        "America/Santo_Domingo" | "America/Barbados" | "America/Port_of_Spain" | "America/Aruba" | "America/Curacao" => "SA Western Standard Time",
-        "Asia/Amman" => "Jordan Standard Time",
-        "Asia/Beirut" => "Middle East Standard Time",
+        "Europe/Saratov" => "Saratov Standard Time",
+        "Asia/Bangkok" | "Asia/Ho_Chi_Minh" | "Asia/Jakarta" => "SE Asia Standard Time",
+        "Asia/Manila" => "Singapore Standard Time",
+        "Africa/Blantyre" | "Africa/Bujumbura" | "Africa/Gaborone" | "Africa/Harare" | "Africa/Johannesburg" | "Africa/Kigali" | "Africa/Lubumbashi" | "Africa/Lusaka" | "Africa/Maputo" | "Africa/Maseru" | "Africa/Mbabane" => "South Africa Standard Time",
+        "Africa/Juba" => "South Sudan Standard Time",
+        "Asia/Colombo" => "Sri Lanka Standard Time",
+        "Africa/Khartoum" => "Sudan Standard Time",
         "Asia/Damascus" => "Syria Standard Time",
-        "Asia/Baghdad" => "Arabic Standard Time",
-        _ if tzid.starts_with("America/Indiana/") => "US Eastern Standard Time",
+        "Asia/Tomsk" => "Tomsk Standard Time",
+        "Pacific/Tongatapu" => "Tonga Standard Time",
+        "Europe/Istanbul" => "Turkey Standard Time",
+        "Asia/Ulaanbaatar" => "Ulaanbaatar Standard Time",
+        "America/Dawson_Creek" | "America/Fort_Nelson" | "America/Hermosillo" | "America/Phoenix" => "US Mountain Standard Time",
+        "America/Caracas" => "Venezuela Standard Time",
+        "Asia/Vladivostok" => "Vladivostok Standard Time",
+        "Europe/Volgograd" => "Volgograd Standard Time",
+        "Australia/Perth" => "W. Australia Standard Time",
+        "Africa/Algiers" | "Africa/Brazzaville" | "Africa/Douala" | "Africa/Kinshasa" | "Africa/Lagos" | "Africa/Libreville" | "Africa/Luanda" | "Africa/Porto-Novo" | "Africa/Tunis" => "W. Central Africa Standard Time",
+        "Europe/Amsterdam" | "Europe/Berlin" | "Europe/Oslo" | "Europe/Rome" | "Europe/Stockholm" | "Europe/Vienna" => "W. Europe Standard Time",
+        "Asia/Aqtobe" | "Asia/Ashgabat" | "Asia/Atyrau" | "Asia/Dushanbe" | "Asia/Samarkand" | "Asia/Tashkent" => "West Asia Standard Time",
+        "Pacific/Port_Moresby" => "West Pacific Standard Time",
+        "Asia/Yakutsk" => "Yakutsk Standard Time",
+        "America/Dawson" | "America/Whitehorse" => "Yukon Standard Time",
         _ => return None,
     })
 }
-
 fn protect(input: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 1;
     let i = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_ptr() as _ };
@@ -1361,6 +1395,39 @@ mod tests {
         let home = Some("cal.victim.co.nz");
         assert!(trusted("https://cal.victim.co.nz/x", home));
         assert!(!trusted("https://attacker.co.nz/x", home));
+    }
+    #[test]
+    fn expansion_keeps_instances_overlapping_the_left_edge() {
+        // 多日重复事件：开始于查询窗口左边界之前、结束于边界之后的实例也要保留
+        let ics = "BEGIN:VEVENT\r\nDTSTART:20260105T010000Z\r\nDTEND:20260113T010000Z\r\nRRULE:FREQ=WEEKLY;COUNT=6\r\nSUMMARY:值班\r\nEND:VEVENT";
+        let from = utc("20260112T000000").unwrap();
+        let to = utc("20260126T000000").unwrap();
+        let mut budget = Budget::default();
+        let e = parse_events_into(ics, "工作", "cal-1", &mut budget, Some((from, to))).unwrap();
+        assert!(e.iter().any(|x| x.start < from && x.end > from), "跨左边界的实例不能被过滤");
+    }
+    #[test]
+    fn explicit_unparseable_dtend_skips_the_event() {
+        // 显式 DTEND 用了无法识别的时区：整条事件跳过，不能悄悄缩成一小时的默认时长
+        let ics = "BEGIN:VEVENT\r\nDTSTART;TZID=Asia/Shanghai:20260701T120000\r\nDTEND;TZID=Mars/Olympus:20260701T130000\r\nSUMMARY:会议\r\nEND:VEVENT";
+        assert!(parse_events(ics, "x").unwrap().is_empty());
+        // 没有 DTEND 才是默认一小时
+        let ics2 = "BEGIN:VEVENT\r\nDTSTART;TZID=Asia/Shanghai:20260701T120000\r\nSUMMARY:会议\r\nEND:VEVENT";
+        let e = parse_events(ics2, "x").unwrap();
+        assert_eq!(e[0].end - e[0].start, 3600);
+    }
+    #[test]
+    fn windows_keys_agree_with_their_iana_offsets() {
+        // 每个映射都要和对应 IANA 时区在冬/夏令时的偏移一致，不能把不同偏移的时区塞进同一个键
+        for (iana, key) in [("America/Mexico_City", "Central Standard Time (Mexico)"), ("America/Cancun", "Eastern Standard Time (Mexico)"), ("America/Tijuana", "Pacific Standard Time (Mexico)"), ("America/Rio_Branco", "SA Pacific Standard Time"), ("Africa/Kigali", "South Africa Standard Time"), ("Pacific/Bougainville", "Bougainville Standard Time"), ("Europe/Paris", "Romance Standard Time"), ("America/New_York", "Eastern Standard Time")] {
+            assert_eq!(windows_key(iana), Some(key), "{iana} 的映射键不对");
+        }
+        assert_eq!(tz_windows("America/Cancun", utc("20260115T120000").unwrap()), Some(-5 * 3600));
+        assert_eq!(tz_windows("America/Mexico_City", utc("20260115T120000").unwrap()), Some(-6 * 3600));
+        assert_eq!(tz_windows("America/Tijuana", utc("20260115T120000").unwrap()), Some(-8 * 3600));
+        assert_eq!(tz_windows("America/Rio_Branco", utc("20260115T120000").unwrap()), Some(-5 * 3600));
+        assert_eq!(tz_windows("Africa/Kigali", utc("20260115T120000").unwrap()), Some(2 * 3600));
+        assert_eq!(tz_windows("Pacific/Bougainville", utc("20260115T120000").unwrap()), Some(11 * 3600));
     }
     #[test]
     fn budget_dedupes_instances_across_queries() {

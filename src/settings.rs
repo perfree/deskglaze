@@ -3234,8 +3234,9 @@ impl App {
                     "account" => s.account = v.trim().into(),
                     _ => {}
                 }
-                // 地址或账户变了，保存后立刻同步，不用再找同步按钮
+                // 地址或账户变了，保存后立刻同步，不用再找同步按钮；只改名时刷新本地标签即可
                 changed = matches!(field, "url" | "account");
+                if field == "name" && !changed { crate::caldav::refresh(self.ctl.0 as isize); }
                 if let Err(e) = crate::caldav::save_source(id, &s.name, &s.url, &s.account, "") {
                     crate::caldav::report_error(id, format!("保存失败：{e}"));
                     crate::config::log(&format!("日历：保存来源失败 {e}"));
@@ -3383,10 +3384,23 @@ impl App {
                         if let Some(p) = self.prefs_mut() { p.cal_src = id; p.scroll = 0.0; p.focus = None; p.draft = None; p.sel_all = false; p.cal_auth = false; }
                         self.calendar_timer();
                     }
-                    5 => { let now = crate::caldav::sources().iter().find(|s| s.id == id).is_some_and(|s| s.enabled); crate::caldav::set_enabled(&id, !now); crate::caldav::refresh(self.ctl.0 as isize); self.calendar_timer(); crate::caldav::sync(self.ctl.0 as isize); }
+                    5 => {
+                        let now = crate::caldav::sources().iter().find(|s| s.id == id).is_some_and(|s| s.enabled);
+                        if let Err(e) = crate::caldav::set_enabled(&id, !now) {
+                            crate::caldav::report_error(&id, format!("保存失败：{e}"));
+                            crate::config::log(&format!("日历：切换来源失败 {e}"));
+                        } else {
+                            crate::caldav::report_error(&id, String::new());
+                            crate::caldav::refresh(self.ctl.0 as isize); self.calendar_timer(); crate::caldav::sync(self.ctl.0 as isize);
+                        }
+                    }
                     1 => { crate::caldav::sync(self.ctl.0 as isize); }
                     2 => {
-                        crate::caldav::remove_source(&id);
+                        if let Err(e) = crate::caldav::remove_source(&id) {
+                            crate::caldav::report_error(&id, format!("删除失败：{e}"));
+                            crate::config::log(&format!("日历：删除来源失败 {e}"));
+                            return self.draw_prefs_now();
+                        }
                         crate::caldav::refresh(self.ctl.0 as isize);
                         if let Some(p) = self.prefs_mut() { if p.cal_src == id { p.cal_src.clear(); } p.focus = None; p.draft = None; p.sel_all = false; p.cal_auth = false; p.scroll = 0.0; }
                         self.calendar_timer();
