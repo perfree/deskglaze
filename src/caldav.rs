@@ -1284,6 +1284,13 @@ mod tests {
         assert!(e.iter().all(|x| wday_of((x.start + x.tz).div_euclid(86400)) == 1));
     }
     #[test]
+    fn historic_years_use_their_own_dst_rules() {
+        // 1980 年美国夏令时从 4 月最后一个周日开始：1 月是冬令时、6 月是夏令时，
+        // 与今天“3 月第二个周日”的规则不同，按目标年份算才不会用错规则
+        assert_eq!(tz_windows("America/New_York", utc("19800115T170000").unwrap()), Some(-5 * 3600));
+        assert_eq!(tz_windows("America/New_York", utc("19800601T170000").unwrap()), Some(-4 * 3600));
+    }
+    #[test]
     fn dst_is_decided_by_date_not_month() {
         // 2026 年美国夏令时从 3 月 8 日开始：3 月 5 日仍是冬令时 UTC-5，3 月 20 日已是 UTC-4
         assert_eq!(tz_windows("America/New_York", utc("20260305T090000").unwrap()), Some(-5 * 3600));
