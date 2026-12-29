@@ -1024,7 +1024,7 @@ fn tz_windows(tzid: &str, local: i64) -> Option<i64> {
 /// 常见 IANA 时区 → Windows 时区键名；未收录的返回 None（由调用方跳过该事件）
 fn windows_key(tzid: &str) -> Option<&'static str> {
     Some(match tzid {
-        "Europe/London" => "GMT Standard Time",
+        "Europe/London" | "Europe/Dublin" | "Europe/Isle_of_Man" | "Europe/Guernsey" | "Europe/Jersey" => "GMT Standard Time",
         "Europe/Paris" | "Europe/Berlin" | "Europe/Madrid" | "Europe/Rome" | "Europe/Amsterdam" | "Europe/Brussels" | "Europe/Vienna" | "Europe/Prague" | "Europe/Warsaw" | "Europe/Budapest" | "Europe/Stockholm" | "Europe/Oslo" | "Europe/Copenhagen" => "W. Europe Standard Time",
         "Europe/Athens" | "Europe/Helsinki" | "Europe/Kyiv" | "Europe/Kiev" | "Europe/Bucharest" | "Europe/Sofia" => "FLE Standard Time",
         "Europe/Moscow" | "Europe/Istanbul" | "Europe/Minsk" => "Russian Standard Time",
@@ -1097,6 +1097,13 @@ fn windows_key(tzid: &str) -> Option<&'static str> {
         "Pacific/Noumea" | "Pacific/Guadalcanal" | "Pacific/Efate" => "Central Pacific Standard Time",
         "Pacific/Apia" => "Samoa Standard Time",
         "Pacific/Tongatapu" => "Tonga Standard Time",
+        "America/Guatemala" | "America/El_Salvador" | "America/Tegucigalpa" | "America/Managua" | "America/Costa_Rica" | "America/Belize" => "Central America Standard Time",
+        "America/Havana" => "Cuba Standard Time",
+        "America/Santo_Domingo" | "America/Barbados" | "America/Port_of_Spain" | "America/Aruba" | "America/Curacao" => "SA Western Standard Time",
+        "Asia/Amman" => "Jordan Standard Time",
+        "Asia/Beirut" => "Middle East Standard Time",
+        "Asia/Damascus" => "Syria Standard Time",
+        "Asia/Baghdad" => "Arabic Standard Time",
         _ if tzid.starts_with("America/Indiana/") => "US Eastern Standard Time",
         _ => return None,
     })
@@ -1297,6 +1304,9 @@ mod tests {
         assert_eq!(tz_windows("America/New_York", utc("20260320T090000").unwrap()), Some(-4 * 3600));
         // 伦敦 2026-10-26 已经回到 UTC+0
         assert_eq!(tz_windows("Europe/London", utc("20261026T090000").unwrap()), Some(0));
+        // Europe/Dublin 也是冬令时 UTC+0 / 夏令时 UTC+1，不能落到本机偏移
+        assert_eq!(tz_windows("Europe/Dublin", utc("20260115T120000").unwrap()), Some(0));
+        assert_eq!(tz_windows("Europe/Dublin", utc("20260715T120000").unwrap()), Some(3600));
         assert_eq!(tz_windows("Asia/Shanghai", utc("20260101T000000").unwrap()), None);
     }
     #[test]
