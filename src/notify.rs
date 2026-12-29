@@ -14,8 +14,8 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Notifications::INotificationActivationCallback;
-use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, IShellItem2, SHCreateItemFromParsingName, ShellExecuteW, AO_NONE};
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, ASFW_ANY, SW_SHOWNORMAL};
+use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, IShellItem2, SHCreateItemFromParsingName, AO_NONE};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, ASFW_ANY};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note { pub id: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
@@ -426,11 +426,10 @@ pub fn follow(id: u32, link: String, app: String, fallback_win: Option<isize>, f
     // 趁刚收到点击输入先放行前台权限，避免后台应用通过协议拉起窗口时被系统拦截成任务栏闪烁
     unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let r = ShellExecuteW(None, w!("open"), &HSTRING::from(&link), None, None, SW_SHOWNORMAL);
-        if r.0 as isize <= 32 { fallback_open(&app, fallback_win, fallback_tray); }
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if crate::tasks::shell_execute(&link, "", "", "open").is_err() { fallback_open(&app, fallback_win, fallback_tray); }
         send(Cmd::Remove(id));
-        CoUninitialize();
+        if com.is_ok() { CoUninitialize(); }
     });
 }
 
