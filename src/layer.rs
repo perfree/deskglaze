@@ -63,6 +63,15 @@ fn apply_win_cursor(c: u8) {
         }
     }
 }
+fn cursor_root() -> HWND {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() { return HWND::default(); }
+        let hit = WindowFromPoint(pt);
+        let root = GetAncestor(hit, GA_ROOT);
+        if root.0.is_null() { hit } else { root }
+    }
+}
 /// 判断窗口是否可见且正合法拥有光标（持有鼠标捕获，或无其他捕获者且指针正位于该窗口上）
 pub(crate) fn hwnd_owns_cursor(hwnd: HWND) -> bool {
     if hwnd.0.is_null() { return false; }
@@ -70,10 +79,7 @@ pub(crate) fn hwnd_owns_cursor(hwnd: HWND) -> bool {
         if !IsWindowVisible(hwnd).as_bool() { return false; }
         let cap = GetCapture();
         if !cap.0.is_null() { return cap == hwnd; }
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_err() { return false; }
-        let hit = WindowFromPoint(pt);
-        hit == hwnd || GetAncestor(hit, GA_ROOT) == hwnd
+        cursor_root() == hwnd
     }
 }
 fn sync_surf_cursor(hwnd: HWND, c: u8) {
@@ -95,8 +101,14 @@ fn sync_surf_cursor(hwnd: HWND, c: u8) {
         apply_win_cursor(eff);
     }
 }
-/// 在隐藏、重建或销毁图层窗口前撤销自定义光标权限；仅在仍拥有捕获/光标或指针仍停留在隐身态时归还默认箭头，避免覆盖接手界面的光标
-fn revoke_surf_cursor(hwnd: HWND) {
+// 空光标也可能是另一图层主动隐藏的。释放捕获后以当前命中窗口的登记为准。
+fn restore_cursor(hit: HWND, owned: bool) {
+    if unsafe { GetCapture().0.is_null() && (owned || GetCursor().0.is_null()) } {
+        apply_win_cursor(surf_cursor(hit.0 as isize));
+    }
+}
+fn revoke_surf_cursor(hwnd: HWND) { revoke_cursor_at(hwnd, cursor_root); }
+fn revoke_cursor_at(hwnd: HWND, root: impl FnOnce() -> HWND) {
     if hwnd.0.is_null() { return; }
     let id = hwnd.0 as isize;
     let had_custom = {
@@ -106,12 +118,12 @@ fn revoke_surf_cursor(hwnd: HWND) {
         v.len() < len
     };
     let captured = unsafe { GetCapture() } == hwnd;
-    let owned = captured || hwnd_owns_cursor(hwnd);
     if captured {
         unsafe { let _ = ReleaseCapture(); }
     }
-    if had_custom && (owned || (unsafe { GetCapture() }.0.is_null() && unsafe { GetCursor() }.0.is_null())) {
-        apply_win_cursor(0);
+    if had_custom {
+        let hit = root();
+        restore_cursor(hit, captured || hit == hwnd);
     }
 }
 fn release_drag_cursor(hwnd: HWND, cursor: u8, release_cap: bool) {
@@ -119,10 +131,7 @@ fn release_drag_cursor(hwnd: HWND, cursor: u8, release_cap: bool) {
     if release_cap && was_cap {
         unsafe { let _ = ReleaseCapture(); }
     }
-    // 拖拽期间隐藏了系统指针且松手/中断后控制已不在本图层、无新捕获者且指针仍隐身时，归还默认箭头而不覆盖其他界面已设的光标
-    if cursor == 2 && unsafe { GetCapture() }.0.is_null() && !hwnd_owns_cursor(hwnd) && unsafe { GetCursor() }.0.is_null() {
-        apply_win_cursor(0);
-    }
+    if cursor == 2 { restore_cursor(cursor_root(), false); }
 }
 
 /// 画过的帧：桌宠的动作来回就那么几十格，再轮到时直接贴上，不用再请显卡画一遍、读回来
@@ -1452,6 +1461,40 @@ mod tests {
         assert_eq!(l.finish_press(&side, pt, more).unwrap(),
             r#"{"name":"p","type":"up","x":98.0,"y":54.0,"button":0,"screen":"b","over":{"screen":"b","x":100,"y":50}}"#);
         assert!(l.finish_press(&side, pt, more).is_none());
+    }
+
+    #[test]
+    fn revoking_another_layer_keeps_the_hovered_cursor() {
+        let _lock = crate::fx::z_test_lock();
+        let a = surface(-28500, false);
+        let b = surface(-28300, false);
+        struct Reset(HWND, HWND, HCURSOR);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                revoke_surf_cursor(self.0);
+                revoke_surf_cursor(self.1);
+                unsafe { SetCursor(Some(self.2)); }
+            }
+        }
+        unsafe {
+            let _reset = Reset(a.hwnd, b.hwnd, SetCursor(None));
+            assert!(GetCapture().0.is_null());
+            sync_surf_cursor(a.hwnd, 2);
+            sync_surf_cursor(b.hwnd, 2);
+            // 注入命中的根窗口，不移动真实鼠标，也不依赖 CI 的屏幕坐标。
+            revoke_cursor_at(a.hwnd, || b.hwnd);
+            assert_eq!(surf_cursor(a.hwnd.0 as _), 0);
+            assert_eq!(surf_cursor(b.hwnd.0 as _), 2);
+            assert!(GetCursor().0.is_null());
+            sync_surf_cursor(b.hwnd, 1);
+            restore_cursor(b.hwnd, false);
+            assert_eq!(GetCursor(), LoadCursorW(None, IDC_HAND).unwrap());
+            revoke_cursor_at(b.hwnd, || b.hwnd);
+            assert_eq!(GetCursor(), LoadCursorW(None, IDC_ARROW).unwrap());
+            SetCursor(None);
+            release_drag_cursor(a.hwnd, 2, true);
+            assert_eq!(GetCursor(), LoadCursorW(None, IDC_ARROW).unwrap());
+        }
     }
 
     #[test]
