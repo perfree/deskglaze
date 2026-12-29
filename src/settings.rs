@@ -938,7 +938,7 @@ impl App {
         let cw = ww - SIDE;
         let (cx, w) = Self::column(ww);
         let rad = self.pop_rad(&p.kind);
-        // 内容区不透光：浅灰的底上放白卡片（深色时是近黑的底上放稍亮的卡片），颜色不受壁纸影响；边栏透出磨砂玻璃
+        // 侧栏保留窗口底色，内容区另铺一层与卡片有明暗差的底色。
         g.clip(Some(R::new(CX, M, cw, h)));
         let ground = if g.pal > 0 { g.base(1.0) } else if g.dark { rgba(0x1C1C1E, 1.0) } else { rgba(0xF2F2F7, 1.0) };
         g.fill(R::new(CX - 40.0, M, cw + 40.0, h), rad, ground);

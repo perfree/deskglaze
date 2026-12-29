@@ -1025,13 +1025,29 @@ pub fn snap(v: f32) -> f32 { let n = v.round(); if (v - n).abs() < 0.01 { n } el
 
 pub fn in_rect(c: POINT, r: RECT) -> bool { c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
 
-pub fn is_desktop(class: &str) -> bool {
-    matches!(class, "Progman" | "WorkerW")
+pub fn transient(class: &str) -> bool {
+    crate::view::is_shell(class) || matches!(class, "#32768" | "IME" | "MSCTFIME UI" | "Xaml_WindowedPopupClass")
 }
 
-pub fn transient(class: &str) -> bool {
-    (!is_desktop(class) && crate::view::is_shell(class))
-        || matches!(class, "#32768" | "IME" | "MSCTFIME UI" | "Xaml_WindowedPopupClass")
+/// 桌面不能否决常驻栏、岛和插件的恢复；是否实际遮挡由调用方按窗口身份判断。
+fn recovery_transient(class: &str) -> bool {
+    !crate::view::desktop_class(class) && (transient(class) || matches!(class, "MultitaskingViewFrame" | "TaskSwitcherWnd"))
+}
+
+/// 仅对顶栏和 Dock，桌面是需要修复的遮挡。菜单、输入法及任务切换界面仍须让行。
+fn chrome_transient(class: &str, desktop: &mut bool) -> bool {
+    *desktop |= crate::view::desktop_class(class);
+    recovery_transient(class)
+}
+
+fn chrome_repair(coverage: Coverage, desktop: bool, topmost: bool) -> Option<&'static str> {
+    match coverage {
+        Coverage::SkipRaise => None,
+        _ if desktop => Some("桌面遮挡"),
+        _ if !topmost => Some("置顶标记丢失"),
+        Coverage::Covered => Some("普通窗口遮挡"),
+        Coverage::Clear => None,
+    }
 }
 
 /// 带着置顶标记
@@ -1066,7 +1082,7 @@ pub(crate) enum Coverage { Clear, Covered, SkipRaise }
 
 /// 无关窗口不占用遮挡判断的预算。窗口链在遍历中可能改变，另设硬上限。
 fn scan_above<T: Copy>(mut windows: impl Iterator<Item = Result<T>>, relevant: impl Fn(T) -> Option<RECT>,
-    temporary: impl Fn(T) -> bool, mut counts: impl FnMut(T, RECT) -> bool) -> Coverage {
+    mut temporary: impl FnMut(T) -> bool, mut counts: impl FnMut(T, RECT) -> bool) -> Coverage {
     let mut checked = 0;
     let mut covered = false;
     for _ in 0..1024 {
@@ -1323,6 +1339,22 @@ impl Surface {
     }
     /// 玻璃底窗虽穿透鼠标，也能遮住插件。只给指定窗口放宽穿透检查。
     pub(crate) fn coverage_including(&self, area: RECT, include: impl Fn(HWND) -> bool, counts: impl FnMut(HWND, RECT) -> bool) -> Coverage {
+        self.coverage_with(area, include, |_, class| recovery_transient(class), counts)
+    }
+    pub(crate) fn chrome_repair_reason(&self) -> Option<&'static str> {
+        if self.band != Band::Top || !self.shown.get() || self.w <= 0 || self.h <= 0 { return None; }
+        let mut desktop = false;
+        let coverage = self.coverage_with(self.bounds(), |_| false, |h, class| {
+            // 第三方也能注册同名宿主。只有系统桌面才可以越过置顶标记触发修复。
+            let mut candidate = false;
+            let temporary = chrome_transient(class, &mut candidate);
+            desktop |= candidate && crate::app::is_desktop_window(h);
+            temporary
+        }, |h, _| !on_top(h));
+        chrome_repair(coverage, desktop, !self.lost_topmost())
+    }
+    fn coverage_with(&self, area: RECT, include: impl Fn(HWND) -> bool, mut temporary: impl FnMut(HWND, &str) -> bool,
+        counts: impl FnMut(HWND, RECT) -> bool) -> Coverage {
         if !self.shown.get() { return Coverage::SkipRaise; }
         if area.left >= area.right || area.top >= area.bottom { return Coverage::Clear; }
         #[cfg(feature = "shot")]
@@ -1342,7 +1374,7 @@ impl Surface {
             (IsWindowVisible(p).as_bool() && GetWindowRect(p, &mut r).is_ok()
                 && (intercepts(area, r, GetWindowLongW(p, GWL_EXSTYLE) as u32) || overlaps(area, r) && include(p))
                 && crate::tasks::cloaked(p) == 0).then_some(r)
-        }, |p| transient(&crate::tasks::class_of(p)), counts)
+        }, |p| temporary(p, &crate::tasks::class_of(p)), counts)
     }
     /// 只检查需要接收输入的区域，不把透明的标签留白算成遮挡。
     pub fn covered_by(&self, area: RECT, ignore: impl Fn(HWND) -> bool) -> bool {
@@ -1989,6 +2021,15 @@ fn follow_after(prev: Result<Option<HWND>>, is_top: impl Fn(HWND) -> bool) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 上游实窗测试在同一个句柄上切换到普通层。生产窗口的 Band 仍在创建时确定。
+    impl Surface {
+        fn normal(&mut self) {
+            self.band = Band::Normal;
+            assert!(self.raise_checked());
+            assert!(!on_top(self.hwnd));
+        }
+    }
     /// 单独运行，区分画布扩容、首次 Present、销毁交换链和驱动设备的成本。
     /// cargo test gpu_panel_lifetime -- --ignored --nocapture --test-threads=1
     #[test]
@@ -2152,8 +2193,8 @@ mod tests {
         assert_eq!(check(left), Coverage::Covered);
         assert_eq!(check(right), Coverage::SkipRaise);
         // Win+D 升起的桌面壳层不能阻断置顶栏/Dock/插件图层恢复
-        assert!(is_desktop("Progman") && is_desktop("WorkerW"));
-        assert!(!transient("Progman") && !transient("WorkerW"));
+        assert!(crate::view::desktop_class("Progman") && crate::view::desktop_class(crate::view::WORKER_CLASS));
+        assert!(!recovery_transient("Progman") && !recovery_transient(crate::view::WORKER_CLASS));
     }
 
     #[test]
@@ -2439,6 +2480,88 @@ mod tests {
         let orig = pm;
         premultiply_if_straight(&mut pm);
         assert_eq!(pm, orig);
+    }
+
+    #[test]
+    fn desktop_repair_only_affects_covered_chrome_and_yields_to_menus() {
+        let screen = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let main = RECT { left: 0, top: 0, right: 2880, bottom: 1920 };
+        let check = |area: RECT, windows: &[(RECT, &str)], topmost| {
+            let mut desktop = false;
+            let coverage = scan_above(windows.iter().copied().map(Ok),
+                |(r, _)| intercepts(area, r, 0).then_some(r),
+                |(_, class)| chrome_transient(class, &mut desktop), |_, _| false);
+            chrome_repair(coverage, desktop, topmost)
+        };
+        for area in [RECT { bottom: 40, ..screen }, RECT { top: 995, ..screen }] {
+            for cls in ["Progman", "WorkerW", "SHELLDLL_DefView", "#32769"] {
+                assert!(transient(cls)); // 普通弹层仍保留原来的避让规则
+                assert!(check(area, &[(screen, cls)], true).is_some());
+                assert!(check(area, &[(main, cls)], true).is_none());
+                for menu in ["#32768", "IME", "MSCTFIME UI", "Windows.UI.Core.CoreWindow", "TaskSwitcherWnd"] {
+                    assert!(check(area, &[(screen, cls), (screen, menu)], false).is_none());
+                    assert!(check(area, &[(screen, cls), (main, menu)], true).is_some());
+                }
+            }
+        }
+        assert!(chrome_repair(Coverage::Clear, false, true).is_none());
+        assert!(chrome_repair(Coverage::Covered, false, true).is_some());
+        assert!(chrome_repair(Coverage::SkipRaise, true, false).is_none());
+    }
+
+    #[test]
+    #[cfg(not(feature = "shot"))]
+    fn chrome_restores_lost_topmost_on_its_own_window() {
+        let _lock = crate::fx::z_test_lock();
+        let mut bar = Surface::bare(w!("STATIC"), false, 1.25).unwrap();
+        bar.place(-24000, -24000, 80, 16);
+        assert!(bar.chrome_repair_reason().is_none());
+        bar.show(true);
+        unsafe { SetWindowPos(bar.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap(); }
+        assert!(!on_top(bar.hwnd) && bar.chrome_repair_reason().is_some());
+        bar.raise();
+        assert!(on_top(bar.hwnd) && bar.chrome_repair_reason().is_none());
+        bar.normal();
+        assert!(bar.chrome_repair_reason().is_none());
+    }
+
+    #[test]
+    #[cfg(not(feature = "shot"))]
+    fn chrome_ignores_non_shell_host_but_repairs_its_own_glass_behind_it() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let name = HSTRING::from(crate::view::WORKER_CLASS);
+            let class = PCWSTR(name.as_ptr());
+            let hi = GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: class, ..Default::default() });
+            let mut bar = Surface::bare(w!("Static"), false, 1.0).unwrap();
+            let glass = bar.test_under();
+            let mut host = Surface::bare(class, false, 1.0).unwrap();
+            for s in [&mut bar, &mut host] {
+                s.place(-27500, -27500, 80, 16);
+                for h in s.under().into_iter().chain([s.hwnd]) {
+                    SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA).unwrap();
+                    SetWindowPos(h, None, s.x, s.y, s.w, s.h, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+                }
+                s.show(true);
+                crate::zorder::pin_for_test(s.hwnd);
+            }
+            assert_eq!(crate::tasks::class_of(host.hwnd), crate::view::WORKER_CLASS);
+            assert!(!crate::app::is_desktop_window(host.hwnd));
+            assert_eq!(bar.coverage(bar.bounds(), |h, _| h == host.hwnd), Coverage::Covered);
+            assert_eq!(bar.chrome_repair_reason(), None);
+            SetWindowPos(glass, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            assert!(on_top(bar.hwnd) && !on_top(glass));
+            assert_eq!(bar.chrome_repair_reason(), Some("置顶标记丢失"));
+            // 只模拟外部进程的归属，窗口身份、遮挡扫描和相对定位都走真实路径。
+            assert!(crate::app::raise_residents_with(&[&bar], |h| h == host.hwnd, crate::app::is_desktop_window));
+            assert_eq!(bar.chrome_repair_reason(), None);
+            let ranks = crate::layer::win_z_ranks();
+            let rank = |h: HWND| ranks[&(h.0 as isize)];
+            assert!(rank(host.hwnd) < rank(bar.hwnd) && rank(bar.hwnd) < rank(glass));
+        }
     }
 
     #[test]

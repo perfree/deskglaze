@@ -1320,11 +1320,8 @@ impl App {
         match k {
             Kind::Apps if c.apps_style > 0 => (c.apps_style - 1, c.apps_alpha),
             Kind::Switcher if c.switcher_style > 0 => (c.switcher_style - 1, c.switcher_alpha),
-            // 设置窗口字多、开得久：边栏是磨砂的，而且浓一些，什么壁纸上都看得清
-            Kind::Settings => match self.g.panel() {
-                (crate::config::LIQUID | crate::config::FROST, a) => (crate::config::FROST, a.max(if self.g.dark { 0.66 } else { 0.72 })),
-                x => x,
-            },
+            // 设置窗口始终使用不透明底色，避免侧栏透出后面的窗口。
+            Kind::Settings => (crate::config::SOLID, 1.0),
             _ if c.panel_style > 0 => (c.panel_style - 1, c.panel_alpha),
             _ => self.g.panel(),
         }

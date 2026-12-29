@@ -513,8 +513,10 @@ fn place_of(h: HWND) -> Option<RECT> {
         }
     }
 }
+#[cfg(test)]
 fn hits(r: RECT, s: RECT) -> bool { r.right > s.left && r.left < s.right && r.bottom > s.top && r.top < s.bottom }
 /// 矩形是否完全离开这些屏幕
+#[cfg(test)]
 fn lost_on(r: RECT, screens: &[RECT]) -> bool { r.right > r.left && r.bottom > r.top && !screens.iter().any(|s| hits(r, *s)) }
 fn lost(h: HWND) -> bool {
     let Some(r) = place_of(h) else { return false };

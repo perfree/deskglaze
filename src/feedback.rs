@@ -61,7 +61,7 @@ pub fn about(c: &Config) -> Vec<String> {
         versions(),
         t!("bug.gpu", cards()),
         t!("bug.screens", screens),
-        t!("bug.options", format!("style={} palette={} bar={}/{} dock={}/{} genie={} wobble={} hide_taskbar={} tray_host={} admin={} lang={}", c.style, c.palette, b(c.bar), c.bar_pos, b(c.dock), c.dock_pos, b(c.genie), b(c.wobble), b(c.hide_taskbar), b(c.tray_host), b(c.admin), c.lang)),
+        t!("bug.options", format!("style={} palette={} bar={}/{} dock={}/{} genie={} wobble={} hide_taskbar={} tray_host={} admin={} lang={} bar_auto={}/{} dock_auto={}/{}", c.style, c.palette, b(c.bar), c.bar_pos, b(c.dock), c.dock_pos, b(c.genie), b(c.wobble), b(c.hide_taskbar), b(c.tray_host), b(c.admin), c.lang, b(c.bar_autohide), c.bar_hide_when, b(c.autohide), c.hide_when)),
         t!("bug.plugins", if c.plugins.is_empty() { "-".into() } else { c.plugins.join(", ") }),
     ]
 }

@@ -976,13 +976,14 @@ fn prev_match_color(over: Option<(u8, u32)>) -> Option<u32> {
 }
 
 pub(crate) fn is_desktop_window(p: HWND) -> bool {
+    if p == unsafe { GetDesktopWindow() } { return true; }
     let Some((shell, pid)) = crate::layer::desktop_shell() else { return false };
     if p == shell { return true; }
     if taskbar::pid_of(p) != pid { return false; }
     let mut name = [0u16; 32];
     let n = unsafe { GetClassNameW(p, &mut name) } as usize;
     let class = &name[..n];
-    (class.iter().copied().eq("WorkerW".encode_utf16()) || class.iter().copied().eq("Progman".encode_utf16()))
+    (class.iter().copied().eq(view::WORKER_CLASS.encode_utf16()) || class.iter().copied().eq("Progman".encode_utf16()))
         && crate::layer::hosts_desktop(p, pid)
 }
 
@@ -2216,12 +2217,24 @@ impl App {
         if n != self.bar.over { self.bar.over = n; self.draw_bar(); }
     }
 
-    fn check_full(&mut self) {
+    fn check_full(&mut self) { self.check_full_for(unsafe { GetForegroundWindow() }); }
+
+    pub(crate) fn check_full_for(&mut self, foreground: HWND) {
         let (was, mut any) = (self.full, false);
+        let front = view::FullWindow::read(foreground);
         self.each(|a| {
-            a.full_win = a.full_now();
+            let previous = a.full_win;
+            a.full_win = a.full_now(&front);
             let full = a.full_win != 0;
             if full == a.full { return; }
+            // 只记多屏上的状态变化，限制日志量，不采集标题和进程路径。
+            static CHANGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if !a.rest.is_empty() && CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                let s = a.screen;
+                let class = tasks::class_of(tasks::hw(if full { a.full_win } else { previous }));
+                log(&format!("全屏避让 {} 屏幕=({}, {}) {}×{} 窗口类={class}", if full { "进入" } else { "退出" },
+                    s.left, s.top, s.right - s.left, s.bottom - s.top));
+            }
             any = true;
             a.full = full;
             // check_reserve 跳过全屏的显示器，副屏单独退出全屏也要补查。
@@ -3047,12 +3060,13 @@ impl App {
     /// 顶栏、Dock、岛丢失置顶标记或被未置顶窗口/系统桌面壳盖住时提回去；外部主动置顶窗口（屏幕键盘、画中画、便签等）与系统菜单、输入法均保持避让
     fn lift_sunk(&self) {
         if !crate::dock::live_cursor() { return; }
-        let sunk = |s: &Surface| s.lost_topmost() || s.coverage(s.bounds(), |h, _| sunk_occluder(h)) == Coverage::Covered;
         let mut lost = Vec::new();
         let views = std::iter::once((self.full, &self.bar, &self.dock)).chain(self.rest.iter().map(|v| (v.full, &v.bar, &v.dock)));
         for (_, b, d) in views.filter(|v| !v.0) {
-            if b.surf.shown.get() && !b.hidden() && sunk(&b.surf) { lost.push(&b.surf); }
-            if d.surf.shown.get() && !d.hidden() && sunk(&d.surf) { lost.push(&d.surf); }
+            for (name, surface, hidden) in [("顶栏", &b.surf, b.hidden()), ("Dock", &d.surf, d.hidden())] {
+                if hidden { continue; }
+                if let Some(reason) = surface.chrome_repair_reason() { lost.push((surface, name, reason)); }
+            }
         }
         // 图层首次出现时可能因系统菜单暂缓重排，菜单关闭后也要能补回岛和音柱。
         let layer = |h| self.layers.iter().any(|l| l.surf.shown.get() && l.surf.contains_hwnd(h));
@@ -3061,8 +3075,11 @@ impl App {
         if lost.is_empty() && !isle { return; }
         // 留下现场，方便找是谁弄乱的；只记类名，记几次就够了
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 { log(&format!("窗口次序乱了，重新置顶: {}", gfx::band_edge())); }
-        for s in lost {
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+            let details = lost.iter().map(|(s, name, reason)| format!("{name}({}, {}) {reason}", s.x, s.y)).collect::<Vec<_>>().join(" ");
+            log(&format!("窗口次序乱了，重新置顶: {details} {}", gfx::band_edge()));
+        }
+        for (s, _, _) in lost {
             if raise_residents(&[s]) {
                 self.raise_view_chrome(s);
             }

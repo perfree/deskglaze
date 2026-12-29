@@ -874,6 +874,41 @@ pub fn run() {
                     say("菜单边缘重入、相邻切换、再次点击通过".into());
                 });
             }
+            // DESKGLAZE_SCREENS=1：只向测试实例注入桌面焦点和 Dock 空白点击，不动真实鼠标。
+            "screenfocus" => {
+                let desktop = unsafe { GetShellWindow() };
+                let list = |phase: &str| with(|a| a.each(|a| say(format!(
+                    "{phase} 屏={:?} {:?} x{} 全屏={} 顶栏={} Dock={}", a.at, a.screen, a.scale, a.full,
+                    a.bar.surf.shown.get() && !a.bar.hidden(), a.dock.visible_plate().is_some()))));
+                with(|a| a.check_full_for(desktop));
+                pump(400);
+                list("桌面焦点");
+                with(|a| for i in 0..a.rest.len() {
+                    a.at_view(Some(i), |a| {
+                        let Some(r) = a.dock.visible_plate() else { return say("副屏 Dock 不可见".into()) };
+                        let bounds = a.dock.surf.bounds();
+                        let y = (r.top + r.bottom) / 2 - bounds.top;
+                        let blank = (r.left + 1..r.right - 1).map(|x| x - bounds.left).find(|x| {
+                            let (u, v) = a.dock.pt(*x, y);
+                            a.dock.plate.has(u, v) && a.dock.at(u, v).is_none()
+                        });
+                        let Some(x) = blank else { return say("没有找到 Dock 空白处".into()) };
+                        a.dock_down(0, x, y);
+                        a.dock_up(0, x, y);
+                        say(format!("副屏 {i} 点击 Dock 空白处 ({x}, {y})"));
+                    });
+                });
+                with(|a| a.check_full_for(desktop));
+                pump(400);
+                list("点击后");
+                FULL.store(true, std::sync::atomic::Ordering::Relaxed);
+                with(|a| a.check_full_for(desktop));
+                list("模拟全屏");
+                FULL.store(false, std::sync::atomic::Ordering::Relaxed);
+                with(|a| a.check_full_for(desktop));
+                pump(900);
+                list("返回桌面");
+            }
             // 多显示器（先设 DESKGLAZE_SCREENS=1）：各屏的位置和内容、面板开在哪、开关、换主位
             "screens" => {
                 let inside = |s: RECT, f: &gfx::Surface| f.x >= s.left - 40 && f.y >= s.top - 40 && f.x + f.w <= s.right + 40 && f.y + f.h <= s.bottom + 40;
