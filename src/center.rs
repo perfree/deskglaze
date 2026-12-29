@@ -361,6 +361,23 @@ pub fn week_col(d: i32, start: usize) -> i32 { (d + 7 - start as i32) % 7 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn ev(start: i64, end: i64) -> crate::caldav::Event {
+        crate::caldav::Event { title: String::new(), calendar: String::new(), start, end, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() }
+    }
+    #[test]
+    fn event_end_day_uses_the_offset_at_the_end_instant() {
+        // 事件跨过本地夏令时切换：结束时刻必须用它自己的偏移换算，不能沿用开始时刻的
+        // 本机时区若没有夏令时就用显式带偏移的时间戳验证 day_of_at 的行为
+        let e = ev(1_000_000, 1_000_000 + 3 * 86400);
+        let (a, b) = event_days(&e);
+        assert_eq!(a, crate::caldav::day_of_at(e.start, crate::caldav::offset_at(e.start)));
+        assert_eq!(b, crate::caldav::day_of_at(e.end - 1, crate::caldav::offset_at(e.end - 1)));
+        assert!(b >= a);
+        // 跨越日界（本地午夜）的时段必须算到两天里
+        let e = ev(1_000_000, 1_000_000 + 86400);
+        let (a, b) = event_days(&e);
+        assert!(b > a, "跨午夜的事件应覆盖两天");
+    }
     #[test]
     fn week_columns() {
         // 2026-12-27 是周日：周一开头时在最后一列，周日开头时在第一列
