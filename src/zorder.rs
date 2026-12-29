@@ -78,9 +78,10 @@ const DESKTOP_SETTLE: u32 = 250;
 const EXPIRE: u32 = 2000;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Phase { Pinned, Starting, Minimized, Restoring(u32), Flipped(u32) }
+enum Phase { Pinned, Skipped, Starting, Minimized, Restoring(u32), Flipped(u32) }
 impl Phase {
     fn pending(self) -> bool { matches!(self, Self::Restoring(_) | Self::Flipped(_)) }
+    fn exempt(self) -> bool { matches!(self, Self::Pinned | Self::Skipped) }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -103,7 +104,7 @@ fn record(h: HWND) -> Option<Restore> {
     RESTORES.lock().unwrap().iter().copied().find(|r| r.win == win)
 }
 
-pub fn restoring(h: HWND) -> bool { record(h).is_some_and(|r| r.phase != Phase::Pinned) }
+pub fn restoring(h: HWND) -> bool { record(h).is_some_and(|r| !r.phase.exempt()) }
 
 /// 眼线程可能比界面线程早几帧，只记前驱避让时间，不消费还原记录。
 pub fn settling(h: HWND, at: u32) {
@@ -167,18 +168,19 @@ pub fn sweep() {
 }
 
 /// 主窗一旦置顶，普通的附属窗口也会一起置顶。因此只能在收起前检查独立置顶的浮窗。
-fn pinned_popup(h: HWND, limit: usize) -> bool {
+fn pinned_popup(h: HWND, limit: usize) -> Option<bool> {
     unsafe {
         let mut cur = GetTopWindow(None).ok();
         for _ in 0..limit {
-            let Some(p) = cur else { return false };
-            if p == h { return false; }
+            let Some(p) = cur else { return Some(false) };
+            if p == h { return Some(false); }
             if on_top(p) && IsWindowVisible(p).as_bool() && GetWindow(p, GW_OWNER).is_ok_and(|o| o == h || GetAncestor(o, GA_ROOTOWNER) == h) {
-                return true;
+                return Some(true);
             }
             cur = GetWindow(p, GW_HWNDNEXT).ok();
         }
-        false
+        // 预算耗尽时只知道已扫描的部分。下一项已是主窗或链尾则无需再查。
+        (cur.is_none() || cur == Some(h)).then_some(false)
     }
 }
 
@@ -186,21 +188,27 @@ pub fn minimized(h: HWND, event: Option<u32>) {
     if cfg!(feature = "shot") { return; }
     let win = identity(h);
     if win.pid == 0 || win.pid == std::process::id() { return; }
-    track_minimize(win, event);
+    track_minimize(win, event, 2048);
 }
 
-fn track_minimize(win: Window, event: Option<u32>) {
+fn track_minimize(win: Window, event: Option<u32>, limit: usize) {
     let h = hw(win.id);
     let iconic = unsafe { IsIconic(h) }.as_bool();
-    if event.is_none() && (!iconic || record(h).is_some_and(|r| matches!(r.phase, Phase::Minimized | Phase::Pinned))) { return; }
+    if event.is_none() && (!iconic || record(h).is_some_and(|r| r.phase == Phase::Minimized || r.phase.exempt())) { return; }
     if !unsafe { IsWindowVisible(h) }.as_bool() || !application(h) { return; }
     let start = event.unwrap_or_else(|| unsafe { GetTickCount() });
-    let normal = ordinary(h);
-    let pinned = !normal || pinned_popup(h, 2048);
+    let pinned = if ordinary(h) { pinned_popup(h, limit) } else { Some(true) };
     update(|v| remember(v, win, start, event.is_some(), iconic, pinned));
 }
 
-fn remember(v: &mut Vec<Restore>, win: Window, start: u32, event: bool, iconic: bool, pinned: bool) {
+fn remember(v: &mut Vec<Restore>, win: Window, start: u32, event: bool, iconic: bool, pinned: Option<bool>) {
+    // 未扫完时守住这轮记录，防止巡检重新登记。下次最小化独立判断。
+    let phase = |carried: bool| match pinned {
+        None => Phase::Skipped,
+        Some(true) if !carried => Phase::Pinned,
+        _ if iconic => Phase::Minimized,
+        _ => Phase::Starting,
+    };
     let mut carried = false;
     if let Some(i) = v.iter().position(|r| r.win.id == win.id) {
         let old = v[i];
@@ -208,16 +216,15 @@ fn remember(v: &mut Vec<Restore>, win: Window, start: u32, event: bool, iconic: 
             if (start.wrapping_sub(old.start) as i32) < 0 { return; }
             // 巡检有可能恰好落在还原通知和最小化标志清除之间，不能覆盖这轮观察。
             if !event {
-                if old.phase == Phase::Starting { v[i].phase = if pinned && !old.carried { Phase::Pinned } else { Phase::Minimized }; }
+                if old.phase == Phase::Starting { v[i].phase = phase(old.carried); }
                 return;
             }
             // 连按显示桌面时，上轮还没来得及撤掉的置顶不能当作用户原有的置顶。
-            carried = pinned && (old.phase.pending() || old.carried);
+            carried = pinned == Some(true) && (old.phase.pending() || old.carried);
         }
         v.swap_remove(i);
     }
-    let phase = if pinned && !carried { Phase::Pinned } else if iconic { Phase::Minimized } else { Phase::Starting };
-    v.push(Restore { win, start, phase, carried });
+    v.push(Restore { win, start, phase: phase(carried), carried });
 }
 
 #[derive(PartialEq, Debug)]
@@ -297,7 +304,7 @@ pub fn restored(h: HWND, at: u32, foreground: bool) {
     let Some(candidate) = record(h) else { return };
     if (at.wrapping_sub(candidate.start) as i32) < 0 { return; }
     let iconic = unsafe { IsIconic(h).as_bool() };
-    if candidate.phase == Phase::Pinned {
+    if candidate.phase.exempt() {
         if !iconic { update(|v| v.retain(|x| *x != candidate)); }
         return;
     }
@@ -358,24 +365,24 @@ mod tests {
     fn rapid_minimizes_preserve_the_original_band() {
         let win = Window { id: 1, pid: 2, tid: 3 };
         let mut v = vec![];
-        remember(&mut v, win, 5, true, true, true);
-        remember(&mut v, win, 12, false, true, false);
+        remember(&mut v, win, 5, true, true, Some(true));
+        remember(&mut v, win, 12, false, true, Some(false));
         assert_eq!(v[0].phase, Phase::Pinned);
-        remember(&mut v, win, 30, true, false, false);
-        remember(&mut v, win, 31, false, true, false);
+        remember(&mut v, win, 30, true, false, Some(false));
+        remember(&mut v, win, 31, false, true, Some(false));
         assert_eq!(v[0].phase, Phase::Minimized);
         for at in [50, 80, 110, 140] {
             v[0].phase = if at == 80 { Phase::Restoring(at) } else { Phase::Flipped(at) };
-            remember(&mut v, win, at, false, true, true);
+            remember(&mut v, win, at, false, true, Some(true));
             assert!(v[0].phase.pending());
-            remember(&mut v, win, at + 1, true, false, true);
+            remember(&mut v, win, at + 1, true, false, Some(true));
             assert_eq!(v[0].phase, Phase::Starting);
-            remember(&mut v, win, at + 3, false, true, true);
-            remember(&mut v, win, at - 5, true, true, true);
+            remember(&mut v, win, at + 3, false, true, Some(true));
+            remember(&mut v, win, at - 5, true, true, Some(true));
             assert_eq!(v[0].phase, Phase::Minimized);
             assert_eq!(v[0].start, at + 1);
         }
-        remember(&mut v, Window { tid: 7, ..win }, 200, true, true, true);
+        remember(&mut v, Window { tid: 7, ..win }, 200, true, true, Some(true));
         assert_eq!(v[0].phase, Phase::Pinned);
     }
 
@@ -431,7 +438,7 @@ mod tests {
             assert!(application(app) && !application(finder));
             assert!(raised(desk, relevant));
             let now = GetTickCount();
-            track_minimize(identity(app), Some(now.wrapping_sub(2200)));
+            track_minimize(identity(app), Some(now.wrapping_sub(2200)), 2048);
             assert_eq!(record(app).unwrap().phase, Phase::Starting);
             let _ = ShowWindow(app, SW_SHOWMINNOACTIVE);
             sweep();
@@ -452,6 +459,31 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_popup_scan_skips_only_this_restore() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            let h = make(WINDOW_EX_STYLE(0), None);
+            let _fixture = Fixture(h);
+            show_normal(h, HWND_TOP);
+            // 至少两个前驱，不依赖测试机上是否有其他窗口。
+            for _ in 0..2 { show_normal(make(WS_EX_NOACTIVATE, Some(h)), HWND_TOP); }
+            assert_eq!(pinned_popup(h, 1), None);
+            assert_eq!(pinned_popup(h, 2048), Some(false));
+            let win = identity(h);
+            track_minimize(win, Some(GetTickCount()), 1);
+            assert_eq!(record(h).unwrap().phase, Phase::Skipped);
+            assert!(!restoring(h));
+            update(|v| remember(v, win, GetTickCount(), false, true, Some(false)));
+            pin_for_test(h);
+            restored(h, GetTickCount(), false);
+            assert!(on_top(h) && record(h).is_none());
+            SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, KEEP).unwrap();
+            track_minimize(win, Some(GetTickCount()), 2048);
+            assert_eq!(record(h).unwrap().phase, Phase::Starting);
+        }
+    }
+
+    #[test]
     fn only_a_preexisting_pinned_popup_vetoes_demotion() {
         let _lock = crate::fx::z_test_lock();
         unsafe {
@@ -464,9 +496,8 @@ mod tests {
             show_normal(h, HWND_TOP);
             show_normal(popup, HWND_TOP);
             assert_eq!(GetWindow(popup, GW_OWNER).unwrap(), h);
-            // 扫描预算耗尽时，没见到置顶附属窗就不能否决还原。
-            assert!(!pinned_popup(h, 1));
-            let track = || track_minimize(identity(h), Some(GetTickCount()));
+            assert_eq!(pinned_popup(h, 2048), Some(false));
+            let track = || track_minimize(identity(h), Some(GetTickCount()), 2048);
             track();
             assert!(restoring(h));
             settling(h, GetTickCount());
@@ -478,6 +509,7 @@ mod tests {
             assert!(ordinary(popup), "附属窗未随主窗退回普通层");
             pin_for_test(popup);
             assert!(ordinary(h));
+            assert_eq!(pinned_popup(h, 2048), Some(true));
             track();
             assert_eq!(record(h).unwrap().phase, Phase::Pinned);
             assert!(!restoring(h));
@@ -510,11 +542,11 @@ mod tests {
             SetPropW(h, mark, Some(HANDLE(1 as _))).unwrap();
             show_normal(h, HWND_TOP);
             pin_for_test(h);
-            update(|v| remember(v, Window { tid: win.tid + 1, ..win }, GetTickCount(), true, true, false));
+            update(|v| remember(v, Window { tid: win.tid + 1, ..win }, GetTickCount(), true, true, Some(false)));
             restored(h, GetTickCount(), false);
             assert!(on_top(h), "线程身份不一致时不应降层");
             assert!(!restoring(h));
-            update(|v| remember(v, win, GetTickCount(), true, true, false));
+            update(|v| remember(v, win, GetTickCount(), true, true, Some(false)));
             restored(h, GetTickCount(), true);
             assert!(on_top(h));
             assert!(matches!(record(h).unwrap().phase, Phase::Flipped(_)));
