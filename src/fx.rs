@@ -18,7 +18,6 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::*;
-
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
@@ -343,6 +342,7 @@ pub fn on_buttons(h: HWND) -> bool {
     on_buttons_at(h, p)
 }
 pub fn on_buttons_at(h: HWND, p: POINT) -> bool {
+    if !enabled(MINIMIZE | CLOSE) { return false; }
     let Some(f) = frame(h) else { return false };
     let s = unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0;
     let (x, y) = (p.x as f32, p.y as f32);
@@ -375,6 +375,12 @@ fn pressed(h: HWND) -> bool {
     unsafe {
         let _ = GetCursorPos(&mut p);
         SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(((p.y as i16 as i32) << 16 | (p.x as u16 as i32)) as isize), SMTO_ABORTIFHUNG, 30, Some(&mut r));
+    }
+    let mask = ACTIONS.load(Ordering::Relaxed);
+    if mask & (MINIMIZE | CLOSE) != (MINIMIZE | CLOSE) {
+        let Some(f) = frame(h) else { return false };
+        let scale = unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0;
+        if !button_enabled(r as u32, (f.r - p.x as f32) / scale, mask) { return false; }
     }
     !matches!(r as u32, HTCAPTION | HTSYSMENU | HTMENU | HTMAXBUTTON | HTHELP | HTLEFT..=HTBORDER)
 }
@@ -441,13 +447,27 @@ pub fn visible_main(owner: isize) -> Option<isize> {
 // 所以分两步：窗口刚创建（或刚隐藏）、还没显示时，先关掉它的系统动画，并趁应用处理消息的空当提前藏好；
 // 没能提前藏的，露面的瞬间立刻藏。都没赶上就不做我们的动画，保证只出现一次。
 
+// 预藏窗口时就区分打开和还原，禁用的动作必须保持系统原状。
+const MINIMIZE: u32 = 1;
+const OPEN: u32 = 2;
+const CLOSE: u32 = 4;
+static ACTIONS: AtomicU32 = AtomicU32::new(MINIMIZE | OPEN | CLOSE);
+fn enabled(action: u32) -> bool { ACTIONS.load(Ordering::Relaxed) & action != 0 }
+fn action_mask(o: &crate::config::Opts) -> u32 {
+    (o.genie_min as u32 * MINIMIZE) | (o.genie_open as u32 * OPEN) | (o.genie_close as u32 * CLOSE)
+}
+pub fn configure(o: &crate::config::Opts) {
+    ACTIONS.store(action_mask(o), Ordering::Relaxed);
+}
+
 static ARMED: AtomicBool = AtomicBool::new(false);
 static HUSH: AtomicU64 = AtomicU64::new(0);
 static EYE: AtomicIsize = AtomicIsize::new(0);
 /// 已藏住、还没开始动画的窗口：(窗口, 时间, 是否实际施加过 fade)
 static HELD: Mutex<Vec<(isize, Instant, bool)>> = Mutex::new(Vec::new());
-/// 还没显示、已关掉系统动画的窗口：(窗口, 何时创建或隐藏, 是否已提前藏好或遮罩, 是否实际施加过 fade)
-static PREP: Mutex<Vec<(isize, Instant, bool, bool)>> = Mutex::new(Vec::new());
+/// 还没显示、已关掉系统动画的窗口：(窗口, 何时创建或隐藏, 是否已提前藏好或遮罩, 是否实际施加过 fade, 对应 OPEN 或 MINIMIZE)
+type PreparedWindow = (isize, Instant, bool, bool, u32);
+static PREP: Mutex<Vec<PreparedWindow>> = Mutex::new(Vec::new());
 /// 这么久还没显示就不再等，恢复原样
 const WAIT: Duration = Duration::from_secs(4);
 const HOLD: Duration = Duration::from_millis(800);
@@ -972,6 +992,12 @@ pub fn eye(ui: HWND) {
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             if m.hwnd.0.is_null() && m.message == EYE_ON {
                 if hook[0].0.is_null() { hook = watch(); }
+                let disabled: Vec<_> = PREP.lock().unwrap().extract_if(.., |x| !enabled(x.4)).collect();
+                for (id, _, _, faded, _) in disabled {
+                    shield_down(id, false);
+                    plate_drop(id);
+                    release_or_defer(id, faded);
+                }
                 tune(GetForegroundWindow());
             } else if m.hwnd.0.is_null() && m.message == EYE_LOOK {
                 tune(GetForegroundWindow());
@@ -992,7 +1018,7 @@ pub fn eye(ui: HWND) {
                 plate_swap(None);
                 // 不再收得到「显示了」「销毁了」：正照看着的窗口全部恢复原样
                 let v = std::mem::take(&mut *PREP.lock().unwrap());
-                for (id, _, _, faded) in v { release_or_defer(id, faded); }
+                for (id, _, _, faded, _) in v { release_or_defer(id, faded); }
             } else if m.message == WM_TIMER {
                 let mut v = HELD.lock().unwrap();
                 // 只看一次时间：分两次看，刚好在中间到期的会既不保留也不恢复
@@ -1061,7 +1087,7 @@ fn exe_matches(proc_path: &str, want: &str) -> bool {
 /// 可能是应用主窗口的预备候选：排除不可调大小、置顶、工具窗口及无标题的内部隐藏辅助窗口（如 Chromium 的 Chrome_WidgetWin_0），
 /// 避免给不会显示出来的辅助窗口误挂 DeskGlaze.Shield 遮住真实主窗口。
 unsafe fn prep_candidate(h: HWND) -> bool {
-    can_prep(IsWindowVisible(h).as_bool(), IsIconic(h).as_bool())
+    enabled(if IsIconic(h).as_bool() { MINIMIZE } else { OPEN }) && can_prep(IsWindowVisible(h).as_bool(), IsIconic(h).as_bool())
         && maybe_main(h)
         && (GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0)
         && !menuish(h)
@@ -1125,6 +1151,8 @@ fn prep_pid(pid: u32) -> bool {
     let mut touched = false;
     for id in targets {
         let h = hw(id);
+        let action = if unsafe { IsIconic(h) }.as_bool() { MINIMIZE } else { OPEN };
+        if !enabled(action) { continue; }
         let already_faded = PREP.lock().unwrap().iter().find(|x| x.0 == id).is_some_and(|x| x.3);
         // 有画面在飞时拍背景遮罩会把它们拍进去：藏得住的窗口就只藏、不铺遮罩
         let shielded = if lead == Some(id) && needs_shield(h) && (FLYING.load(Ordering::Relaxed) == 0 || stripper(h) || layered(h)) { shield_up(id) } else { false };
@@ -1141,8 +1169,8 @@ fn prep_pid(pid: u32) -> bool {
         if ok {
             let mut v = PREP.lock().unwrap();
             match v.iter_mut().find(|x| x.0 == id) {
-                Some(x) => { x.1 = Instant::now(); x.2 = true; x.3 = faded; }
-                None => v.push((id, Instant::now(), true, faded)),
+                Some(x) => { x.1 = Instant::now(); x.2 = true; x.3 = faded; x.4 = action; }
+                None => v.push((id, Instant::now(), true, faded, action)),
             }
             touched = true;
         }
@@ -1160,7 +1188,7 @@ fn early() -> bool {
     // 没等到「销毁了」的通知就消失的窗口不再留着
     let v = { let mut v = PREP.lock().unwrap(); v.retain(|x| unsafe { IsWindow(Some(hw(x.0))) }.as_bool()); v.clone() };
     let mut left = false;
-    for (id, t, done, _faded) in v {
+    for (id, t, done, _faded, _) in v {
         let h = hw(id);
         let iconic = unsafe { IsIconic(h) }.as_bool();
         // 已经藏好的一直留到它露面：收在托盘里的应用（ChatGPT、飞书）隔多久再打开都接得住。
@@ -1236,14 +1264,15 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
             if calmed(h) { CALMED.lock().unwrap().0.retain(|x| x.0 != id); calm(h, false); }
         }
         // 刚创建或刚隐藏。已经在显示的来不及了
-        if ARMED.load(Ordering::Relaxed) && !shown(h) && (maybe_main(h) || ev == EVENT_OBJECT_CREATE && soon_main(h)) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && !crate::compat::native(h) && quiet(h, true) {
+        let action = if IsIconic(h).as_bool() { MINIMIZE } else { OPEN };
+        if enabled(action) && ARMED.load(Ordering::Relaxed) && !shown(h) && (maybe_main(h) || ev == EVENT_OBJECT_CREATE && soon_main(h)) && style(h) as u32 & WS_EX_TOPMOST.0 == 0 && !crate::compat::native(h) && quiet(h, true) {
             if ev == EVENT_OBJECT_CREATE { let mut f = FRESH.lock().unwrap(); f.retain(|x| *x != id && IsWindow(Some(hw(*x))).as_bool()); f.push(id); }
             if ev == EVENT_OBJECT_CREATE && style(h) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 { plate_make(id); }
             let faded = veiled(h);
             let done = faded || shield_active(id);
             let mut v = PREP.lock().unwrap();
             v.retain(|x| x.0 != id);
-            v.push((id, Instant::now(), done, faded));
+            v.push((id, Instant::now(), done, faded, action));
             tick();
             // 处理的空当里它已经显示了：系统动画可能已开始
             if shown(h) && ev == EVENT_OBJECT_CREATE { v.retain(|x| x.0 != id); drop(v); quiet(h, false); }
@@ -1258,7 +1287,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
         let t = Instant::now();
         while IsIconic(h).as_bool() && t.elapsed() < Duration::from_millis(60) { std::thread::sleep(Duration::from_millis(1)); }
     }
-    let Some((since, done, faded)) = ({ let mut v = PREP.lock().unwrap(); v.iter().position(|x| x.0 == id).map(|i| { let x = v.remove(i); (x.1, x.2, x.3) }) }) else { return };
+    let Some((since, done, faded, action)) = ({ let mut v = PREP.lock().unwrap(); v.iter().position(|x| x.0 == id).map(|i| { let x = v.remove(i); (x.1, x.2, x.3, x.4) }) }) else { return };
     // 遮了很久才揭开：多半是从别的虚拟桌面切回来，不是刚打开
     if ev == EVENT_OBJECT_UNCLOAKED && since.elapsed() > WAIT {
         shield_down(id, false);
@@ -1266,7 +1295,7 @@ unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
         return;
     }
     let fresh = { let mut f = FRESH.lock().unwrap(); let n = f.len(); f.retain(|x| *x != id); f.len() < n };
-    let held = hold(h, at, done, faded, fresh);
+    let held = enabled(action) && hold(h, at, done, faded, fresh);
     plate_drop(id);
     if held { return; }
     shield_down(id, false);
@@ -1290,7 +1319,11 @@ fn listen(on: bool) {
     if unsafe { RegisterRawInputDevices(&[d], size_of::<RAWINPUTDEVICE>() as u32) }.is_ok() { EARS.store(on, Ordering::Relaxed); }
 }
 /// 前台换了窗口，或者能不能做动画变了：只在做得了动画、前台又是这类窗口时听
-fn tune(h: HWND) { keys(ARMED.load(Ordering::Relaxed)); listen(ARMED.load(Ordering::Relaxed) && !h.0.is_null() && framed(h)); }
+fn tune(h: HWND) {
+    let armed = ARMED.load(Ordering::Relaxed);
+    keys(armed && enabled(CLOSE));
+    listen(armed && enabled(MINIMIZE | CLOSE) && !h.0.is_null() && framed(h));
+}
 /// 刚用 Alt+F4 关的窗口
 static KEYED: AtomicIsize = AtomicIsize::new(0);
 /// 开始 / 停止听键盘，只为认出 Alt+F4；只在眼线程上调用。同样是原始输入，不会拖慢打字，别的键看都不看
@@ -1305,7 +1338,7 @@ fn keys(on: bool) {
 }
 /// 按下 Alt：前台窗口可能马上被 Alt+F4 关掉，也可能要切换窗口，先预热。接着按下 F4：等它消失
 unsafe fn typed(key: u16) {
-    if !ARMED.load(Ordering::Relaxed) || !matches!(VIRTUAL_KEY(key), VK_MENU | VK_F4) { return; }
+    if !enabled(CLOSE) || !ARMED.load(Ordering::Relaxed) || !matches!(VIRTUAL_KEY(key), VK_MENU | VK_F4) { return; }
     if key == VK_F4.0 && GetAsyncKeyState(VK_MENU.0 as i32) >= 0 { return; }
     let h = GetForegroundWindow();
     if h.0.is_null() || crate::taskbar::pid_of(h) == std::process::id() || !main_like(h) { return; }
@@ -1394,7 +1427,7 @@ pub fn tend(wins: &[isize]) {
 /// 这样刚打开、刚还原就按 Win+D 或 Win+↓，收起时也是神奇效果
 fn adopt(h: HWND) {
     let id = h.0 as isize;
-    if !ARMED.load(Ordering::Relaxed) || !there(h) || loose(id) { return; }
+    if !enabled(MINIMIZE) || !ARMED.load(Ordering::Relaxed) || !there(h) || loose(id) { return; }
     let mut c = CALMED.lock().unwrap();
     if c.0.iter().any(|x| x.0 == id) { return; }
     if let Some(b) = frame(h) { if calm(h, true) { c.0.push((id, b)); } }
@@ -1420,13 +1453,14 @@ fn restorable(h: HWND) -> bool {
 }
 /// 记下刚最小化的窗口，由眼线程趁应用有空时藏好。wait：系统的收起动画正在播，等它播完
 fn stow(h: HWND, wait: bool) {
+    if !enabled(MINIMIZE) { return; }
     let id = h.0 as isize;
     if !restorable(h) || layered(h) || stripper(h) || DULL.lock().unwrap().contains(&id) || crate::compat::native(h) { return; }
     {
         let mut v = PREP.lock().unwrap();
         if v.iter().any(|x| x.0 == id) { return; }
         if !quiet(h, true) { return; }
-        v.push((id, Instant::now() + Duration::from_millis(if wait { 350 } else { 0 }), false, false));
+        v.push((id, Instant::now() + Duration::from_millis(if wait { 350 } else { 0 }), false, false, MINIMIZE));
     }
     let t = EYE_TID.load(Ordering::Relaxed);
     if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_TICK, WPARAM(0), LPARAM(0)); } }
@@ -1445,13 +1479,21 @@ pub fn loosen(h: HWND) {
         let (x, y) = (p.x as f32, p.y as f32);
         if x < f.l || x > f.r || y < f.t - 8.0 * s || y > f.t + 48.0 * s { return; }
         SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), LPARAM(((p.y as i16 as i32) << 16 | (p.x as u16 as i32)) as isize), SMTO_ABORTIFHUNG, 20, Some(&mut r));
-        if keeps(r as u32, (f.r - x) / s) { return; }
+        if button_enabled(r as u32, (f.r - x) / s, ACTIONS.load(Ordering::Relaxed)) { return; }
     }
     release(h);
 }
 /// 按的是最小化、关闭按钮。自绘标题栏多半答「客户区」，看离右边多远：右边第二个是最大化
-fn keeps(hit: u32, right: f32) -> bool {
-    match hit { HTMINBUTTON | HTCLOSE => true, HTMAXBUTTON | HTCAPTION => false, _ => right < 46.0 || right > 92.0 && right < 150.0 }
+fn button_enabled(hit: u32, right: f32, mask: u32) -> bool {
+    let action = match hit {
+        HTMINBUTTON => MINIMIZE,
+        HTCLOSE => CLOSE,
+        HTMAXBUTTON | HTCAPTION => 0,
+        _ if right < 46.0 => CLOSE,
+        _ if right > 92.0 && right < 150.0 => MINIMIZE,
+        _ => 0,
+    };
+    mask & action != 0
 }
 fn release(h: HWND) {
     let id = h.0 as isize;
@@ -1547,7 +1589,7 @@ fn exact(b: Box4, (w, h): (i32, i32)) -> Box4 {
 }
 /// 窗口开始最小化
 unsafe extern "system" fn shrunk(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj != 0 || h.0.is_null() || !ARMED.load(Ordering::Relaxed) { return; }
+    if obj != 0 || h.0.is_null() || !enabled(MINIMIZE) || !ARMED.load(Ordering::Relaxed) { return; }
     // 没预先关掉系统过渡的，系统的收起动画正在播
     let (mine, calm) = (claimed(h), calmed(h));
     stow(h, !calm);
@@ -1854,16 +1896,37 @@ struct Gpu {
     dirty: Cell<bool>,
 }
 /// 画布，area 是它在桌面上的位置
-struct Face { chain: IDXGISwapChain1, rtv: ID3D11RenderTargetView, area: RECT }
+struct Slot(HANDLE, Cell<bool>);
+impl Drop for Slot { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } } }
+struct Face { slot: Option<Slot>, chain: IDXGISwapChain1, rtv: ID3D11RenderTargetView, area: RECT }
 impl Face {
+    fn wait_slot(&self) {
+        let Some(slot) = &self.slot else { return };
+        if !slot.1.replace(true) {
+            // 第一帧和换链后也必须等待；遮挡或驱动重置时不能永久阻塞动画线程。
+            unsafe { let _ = windows::Win32::System::Threading::WaitForSingleObject(slot.0, 16); }
+        }
+    }
     fn new(dev: &ID3D11Device, area: RECT) -> Result<Face> {
         let d = DXGI_SWAP_CHAIN_DESC1 { Width: (area.right - area.left) as u32, Height: (area.bottom - area.top) as u32, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default() };
         unsafe {
             let f: IDXGIFactory2 = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent().stage("DXGI.factory")?;
-            let chain = f.CreateSwapChainForComposition(dev, &d, None).stage("CreateSwapChainForComposition")?;
+            // 在计算动画时间和顶点之前等呈现队列腾出位置，避免用上一刷新周期的进度绘制。
+            let desc = DXGI_SWAP_CHAIN_DESC1 { Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32, ..d };
+            let (chain, slot) = match f.CreateSwapChainForComposition(dev, &desc, None) {
+                Ok(chain) => {
+                    let slot = chain.cast::<IDXGISwapChain2>().ok().and_then(|sc| {
+                        sc.SetMaximumFrameLatency(1).ok()?;
+                        let h = sc.GetFrameLatencyWaitableObject();
+                        (!h.is_invalid()).then(|| Slot(h, Cell::new(false)))
+                    });
+                    (chain, slot)
+                }
+                Err(_) => (f.CreateSwapChainForComposition(dev, &d, None).stage("CreateSwapChainForComposition")?, None),
+            };
             let mut rtv = None;
             dev.CreateRenderTargetView(&chain.GetBuffer::<ID3D11Texture2D>(0)?, None, Some(&mut rtv)).stage("CreateRenderTargetView")?;
-            Ok(Face { chain, rtv: rtv.ok_or_else(windows::core::Error::empty)?, area })
+            Ok(Face { slot, chain, rtv: rtv.ok_or_else(windows::core::Error::empty)?, area })
         }
     }
 }
@@ -2109,6 +2172,8 @@ impl Gpu {
     }
     fn clear(&self) {
         let f = self.face.borrow();
+        f.wait_slot();
+        if let Some(slot) = &f.slot { slot.1.set(false); }
         unsafe {
             self.ctx.OMSetRenderTargets(Some(&[Some(f.rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(&f.rtv, &[0.0; 4]);
@@ -2474,18 +2539,22 @@ impl Gpu {
             src.GetDesc(&mut d);
             // 大窗口先在显卡上缩小再读回来；缩不了就照旧读整张
             let k = shrink_by(w, ht);
-            let mini = if k > 0 && (w >> k).min(ht >> k) >= 16 { halved(&self.dev, &self.ctx, src, w, ht, k) } else { None };
-            let (w, ht) = if mini.is_some() { (w >> k, ht >> k) } else { (w, ht) };
-            if mini.is_some() { (d.Width, d.Height, d.MipLevels) = (w, ht, 1); }
-            (d.BindFlags, d.MiscFlags, d.Usage, d.CPUAccessFlags) = (0, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
-            let mut st = None;
-            if self.dev.CreateTexture2D(&d, None, Some(&mut st)).is_err() { return; }
-            let Some(st) = st else { return };
-            match &mini { Some(t) => self.ctx.CopySubresourceRegion(&st, 0, 0, 0, 0, t, k, None), None => self.ctx.CopyResource(&st, src) }
+            let mini = if k > 0 && (w >> k).min(ht >> k) >= 16 {
+                halved(&self.dev, &self.ctx, src, w, ht, k)
+            } else { None };
+            let (st, w, ht) = if let Some(st) = mini {
+                (st, w >> k, ht >> k)
+            } else {
+                let Some(st) = staging(&self.dev, d, w, ht) else { return };
+                self.ctx.CopySubresourceRegion(&st, 0, 0, 0, 0, src, 0, Some(&D3D11_BOX {
+                    left: 0, top: 0, front: 0, right: w, bottom: ht, back: 1
+                }));
+                (st, w, ht)
+            };
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             if self.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_ok() {
                 let pitch = m.RowPitch as usize;
-                let total = pitch.saturating_mul(d.Height as usize);
+                let total = pitch.saturating_mul(ht as usize);
                 if !m.pData.is_null() && pitch >= (w * 4) as usize && total >= (ht as usize - 1) * pitch + (w * 4) as usize {
                     let raw = std::slice::from_raw_parts(m.pData as *const u8, total);
                     tasks::store_bgra_pitch(h.0 as isize, raw, pitch, w, ht);
@@ -2498,18 +2567,38 @@ impl Gpu {
 
 /// 预览帧先在显卡上缩小几次（每次减半）：缩完仍不小于成品的两倍，最后一步再由处理器取均值，清晰度不变
 fn shrink_by(w: u32, h: u32) -> u32 { (w / (448 * 2)).max(h / (260 * 2)).checked_ilog2().unwrap_or(0) }
-/// 左上角 w×h 的画面连同逐级减半的各层，第 k 层就是缩小后的
+unsafe fn staging(dev: &ID3D11Device, mut d: D3D11_TEXTURE2D_DESC, w: u32, h: u32) -> Option<ID3D11Texture2D> {
+    (d.Width, d.Height, d.MipLevels) = (w, h, 1);
+    (d.BindFlags, d.MiscFlags, d.Usage, d.CPUAccessFlags) = (0, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
+    let mut out = None;
+    dev.CreateTexture2D(&d, None, Some(&mut out)).ok()?;
+    out
+}
+/// 只保留一条原图的 mip 链，逐段写到最终读回纹理，仅 Map 一次。
+/// 段边界必须对齐所有缩小层，否则仍用整高，避免奇数高度改变滤波中心。
 unsafe fn halved(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, w: u32, h: u32, k: u32) -> Option<ID3D11Texture2D> {
     let mut d = D3D11_TEXTURE2D_DESC::default();
     src.GetDesc(&mut d);
-    let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: k + 1, ArraySize: 1, Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, CPUAccessFlags: 0, MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32, ..d };
+    let st = staging(dev, d, w >> k, h >> k)?;
+    let unit = 1 << k;
+    let band = if h.is_multiple_of(unit) { h.min(128.max(unit)) } else { h };
+    let d = D3D11_TEXTURE2D_DESC { Width: w, Height: band, MipLevels: k + 1, ArraySize: 1, Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, CPUAccessFlags: 0, MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32, ..d };
     let (mut t, mut v) = (None, None);
     dev.CreateTexture2D(&d, None, Some(&mut t)).ok()?;
     let t: ID3D11Texture2D = t?;
     dev.CreateShaderResourceView(&t, None, Some(&mut v)).ok()?;
-    ctx.CopySubresourceRegion(&t, 0, 0, 0, 0, src, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 }));
-    ctx.GenerateMips(v.as_ref()?);
-    Some(t)
+    let view = v?;
+    for top in (0..h).step_by(band as usize) {
+        let bottom = h.min(top + band);
+        ctx.CopySubresourceRegion(&t, 0, 0, 0, 0, src, 0, Some(&D3D11_BOX {
+            left: 0, top, front: 0, right: w, bottom, back: 1
+        }));
+        ctx.GenerateMips(&view);
+        ctx.CopySubresourceRegion(&st, 0, 0, top >> k, 0, &t, k, Some(&D3D11_BOX {
+            left: 0, top: 0, front: 0, right: w >> k, bottom: (bottom - top) >> k, back: 1
+        }));
+    }
+    Some(st)
 }
 
 /// 窗口现在的画面（BGRA，不透明）。还没画出内容、整张一个颜色时返回 None，稍后再拍。最后一项：有大片没画过的地方
@@ -2576,8 +2665,8 @@ fn blit(b: Box4) -> Option<(i32, i32, Vec<u8>)> {
 }
 
 /// 取景窗口：一个谁也看不见的窗口，要谁的画面就用系统缩略图把谁映进来，再捕获它自己。
-/// 共用一个捕获会话，先用小帧池，第一次遇到大窗口才扩到最大屏。
-/// 部分驱动在帧池换尺寸时会累积显存计数，因此只允许扩一次，不随窗口反复伸缩。
+/// 共用一个捕获会话，先用小帧池，按需求扩到常用尺寸或最大屏。
+/// 部分驱动在帧池换尺寸时会累积显存计数，因此至多扩两次，不随窗口反复伸缩。
 /// 缩略图不用窗口配合，藏起来的、最小化的也映得出来，换一个窗口只要一两帧
 struct Studio {
     host: HWND,
@@ -2612,7 +2701,7 @@ impl Studio {
     fn new(d3d: &ID3D11Device, dev: &IDirect3DDevice, desk: RECT) -> Result<Studio> {
         let size = monitors().iter().fold((0, 0), |a: (i32, i32), m| (a.0.max(m.right - m.left), a.1.max(m.bottom - m.top)));
         let limit = if size.0 > 0 && size.1 > 0 { size } else { (desk.right - desk.left, desk.bottom - desk.top) };
-        let size = (limit.0.min(1280), limit.1.min(832));
+        let size = (limit.0.min(64), limit.1.min(64));
         let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
         unsafe {
             let d = D3D11_TEXTURE2D_DESC { Width: DOT as u32 * 3, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
@@ -2686,10 +2775,12 @@ impl Studio {
             let d = shrink_to((z.cx, z.cy), self.limit);
             let size = self.size.get();
             if d.0 > size.0 || d.1 > size.1 {
-                let (w, h) = self.limit;
+                // 预热不分配大图。第一次就要大窗口时跳过中间尺寸，避免驱动长期记住旧帧。
+                let medium = (self.limit.0.min(1280), self.limit.1.min(832));
+                let (w, h) = if d.0 <= medium.0 && d.1 <= medium.1 { medium } else { self.limit };
                 self.pool.Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, SizeInt32 { Width: w, Height: h + DOT })?;
                 SetWindowPos(self.host, None, 0, 0, w, h + DOT, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)?;
-                self.size.set(self.limit);
+                self.size.set((w, h));
                 self.sure.set(false);
             }
             if d == self.fit.get() { return Ok(()); }
@@ -2750,13 +2841,17 @@ impl Drop for Live { fn drop(&mut self) { if self.id != 0 && self.st.who.get() =
 /// Windows 10 去不掉实时捕获的黄色边框，那里没有 live，只拍一张
 /// fresh：窗口刚露面，可能还没画好，还能再等几次
 /// trim：顶上、底下各有几行是空着的（见 seam.rs），画的时候换成紧挨着的那行内容，免得动画带出一条白线
-struct Cap { hwnd: HWND, fresh: u32, live: Option<Live>, tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>, size: (i32, i32), trim: (i32, i32) }
+struct Cap { hwnd: HWND, pinned: Option<Direct3D11CaptureFrame>, fresh: u32, live: Option<Live>, tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, u32, u32)>, size: (i32, i32), trim: (i32, i32) }
 impl Cap {
-    fn new(g: &Gpu, h: HWND) -> Cap { Cap { live: g.studio.clone().map(|st| Live { st, id: 0 }), ..Cap::blank(h) } }
+    fn new(g: &Gpu, h: HWND) -> Cap {
+        let mut cap = Cap::blank(h);
+        cap.live = g.studio.clone().map(|st| Live { st, id: 0 });
+        cap
+    }
     /// 在排队等取景窗口
     fn queued(&self) -> bool { self.live.as_ref().is_some_and(|l| l.id == 0) }
     /// 还没开始取
-    fn blank(h: HWND) -> Cap { Cap { hwnd: h, fresh: 0, live: None, tex: None, size: (0, 0), trim: (0, 0) } }
+    fn blank(h: HWND) -> Cap { Cap { hwnd: h, pinned: None, fresh: 0, live: None, tex: None, size: (0, 0), trim: (0, 0) } }
     /// 拍一张静态画面，裁到看得见的边框
     fn still(&mut self, g: &Gpu) -> Result<()> {
         // 没响应的窗口会让拍照一直等下去
@@ -2779,8 +2874,27 @@ impl Cap {
         self.size = (w, h);
         Ok(())
     }
-    /// 有新画面就取来；返回是否已有画面
-    fn poll(&mut self, g: &Gpu) -> Result<bool> {
+    /// 单窗口收起时可以把已定格的原始帧直接交给着色器。下个窗口需要取景时才复制。
+    fn unpin(&mut self, g: &Gpu) -> Result<()> {
+        if self.pinned.is_some() {
+            let (w, h) = self.size;
+            let original = self.tex.take().ok_or_else(windows::core::Error::empty)?;
+            if let Err(e) = self.copy(g, &original.0, w, h) {
+                self.tex = Some(original);
+                return Err(e);
+            }
+            unsafe { g.ctx.PSSetShaderResources(0, Some(&[None])); }
+            drop(original);
+            if let Some(f) = self.pinned.take() { let _ = f.Close(); }
+        }
+        Ok(())
+    }
+    fn poll(&mut self, g: &Gpu) -> Result<bool> { self.poll_frame(g, false) }
+    fn poll_frame(&mut self, g: &Gpu, freeze: bool) -> Result<bool> {
+        if self.pinned.is_some() {
+            if freeze { return Ok(true); }
+            self.unpin(g)?;
+        }
         // 已经收起的量不出来，沿用之前的
         if there(self.hwnd) { self.trim = crate::seam::blanks(self.hwnd); }
         if self.live.is_none() && self.tex.is_none() { self.still(g)?; }
@@ -2794,6 +2908,30 @@ impl Cap {
         let _ = l.st.fit();
         let Some((f, t)) = l.st.frame(&g.ctx)? else { return Ok(self.tex.is_some()) };
         let (w, h) = l.st.fit.get();
+        if freeze && w * h >= 1024 * 1024 {
+            // 捕获帧尾部含取景标记，size 只记录有效像素，tw/th 用于计算纹理坐标。
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { t.GetDesc(&mut d); }
+            let mut srv = None;
+            if d.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0 && d.Width >= w as u32 && d.Height >= h as u32
+                && unsafe { g.dev.CreateShaderResourceView(&t, None, Some(&mut srv)) }.is_ok()
+            {
+                if let Some(srv) = srv {
+                    self.tex = Some((t, srv, d.Width, d.Height));
+                    self.size = (w, h);
+                    self.pinned = Some(f);
+                    return Ok(true);
+                }
+            }
+        }
+        let copied = self.copy(g, &t, w, h);
+        drop(t);
+        let _ = f.Close();
+        copied?;
+        self.size = (w, h);
+        Ok(true)
+    }
+    fn copy(&mut self, g: &Gpu, t: &ID3D11Texture2D, w: i32, h: i32) -> Result<()> {
         unsafe {
             if self.tex.as_ref().is_none_or(|x| (x.2, x.3) != (w as u32, h as u32)) {
                 let d = D3D11_TEXTURE2D_DESC { Width: w as u32, Height: h as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
@@ -2803,11 +2941,17 @@ impl Cap {
                 g.dev.CreateShaderResourceView(&c, None, Some(&mut v))?;
                 self.tex = Some((c, v.ok_or_else(windows::core::Error::empty)?, w as u32, h as u32));
             }
-            if let Some(x) = &self.tex { g.ctx.CopySubresourceRegion(&x.0, 0, 0, 0, 0, &t, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w as u32, bottom: h as u32, back: 1 })); }
+            if let Some(x) = &self.tex { g.ctx.CopySubresourceRegion(&x.0, 0, 0, 0, 0, t, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w as u32, bottom: h as u32, back: 1 })); }
         }
-        self.size = (w, h);
-        let _ = f.Close();
-        Ok(true)
+        Ok(())
+    }
+}
+impl Drop for Cap {
+    fn drop(&mut self) {
+        if let Some(frame) = self.pinned.take() {
+            self.tex = None;
+            let _ = frame.Close();
+        }
     }
 }
 
@@ -3178,6 +3322,7 @@ impl Fx {
 
     /// 看看等着的画面备好了没有，备好的从这一帧开始飞
     fn ready(&mut self) {
+        let alone = self.flights.len() == 1;
         for i in 0..self.flights.len() {
             let Some(g) = self.gpu.as_ref() else { return };
             let f = &mut self.flights[i];
@@ -3202,7 +3347,7 @@ impl Fx {
             }
             // Windows 10 上每次取都要让窗口重画一遍，隔一会儿再试
             if f.cap.live.is_none() && w.tried.is_some_and(|t| t.elapsed() < Duration::from_millis(20)) { continue; }
-            let got = f.cap.poll(g);
+            let got = f.cap.poll_frame(g, alone && !f.back);
             w.tried = Some(Instant::now());
             if !matches!(got, Ok(true)) {
                 // 好几个窗口一起来，一个个取：排队的时间不算
@@ -3244,6 +3389,15 @@ impl Fx {
         pump();
         self.ready();
         let Some(g) = self.gpu.as_ref() else { return Ok(()) };
+        // 等首帧时没有内容可画，不能向隐藏的交换链反复提交透明帧。
+        // 只在无并行绘制、也不用清掉上一帧的情况下等待。
+        if self.room.is_none() && g.last.get().is_none() && !g.dirty.get()
+            && !self.flights.is_empty() && self.flights.iter().all(|f| f.wait.is_some() && !f.dead)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+            return Ok(());
+        }
+        if g.last.get().is_some() { g.face.borrow().wait_slot(); }
         let (now, haste) = (Instant::now(), self.haste);
         let alone = self.flights.len() == 1;
         for f in &mut self.flights { f.step(g, now, haste, alone); }
@@ -3328,10 +3482,10 @@ impl Fx {
         if self.flights.is_empty() { unsafe { let _ = DwmFlush(); } Ok(()) } else { self.paint(own) }
     }
     /// 等窗口的第一帧画面
-    fn wait(&mut self, cap: &mut Cap, ms: u64) -> Result<bool> {
+    fn wait(&mut self, cap: &mut Cap, ms: u64, freeze: bool) -> Result<bool> {
         let t = Instant::now();
         loop {
-            if cap.poll(self.gpu.as_ref().unwrap())? { return Ok(true); }
+            if cap.poll_frame(self.gpu.as_ref().unwrap(), freeze)? { return Ok(true); }
             // 兼容分支对已经显示的窗口只取一次，失败立即把操作交还系统。
             // 还原和打开仍由 ready 等待应用绘制首帧。
             if cap.live.is_none() && !crate::sys::win10() { return Ok(false); }
@@ -3350,6 +3504,11 @@ impl Fx {
     }
 
     fn play(&mut self, c: &Cmd, done: &mut bool) -> Result<()> {
+        // 单缓冲帧池在前一张帧归还前不会出新帧。并行动画及快速反向先保留原图。
+        if let Some(g) = &self.gpu {
+            for f in &mut self.flights { f.cap.unpin(g)?; }
+            for (_, cap) in &mut self.shots { cap.unpin(g)?; }
+        }
         self.room = None;
         let r = self.act(c, done);
         self.room = None;
@@ -3448,7 +3607,7 @@ impl Fx {
         let _q = Quiet(h);
         // 鼠标停在按钮上时已经在取它的画面了：直接用，不必从头等第一帧
         let mut cap = match self.warm.take().filter(|w| w.h == h) { Some(w) => w.cap, None => Cap::new(self.gpu.as_ref().unwrap(), h) };
-        if !self.wait(&mut cap, 250)? { return skip(c, if cap.live.is_none() { "静态帧不可用" } else { "250 毫秒内没拿到窗口画面" }); }
+        if !self.wait(&mut cap, 250, is_min && self.flights.is_empty())? { return skip(c, if cap.live.is_none() { "静态帧不可用" } else { "250 毫秒内没拿到窗口画面" }); }
         // 点标题栏按钮时窗口何时收起由应用决定。备好之前它就收起了：系统动画已经播了一段，
         // 这时再盖上完整的画面播我们的，看起来就是先缩了一下又闪回来，所以不播
         claim(Some(h));
@@ -3537,6 +3696,8 @@ impl Fx {
         let minimized = unsafe { IsIconic(h) }.as_bool();
         // 最小化的：认领留给「开始最小化」的通知来用掉；关闭、隐藏的没有那条通知，现在就放开
         unclaim.0 = !minimized;
+        // 自绘标题栏可能只报告客户区，以窗口最终状态为准。
+        if press && !enabled(if minimized { MINIMIZE } else { CLOSE }) { return Ok(()); }
         // 最小化时收起着的 Dock 会探出来接，关闭时落到屏幕边缘
         let s = if minimized { peek(h.0 as isize); s } else { s.sunk() };
         let mut f = Flight::new(h, cap, b, s, rad, false);
@@ -3739,22 +3900,23 @@ mod tests {
             let (mut dev, mut ctx) = (None, None);
             D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
             let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
-            let (w, h, k) = (2002u32, 1203u32, 2u32);
-            // 右边多出来的 14 列不属于窗口，不能混进来
-            let px: Vec<u8> = (0..h).flat_map(|_| (0..w + 14).flat_map(move |x| if x < w / 2 { [200u8, 40, 0, 255] } else if x < w { [0, 40, 200, 255] } else { [0; 4] })).collect();
-            let d = D3D11_TEXTURE2D_DESC { Width: w + 14, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
-            let mut src = None;
-            dev.CreateTexture2D(&d, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: (w + 14) * 4, SysMemSlicePitch: 0 }), Some(&mut src)).unwrap();
-            let t = halved(&dev, &ctx, &src.unwrap(), w, h, k).unwrap();
-            let mut st = None;
-            dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: w >> k, Height: h >> k, Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..d }, None, Some(&mut st)).unwrap();
-            let st: ID3D11Texture2D = st.unwrap();
-            ctx.CopySubresourceRegion(&st, 0, 0, 0, 0, &t, k, None);
-            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
-            let at = |x: u32, y: u32| std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch + x * 4) as usize), 4).to_vec();
-            assert_eq!((at(0, 0), at((w >> k) - 1, (h >> k) - 1)), (vec![200, 40, 0, 255], vec![0, 40, 200, 255]));
-            ctx.Unmap(&st, 0);
+            // 奇数高度、尾段不足一条、4K 多级缩小。每条颜色不同，逐行检查边界和偏移。
+            for (w, h, k) in [(2002u32, 1203u32, 2u32), (1920, 1080, 1), (3840, 2160, 2)] {
+                // 右边多出来的 14 列不属于窗口，不能混进来
+                let px: Vec<u8> = (0..h).flat_map(|y| (0..w + 14).flat_map(move |x| if x < w / 2 { [200u8, (y / 128) as u8, 0, 255] } else if x < w { [0, 40, 200, 255] } else { [0; 4] })).collect();
+                let d = D3D11_TEXTURE2D_DESC { Width: w + 14, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
+                let mut src = None;
+                dev.CreateTexture2D(&d, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: (w + 14) * 4, SysMemSlicePitch: 0 }), Some(&mut src)).unwrap();
+                let st = halved(&dev, &ctx, &src.unwrap(), w, h, k).unwrap();
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                let at = |x: u32, y: u32| std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch + x * 4) as usize), 4).to_vec();
+                assert_eq!((at(0, 0), at((w >> k) - 1, (h >> k) - 1)), (vec![200, 0, 0, 255], vec![0, 40, 200, 255]));
+                if h % (1 << k) == 0 {
+                    for y in 0..(h >> k) { assert_eq!(at(0, y)[1], ((y << k) / 128) as u8); }
+                }
+                ctx.Unmap(&st, 0);
+            }
         }
     }
     const W: Box4 = Box4 { l: 200.0, t: 100.0, r: 1000.0, b: 700.0 };
@@ -3851,7 +4013,8 @@ mod tests {
             }
             println!("拒绝宿主={reject} 实时捕获={}", g.studio.is_some());
             let mid = |c: &Cap| -> u32 {
-                let (src, _, w, h) = c.tex.as_ref().unwrap();
+                let (src, ..) = c.tex.as_ref().unwrap();
+                let (w, h) = (c.size.0 as u32, c.size.1 as u32);
                 let d = D3D11_TEXTURE2D_DESC { Width: 1, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
                 let mut st = None;
                 g.dev.CreateTexture2D(&d, None, Some(&mut st)).unwrap();
@@ -3889,6 +4052,26 @@ mod tests {
             }
             println!("平均 {:.1}ms 最长 {max:.1}ms 拿错 {wrong}/{N}", sum / N as f64);
             assert_eq!(wrong, 0);
+            if let Some(st) = &g.studio {
+                let (h, want) = all[0];
+                if st.limit.0 >= 1600 && st.limit.1 >= 900 {
+                    SetWindowPos(h, None, 0, 0, 1600, 900, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+                    let _ = InvalidateRect(Some(h), None, true);
+                    pump();
+                    let (mut c, t) = (Cap::new(&g, h), Instant::now());
+                    while !c.poll_frame(&g, true).unwrap() {
+                        assert!(t.elapsed() < Duration::from_millis(500));
+                        pump();
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    println!("大窗口直读={} 原生像素={:?}", c.pinned.is_some(), c.size);
+                    assert_eq!(mid(&c), want);
+                    c.live = None;
+                    c.unpin(&g).unwrap();
+                    assert!(c.pinned.is_none());
+                    assert_eq!(mid(&c), want);
+                }
+            }
             // 一起要：先来的拿到了才轮到下一个，最后都有
             let (mut v, t): (Vec<Cap>, _) = (all.iter().map(|a| Cap::new(&g, a.0)).collect(), Instant::now());
             while !v.iter_mut().map(|c| c.poll(&g).unwrap()).fold(true, |a, b| a & b) { assert!(t.elapsed() < Duration::from_millis(1000)); pump(); std::thread::sleep(Duration::from_millis(1)); }
@@ -4046,6 +4229,13 @@ mod tests {
     #[test]
     fn keeps_only_min_and_close() {
         // 系统标题栏照窗口的回答；自绘的答客户区，看位置
+        let keeps = |hit, right| button_enabled(hit, right, MINIMIZE | CLOSE);
+        let opts = crate::config::Opts { genie_close: false, genie_open: false, genie_tray: false, ..Default::default() };
+        let mask = action_mask(&opts);
+        assert_eq!(mask, MINIMIZE);
+        assert!(button_enabled(HTMINBUTTON, 20.0, mask) && !button_enabled(HTCLOSE, 120.0, mask));
+        assert!(button_enabled(HTCLIENT, 120.0, mask) && !button_enabled(HTCLIENT, 20.0, mask));
+        assert!(button_enabled(HTCLIENT, 20.0, CLOSE) && !button_enabled(HTCLIENT, 120.0, CLOSE));
         assert!(keeps(HTMINBUTTON, 60.0) && keeps(HTCLOSE, 60.0) && !keeps(HTMAXBUTTON, 20.0) && !keeps(HTCAPTION, 120.0));
         assert_eq!([20.0, 70.0, 120.0, 400.0].map(|x| keeps(HTCLIENT, x)), [true, false, true, false]);
     }

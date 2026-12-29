@@ -3,7 +3,7 @@
 //! 因此本程序退出后所有图标仍在系统任务栏里。独立线程运行，界面卡顿不会拖慢其他应用。
 use crate::plugin::SlotSpec;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::*;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -1316,6 +1316,58 @@ pub static BAR: Mutex<Option<(RECT, u32)>> = Mutex::new(None);
 
 /// 图标开始闪烁的程序，由界面线程取走
 pub static ALERT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 只改变绘制透明度，不写回托盘宿主，避免反过来触发 ALERT。
+#[derive(Default)]
+pub struct UnreadBlink {
+    pending: HashSet<(isize, u32)>,
+    // 激活后，即使应用还没清掉角标，也等下一次变化再提醒。
+    seen: HashMap<isize, (Option<String>, bool)>,
+    dim: bool,
+}
+
+impl UnreadBlink {
+    pub fn active(&self) -> bool { !self.pending.is_empty() }
+    pub fn empty(&self) -> bool { self.pending.is_empty() && self.seen.is_empty() }
+    pub fn contains(&self, hwnd: isize, uid: u32) -> bool { self.pending.contains(&(hwnd, uid)) }
+
+    fn native(i: &Icon) -> bool {
+        i.hidden || i.blank || i.blink.is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(3))
+    }
+
+    pub fn opacity(&self, i: &Icon) -> f32 {
+        if self.dim && self.pending.contains(&(i.hwnd, i.uid)) && !Self::native(i) { 0.25 } else { 1.0 }
+    }
+
+    pub fn update(&mut self, icons: &[Icon], wins: &[crate::tasks::Win], fg: isize, flash: &HashSet<isize>, tasks: &HashMap<isize, Task>) {
+        self.pending.clear();
+        self.seen.retain(|h, _| wins.iter().any(|w| w.hwnd == *h));
+        for i in icons.iter().filter(|i| i.rev != 0 && !i.exe.is_empty()) {
+            let matches = |w: &&crate::tasks::Win| !w.key.contains('|') && (w.exe.eq_ignore_ascii_case(&i.exe)
+                || i.aumid.contains('!') && i.aumid.eq_ignore_ascii_case(&w.aumid));
+            let focused = wins.iter().filter(matches).any(|w| w.hwnd == fg);
+            let mut unread = crate::notify::waiting(&i.exe);
+            for w in wins.iter().filter(matches) {
+                let h = w.hwnd;
+                let badge = tasks.get(&h).is_some_and(|t| t.overlay) && crate::dock::overlay_is_badge(&w.exe, &w.aumid);
+                let signal = (crate::dock::unread(&w.title), badge);
+                if signal == (None, false) {
+                    self.seen.remove(&h);
+                } else if focused {
+                    self.seen.insert(h, signal);
+                } else if self.seen.get(&h) != Some(&signal) {
+                    self.seen.remove(&h);
+                    unread = true;
+                }
+                unread |= flash.contains(&h);
+            }
+            if unread && !focused && !Self::native(i) { self.pending.insert((i.hwnd, i.uid)); }
+        }
+        if !self.active() { self.dim = false; }
+    }
+
+    pub fn tick(&mut self) { self.dim = self.active() && !self.dim; }
+}
+
 /// 又「灭」了一次。短时间内连着两次才算闪烁，一轮闪烁只报一次
 fn blink(b: &mut Option<(Instant, u32)>, now: Instant) -> bool {
     let n = match *b { Some((t, n)) if now.duration_since(t) < Duration::from_secs(3) => n + 1, _ => 1 };
@@ -2179,6 +2231,36 @@ mod tests {
         ICONS.lock().unwrap().retain(|i| i.uid != 78);
         assert_eq!(l, [(Some(g), 5, 4)]);
     }
+    #[test]
+    fn unread_blink_yields_to_native_flashing_and_acknowledges_focus() {
+        let mut state = UnreadBlink::default();
+        let icon = Icon { hwnd: 15, uid: 1, rev: 4, exe: "test-chat.exe".into(), ..Default::default() };
+        let win = crate::tasks::Win { hwnd: 5, title: "(2) Chat".into(), exe: "TEST-chat.exe".into(), ..Default::default() };
+        let update = |state: &mut UnreadBlink, i: &Icon, w: &crate::tasks::Win, fg| {
+            state.update(std::slice::from_ref(i), std::slice::from_ref(w), fg, &HashSet::new(), &HashMap::new());
+        };
+        update(&mut state, &icon, &win, 0);
+        assert!(state.active());
+        state.tick();
+        assert!(state.opacity(&icon) < 1.0);
+        let native = Icon { blink: Some((Instant::now(), 1)), ..icon.clone() };
+        assert_eq!(state.opacity(&native), 1.0);
+        update(&mut state, &native, &win, 0);
+        assert!(!state.active());
+        update(&mut state, &icon, &win, 5);
+        update(&mut state, &icon, &win, 0);
+        assert!(!state.active());
+        update(&mut state, &icon, &crate::tasks::Win { title: "(3) Chat".into(), ..win.clone() }, 0);
+        assert!(state.active());
+        let read = crate::tasks::Win { title: "Chat".into(), ..win };
+        update(&mut state, &icon, &read, 0);
+        assert!(!state.active());
+        state.update(&[icon], &[read], 0, &HashSet::from([5]), &HashMap::new());
+        assert!(state.active());
+        state.update(&[], &[], 0, &HashSet::new(), &HashMap::new());
+        assert!(!state.active());
+    }
+
     #[test]
     fn blinking() {
         let _one = ONE.lock().unwrap();

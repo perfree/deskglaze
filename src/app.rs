@@ -91,6 +91,7 @@ pub const T_SWITCH: usize = 45;
 pub const T_SWITCH_SHOW: usize = 46;
 /// 拖设置窗口时补上被略过的最后一次移动
 pub const T_DRAG: usize = 47;
+const T_TRAY_BLINK: usize = 48;
 /// 画布换大过：隔一阵看看还用不用得着，用不着就缩回去
 pub const T_SLIM: usize = 95;
 const SLIM_MS: u32 = 30_000;
@@ -587,6 +588,7 @@ pub struct App {
     game: crate::compat::Foreground,
     pub mru: Vec<isize>,
     pub flash: HashSet<isize>,
+    pub tray_blink: tray::UnreadBlink,
     pub bar: Bar,
     pub dock: Dock,
     pub pop: Option<Popup>,
@@ -1133,7 +1135,7 @@ impl App {
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
-            icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, layer_due: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, game: Default::default(), mru: vec![], flash: HashSet::new(),
+            icons: Icons::new(ctl), tasks: Tasks::new(), scout: tasks::Scout::new(ctl.0 as isize), ime_ask: sys::ImeAsk::new(ctl.0 as isize), born_wait: vec![], relay: false, relay_dock: false, back: false, shape: 0, fit_on: false, layer_due: false, osd_fade: crate::fade::Fade::new(), wins: vec![], fg: 0, game: Default::default(), mru: vec![], flash: HashSet::new(), tray_blink: Default::default(),
             bar: Bar::new(&g, scale)?, dock: Dock::new(&g, scale)?, pop: None, toast: None, audio: sys::Audio::new(ctl),
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
@@ -1182,7 +1184,7 @@ impl App {
         a.timer(T_WARM, 5000);
         a.timer(T_DESK, 3000);
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
-        crate::watch_windows(a.cfg.genie, a.cfg.wobble);
+        crate::watch_windows(&a.cfg, true);
         fx::desktop_clicks(a.cfg.desk_dbl);
         crate::winkey::set_target(ctl);
         crate::winkey::ui_heartbeat();
@@ -1540,7 +1542,8 @@ impl App {
         }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
-        crate::watch_windows(n.genie && !self.game.active, n.wobble && !self.game.active);
+        crate::watch_windows(&n, !self.game.active);
+        if n.tray_blink != old.tray_blink || n.tray_host != old.tray_host { self.update_tray_blink(false); }
         fx::desktop_clicks(n.desk_dbl);
         if old.desk_dbl && !n.desk_dbl { crate::desk::restore_visibility(None); }
         self.save_cfg();
@@ -1811,6 +1814,7 @@ impl App {
             self.next_toast();
         }
         self.flash.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
+        if fg_changed || badge { self.update_tray_blink(false); }
         if changed || self.dock.items.is_empty() { self.sync_dock(); } else { self.sync_tray_dock(); }
         self.check_icons();
         self.busy_tick();
@@ -2226,7 +2230,7 @@ impl App {
         let (main, rest) = (self.full_win, &self.rest);
         if self.game.update(self.cfg.game_mode, |id| id == main || rest.iter().any(|v| v.full_win == id)) {
             let resume = !self.game.active;
-            crate::watch_windows(resume && self.cfg.genie, resume && self.cfg.wobble);
+            crate::watch_windows(&self.cfg, resume);
             fx::arm(self.genie_ok() && self.born.elapsed().as_secs() > 3);
             if !resume { fx::tend(&[]); }
         }
@@ -2238,6 +2242,33 @@ impl App {
             self.island_draw();
             if !self.full { self.isle_top(); }
             self.anim();
+        }
+    }
+
+    fn update_tray_blink(&mut self, tick: bool) {
+        // 变亮时也要刷新刚刚已读的图标。收在「更多」里的图标不用重画整条顶栏。
+        let dirty = |a: &mut Self| {
+            if a.bar.hits.iter().any(|(_, h)| matches!(h, Hit::Tray(w, id) if a.tray_blink.contains(*w, *id))) {
+                a.bar.dirty = true;
+            }
+        };
+        let was = self.tray_blink.active();
+        if was { self.each(dirty); }
+        if self.cfg.tray_host && self.cfg.tray_blink {
+            let icons = tray::snap(|_| true);
+            let tasks = tray::TASKS.lock().unwrap().clone();
+            self.tray_blink.update(&icons, &self.wins, self.fg, &self.flash, &tasks);
+        } else {
+            if self.tray_blink.empty() { return; }
+            self.tray_blink = Default::default();
+        }
+        let active = self.tray_blink.active();
+        if !was && active { self.timer(T_TRAY_BLINK, 500); }
+        if was && !active { self.untimer(T_TRAY_BLINK); }
+        if tick { self.tray_blink.tick(); }
+        if was || active {
+            if active { self.each(dirty); }
+            self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.pop_soon(); });
         }
     }
 
@@ -2461,12 +2492,12 @@ impl App {
                 }
             }
             Ev::Press(h) => {
-                if self.genie_ok() && !self.no_fx.contains(&h) && fx::allow_press(h, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }) {
+                if (self.cfg.genie_min || self.cfg.genie_close) && self.genie_ok() && !self.no_fx.contains(&h) && fx::allow_press(h, unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }) {
                     let s = self.spot_out(h);
                     fx::press_cmd(h, s);
                 }
             }
-            Ev::Shrunk(h) => if self.genie_ok() { let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Shrink(h, s)); } else { fx::leave(h); },
+            Ev::Shrunk(h) => if self.cfg.genie_min && self.genie_ok() { let s = self.spot_out(h); let _ = fx::send(fx::Cmd::Shrink(h, s)); } else { fx::leave(h); },
             Ev::Peek(h) => if self.cfg.autohide {
                 self.each(|a| if a.dock.items.iter().any(|i| i.wins.contains(&h)) { a.dock.peek = true; a.dock.dirty = true; });
                 self.timer(T_PEEK, 300 + 43_000 / fx::SPEED.load(SeqCst).clamp(50, 200));
@@ -2537,7 +2568,9 @@ impl App {
                     if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); } }
                 self.draw_bars();
             }
+            Ev::Timer(T_TRAY_BLINK) => self.update_tray_blink(true),
             Ev::Timer(T_IME) => {
+                if !self.tray_blink.active() { self.update_tray_blink(false); }
                 crate::winkey::ui_heartbeat();
                 crate::zorder::sweep();
                 self.check_full();
@@ -2545,7 +2578,7 @@ impl App {
                 crate::seam::check();
                 let on = self.genie_ok() && self.born.elapsed().as_secs() > 3;
                 fx::arm(on);
-                fx::tend(&if on { self.wins.iter().filter(|w| !w.away && !self.no_fx.contains(&w.hwnd)).map(|w| w.hwnd).collect::<Vec<_>>() } else { vec![] });
+                fx::tend(&if on && self.cfg.genie_min { self.wins.iter().filter(|w| !w.away && !self.no_fx.contains(&w.hwnd)).map(|w| w.hwnd).collect::<Vec<_>>() } else { vec![] });
                 // 标签页切换等会改变窗口颜色却没有事件，每秒核对一次
                 if self.cfg.bar_max == 2 && (self.bar.over.is_some() || self.rest.iter().any(|v| v.bar.over.is_some())) { self.over(); }
                 // 用快捷键把窗口挪到别的屏没有通知
@@ -2752,6 +2785,7 @@ impl App {
             },
             Ev::Cancel(h) => {
                 if self.layer_mouse(h, "cancel", 0) { return; }
+                if self.is_pop(h) && self.pop.as_mut().is_some_and(Popup::cancel_selection_drag) { return; }
                 if matches!(&self.pop, Some(Popup { kind: Kind::Settings, drag: Some(_), .. })) && self.is_pop(h) {
                     return self.finish_prefs();
                 }
@@ -3261,9 +3295,9 @@ impl App {
         unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); }
         on.as_bool() && !self.game.active && !self.any_full() && !sys::saver()
     }
-    pub fn genie_ok(&self) -> bool { self.cfg.genie && self.fx_ok() }
+    pub fn genie_ok(&self) -> bool { self.cfg.genie_enabled() && self.fx_ok() }
     pub fn win_min(&mut self, h: isize) {
-        if self.genie_ok() && fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_ok() { return; }
+        if self.cfg.genie_min && self.genie_ok() && fx::send(fx::Cmd::Min(h, self.spot_here(h))).is_ok() { return; }
         // 未走神奇动画时，最小化前留一帧最新预览
         if self.cfg.previews && (!tasks::has_shot(h) || self.shots.get(&h).is_none_or(|t| t.elapsed().as_millis() >= 3000)) {
             self.shots.insert(h, Instant::now());
@@ -3273,10 +3307,10 @@ impl App {
     }
     pub fn win_close(&mut self, h: isize) {
         // 已最小化的窗口看不见，直接关
-        if unsafe { IsIconic(tasks::hw(h)) }.as_bool() || !self.genie_ok() || fx::send(fx::Cmd::Close(h, self.spot_here(h))).is_err() { tasks::close(h); }
+        if unsafe { IsIconic(tasks::hw(h)) }.as_bool() || !self.cfg.genie_close || !self.genie_ok() || fx::send(fx::Cmd::Close(h, self.spot_here(h))).is_err() { tasks::close(h); }
     }
     pub fn win_show(&mut self, h: isize) {
-        if unsafe { IsIconic(tasks::hw(h)) }.as_bool() && self.genie_ok() {
+        if unsafe { IsIconic(tasks::hw(h)) }.as_bool() && self.cfg.genie_min && self.genie_ok() {
             unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
             if fx::send(fx::Cmd::Restore(h, self.spot_here(h))).is_ok() { return; }
         }

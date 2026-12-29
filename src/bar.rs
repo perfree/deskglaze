@@ -719,7 +719,7 @@ impl App {
                         D::Tray(i) => {
                             let ic = &mut tray[*i];
                             let n = c.bar_icon + 1.0;
-                            let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { 1.0 };
+                            let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { self.tray_blink.opacity(ic) };
                             if let Some(bm) = self.tray_pic(ic) { g.image(&bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), op); }
                             let (l, t) = (self.screen.left, b.surf.y);
                             ic.rect = RECT { left: l + (x * s) as i32, top: t + (c.bar_gap * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + ((c.bar_gap + bh) * s) as i32 };
@@ -1036,7 +1036,7 @@ impl App {
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
         let Some(i) = i else { return };
-        if i.cbmsg != 0 && btn == 0 && !matches!(ph, tray::Phase::Up) && self.genie_ok() && !crate::fx::prep_hwnd(hw) {
+        if i.cbmsg != 0 && btn == 0 && !matches!(ph, tray::Phase::Up) && self.genie_ok() && !crate::fx::prep_hwnd(hw) && self.cfg.genie_tray {
             if let Some(w) = crate::fx::visible_main(hw) {
                 let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
                 if !self.no_fx.contains(&w) && crate::fx::allow_tray_press(w, now) {

@@ -1710,6 +1710,7 @@ impl App {
         if !notify::allowed() { r.note(t!("set.notes.allow")); }
         r.head(t!("set.chat"));
         r.switch(t!("set.chat.flash"), t!("set.chat.sub"), self.cfg.tray_notes, Act::Toggle("tray_notes"));
+        r.switch(t!("set.chat.blink"), t!("set.chat.blink.sub"), self.cfg.tray_blink, Act::Toggle("tray_blink"));
         r.note(t!("set.notes.note"));
     }
 
@@ -1815,6 +1816,12 @@ impl App {
         r.switch(t!("set.slide"), t!("set.slide.sub"), self.cfg.slide_fx, Act::Toggle("slide_fx"));
         r.switch(t!("set.game"), t!("set.game.sub"), self.cfg.game_mode, Act::Toggle("game_mode"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
+        if self.cfg.genie {
+            r.flip(t!("set.genie.min"), "genie_min");
+            r.flip(t!("set.genie.open"), "genie_open");
+            r.flip(t!("set.genie.close"), "genie_close");
+            r.flip(t!("set.genie.tray"), "genie_tray");
+        }
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
         r.pick(t!("set.render"), "render", &[t!("set.render.auto"), t!("set.render.gpu"), t!("set.render.cpu"), t!("set.render.old")]);
@@ -3026,8 +3033,10 @@ impl App {
     /// 编辑当前文本框
     pub fn edit(&mut self, action: input::Edit) {
         let Some(p) = self.prefs_mut() else { return };
+        let reading = matches!(action, input::Edit::Copy | input::Edit::SelectAll);
         if p.focus.as_deref() == Some(FIND) {
             p.cursor.edit(&mut p.find, action, 40);
+            if reading { return self.draw_pop(); }
             p.find = p.find.chars().filter(|c| !c.is_control()).take(40).collect();
             (p.finding, p.scroll, p.sel) = (true, 0.0, 0);
             self.glide.cancel_wheel();
@@ -3038,28 +3047,30 @@ impl App {
             let mut d = feedback::DRAFT.lock().unwrap();
             p.cursor.edit(&mut d.text, action, feedback::MOST);
             d.text = d.text.chars().filter(|c| *c == '\n' || !c.is_control()).take(feedback::MOST).collect();
-            d.said = "";
+            if !reading { d.said = ""; }
             drop(d);
             return self.draw_pop();
         }
         if let Some(k) = p.focus.as_deref().filter(|k| crate::dav::mine(k)) {
-            crate::dav::edit(k, |v| p.cursor.edit(v, action, 300));
+            crate::dav::edit(k, |v| p.cursor.apply(v, action, 300, k == crate::dav::PASS));
             return self.draw_pop();
         }
         let (Some(id), Some(k)) = (p.page.clone(), p.focus.clone()) else { return };
         // 搜索词不存进配置
         if id == crate::store::PAGE && k == "find" {
             p.cursor.edit(&mut p.query, action, 40);
+            if reading { return self.draw_pop(); }
             p.query = p.query.chars().filter(|c| !c.is_control()).take(40).collect();
             p.scroll = 0.0;
             self.glide.cancel_wheel();
             return self.draw_pop();
         }
-        let mut v = p.draft.take().unwrap_or_else(|| {
+        let mut v = p.draft.clone().unwrap_or_else(|| {
             self.cfg.val(&id, &k).or_else(|| self.plugins.list.iter().find(|x| x.id == id)
                 .and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.as_str())).unwrap_or_default().into()
         });
         if let Some(p) = self.prefs_mut() { p.cursor.edit(&mut v, action, 300); }
+        if reading { return self.draw_pop(); }
         let v = v.chars().filter(|c| !c.is_control()).take(300).collect();
         if id == crate::store::PAGE { self.cfg.put(&id, &k, v); }
         else if let Some(p) = self.prefs_mut() { p.draft = Some(v); }

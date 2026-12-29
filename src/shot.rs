@@ -979,6 +979,27 @@ pub fn run() {
                 with(|a| say(format!("拖模块 {m}: {seen:?} 已存盘={} 菜单={} 还在画={}", config::Config::load().zones == a.cfg.zones, matches!(a.pop, Some(popup::Popup { kind: popup::Kind::Menu(_), .. })), a.animating())));
             }
             "place" => { let (m, z) = v.split_once(',').unwrap_or((v, "0")); with(|a| a.run(popup::Act::Place(m.parse().unwrap_or(0), z.parse().unwrap_or(0)))); pump(300); with(|a| say(format!("选位置后 {:?} 面板={}", a.cfg.zones, a.pop.is_some()))); }
+            // 走设置页的鼠标捕获和按键事件，跨行选中前两行，再验证替换、撤销和重做。
+            "bugselect" => {
+                let mut field = None;
+                with(|a| if let Some(w) = &a.prefs {
+                    if let Some(r) = w.find(&|act| matches!(act, popup::Act::PlugFocus(k) if k == feedback::FOCUS)) {
+                        let pt = |x: f32, y: f32| (((r.x + x) * a.scale) as i32, ((r.y + y) * a.scale) as i32);
+                        field = Some((w.surf.hwnd.0 as isize, pt(12.0, 19.0), pt(r.w - 12.0, 38.0)));
+                    }
+                });
+                let Some((h, (x, y), (x2, y2))) = field else { say("找不到反馈框".into()); continue };
+                emit(Ev::Down(h, 0, x, y));
+                emit(Ev::Move(h, x2, y2));
+                emit(Ev::Up(h, 0, x2, y2));
+                pump(150);
+                save("selection");
+                for c in [b'X' as u16, 26, 25, 1, b'Y' as u16, 26] {
+                    emit(Ev::Char(h, c));
+                    pump(60);
+                    say(format!("反馈编辑 {c} {:?}", feedback::DRAFT.lock().unwrap().text));
+                }
+            }
             // 往反馈的描述框里打字，| 是回车
             "bug" => {
                 let mut h = 0;

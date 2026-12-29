@@ -73,10 +73,10 @@ fn ctl_id(i: u8) -> &'static str { CTLS.get(i as usize).map(|c| c.0).or_else(|| 
 fn find(s: &str, base: impl Fn(&str) -> Option<usize>) -> Option<u8> { let s = s.trim(); match s.strip_prefix('@') { Some(id) => own(id), None => base(s).map(|i| i as u8) } }
 
 /// 主题插件能改的外观选项（清单里写 look_名称=值）。只有长相，碰不到系统行为和隐私相关的开关
-const LOOKS: [&str; 53] = [
+const LOOKS: [&str; 57] = [
     "style", "alpha", "blur", "bar_style", "bar_alpha", "panel_style", "panel_alpha", "panel_radius", "apps_style", "apps_alpha", "apps_radius", "apps_icon", "edge", "shadow", "speed",
     "icon", "mag_scale", "magnify", "gap", "radius", "margin", "align", "dock_w", "dock_h", "dot_style", "dot_accent", "icon_look", "tile", "labels", "hover_box", "dim",
-    "bar_h", "bar_w", "bar_gap", "bar_radius", "bar_font", "bar_icon", "bar_pill", "bar_ink", "bar_bold", "font", "logo", "theme", "palette", "accent", "accent_auto", "bounce", "genie", "wobble", "apps_view", "apps_fx", "middle", "finish",
+    "bar_h", "bar_w", "bar_gap", "bar_radius", "bar_font", "bar_icon", "bar_pill", "bar_ink", "bar_bold", "font", "logo", "theme", "palette", "accent", "accent_auto", "bounce", "genie", "genie_min", "genie_open", "genie_close", "genie_tray", "wobble", "apps_view", "apps_fx", "middle", "finish",
 ];
 /// 主人自己改过的外观项记在这个设置里：那几项不再听主题的
 const LOOK_OWN: &str = "#look";
@@ -137,9 +137,9 @@ macro_rules! opts {
 opts! {
     flag {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
-        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
+        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
+        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
         desk_ink = false, desk_dbl = false, isle_multi = false, isle_timers = true, dock_tray = false,
     }
@@ -298,6 +298,9 @@ pub struct Config {
     /// 设置窗口的大小，没调过是 0
     pub win: (f32, f32),
     pub first_run: bool,
+}
+impl Opts {
+    pub fn genie_enabled(&self) -> bool { self.genie && (self.genie_min || self.genie_open || self.genie_close || self.genie_tray) }
 }
 impl std::ops::Deref for Config { type Target = Opts; fn deref(&self) -> &Opts { &self.o } }
 impl std::ops::DerefMut for Config { fn deref_mut(&mut self) -> &mut Opts { &mut self.o } }
@@ -831,6 +834,22 @@ mod tests {
         assert!(!text.lines().any(|l| l.starts_with("lens=")));
         assert!(text.contains("control2=genie,media\n"));
         assert!(text.contains("control_order=media,genie\n"));
+    }
+    #[test]
+    fn genie_and_tray_options_round_trip() {
+        let mut c = Config::parse("genie=1");
+        assert!(c.genie_enabled() && c.genie_min && c.genie_open && c.genie_close && c.genie_tray && !c.tray_blink);
+        c.genie_open = false;
+        c.genie_close = false;
+        c.genie_tray = false;
+        c.tray_blink = true;
+        let mut saved = Config::parse(&c.text());
+        assert!(saved.genie_enabled() && saved.genie_min && !saved.genie_open && !saved.genie_close && !saved.genie_tray && saved.tray_blink);
+        saved.genie_min = false;
+        assert!(!saved.genie_enabled());
+        saved.genie_close = true;
+        saved.genie = false;
+        assert!(!saved.genie_enabled());
     }
     #[test]
     fn desktop_and_island_shortcuts_round_trip() {

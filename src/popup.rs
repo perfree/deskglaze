@@ -401,13 +401,28 @@ pub(crate) fn previous_word_start(text: &str) -> usize {
     prefix.len()
 }
 
+fn text_focus(a: &Act) -> bool {
+    matches!(a, Act::PlugFocus(_) | Act::AppsFocus | Act::Group(crate::launcher::Do::NameFocus) | Act::InputFocus)
+}
+
 impl Popup {
+    fn clear_query(&mut self) {
+        self.query.clear();
+        self.sel_all = false;
+        self.cursor = Cursor::default();
+    }
+    pub fn cancel_selection_drag(&mut self) -> bool {
+        if !self.drag.as_ref().is_some_and(|(_, a)| text_focus(a)) { return false; }
+        self.drag = None;
+        self.prefs_pressed = false;
+        true
+    }
     fn edit_query(&mut self, action: Edit) {
         if self.sel_all {
-            self.query.clear();
+            self.cursor.edit(&mut self.query, Edit::SelectAll, usize::MAX);
             self.sel_all = false;
         }
-        self.cursor.edit(&mut self.query, action, usize::MAX);
+        self.cursor.apply(&mut self.query, action, usize::MAX, matches!(self.kind, Kind::Wifi));
     }
     pub fn prefs_busy(&self) -> bool { self.draft.is_some() || self.focus.is_some() || self.drag.is_some() || self.prefs_pressed }
     pub fn editing_set(&self, id: &str, key: &str) -> bool {
@@ -1699,7 +1714,7 @@ impl App {
                     if drag.is_none() && r.has(mx, my) { tip = tray::label(i, &ic); }
                     if let Some(b) = self.tray_pic(i) {
                         let n = (self.cfg.bar_icon + 1.0).clamp(16.0, 20.0);
-                        g.image(&b, R::new(r.x + (r.w - n) / 2.0, r.y + (r.h - n) / 2.0, n, n), if dim { 0.35 } else if edit && !on { 0.45 } else { 1.0 });
+                        g.image(&b, R::new(r.x + (r.w - n) / 2.0, r.y + (r.h - n) / 2.0, n, n), if dim { 0.35 } else if edit { if on { 1.0 } else { 0.45 } } else { self.tray_blink.opacity(i) });
                     }
                     if edit && on { let q = R::new(r.x + 25.0, r.y + 25.0, 13.0, 13.0); g.fill(q, 6.5, g.accent); g.glyph(0xE73E, q, 8.0, rgba(0xFFFFFF, 1.0)); }
                     hits.push((r, if edit { Act::TrayKeep(self.cfg.tray_key(i, &ic), !on) } else { Act::Tray(i.hwnd, i.uid) }));
@@ -2176,6 +2191,10 @@ impl App {
         if let Some((r, a)) = p.drag.clone() {
             if matches!(a, Act::WinMove | Act::WinSize(_)) { return self.win_drag_paced(&a); }
             p.mouse = m;
+            if text_focus(&a) {
+                p.cursor.move_to(Motion::Click(m.0, m.1), true);
+                return self.draw_pop();
+            }
             let v = ((m.0 - r.x - 13.0) / (r.w - 26.0)).clamp(0.0, 1.0);
             self.slide(&a, v);
             return;
@@ -2333,6 +2352,19 @@ impl App {
                 }
             }
             if let Some((r, a)) = p.hit().map(|i| p.hits[i].clone()) {
+                if b == 0 && text_focus(&a) {
+                    let m = p.mouse;
+                    let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0
+                        && !matches!(&a, Act::PlugFocus(k) if p.focus.as_ref() != Some(k));
+                    p.sel_all = false;
+                    self.run(a.clone());
+                    if let Some(p) = self.pop.as_mut().filter(|p| p.surf.hwnd.0 as isize == h) {
+                        p.cursor.move_to(Motion::Click(m.0, m.1), extend);
+                        p.drag = Some((r, a));
+                        unsafe { SetCapture(p.surf.hwnd); }
+                    }
+                    return self.draw_pop();
+                }
                 if b == 0 && self.cfg.tray_drag && self.at.is_none() && !fill && matches!(p.kind, Kind::Tray) && p.tab == 0 {
                     if let Act::Tray(hw, u) = a {
                         tray_start = Some((hw, u, p.surf.hwnd, p.surf.x + x, p.surf.y + y));
@@ -2442,6 +2474,10 @@ impl App {
         if let Some((_, a)) = p.drag.take() {
             if let Some(c) = &mut p.carry { c.release(); }
             unsafe { let _ = ReleaseCapture(); }
+            if text_focus(&a) {
+                p.cursor.move_to(Motion::Click(p.mouse.0, p.mouse.1), true);
+                return self.draw_pop();
+            }
             if let Act::ModGrip(m) = a { return self.mod_drop(m, x, y); }
             if let Act::UiSlide(k) = a { return self.panel_slid(&k); }
             if let Act::PlugSlide(k) = a { return self.plug_slid(&k); }
@@ -2459,12 +2495,6 @@ impl App {
         let m = p.mouse;
         let a = p.hit().map(|i| p.hits[i].1.clone());
         if matches!(p.kind, Kind::Settings) && p.focus.is_some() && !matches!(&a, Some(Act::PlugFocus(k) | Act::PlugFieldDrop(k)) if Some(k) == p.focus.as_ref()) { self.commit(); }
-        if b == 0 && matches!(a, Some(Act::PlugFocus(_) | Act::AppsFocus | Act::Group(crate::launcher::Do::NameFocus) | Act::InputFocus)) {
-            if let Some(p) = &mut self.pop {
-                p.cursor.motion.set(Some(Motion::Click(m.0, m.1)));
-                p.sel_all = false;
-            }
-        }
         if is_apps && b == 1 {
             if let Some(p) = &mut self.pop { p.tip_key.clear(); p.tip_ready = false; }
             self.untimer(T_APPS_TIP);
@@ -2653,9 +2683,8 @@ impl App {
             _ => false,
         };
         if editing && (matches!(key, VK_LEFT | VK_RIGHT | VK_HOME | VK_END) || multiline && matches!(key, VK_UP | VK_DOWN)) {
-            let key = match (p.sel_all, key) { (true, VK_LEFT) => VK_HOME, (true, VK_RIGHT) => VK_END, _ => key };
-            p.sel_all = false;
-            p.cursor.motion.set(Some(Motion::Key(key)));
+            if p.sel_all { p.edit_query(Edit::SelectAll); }
+            p.cursor.move_to(Motion::Key(key), unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
             self.draw_pop();
             return self.apps_focus();
         }
@@ -2681,22 +2710,22 @@ impl App {
                     if let Some(a) = act { return self.run(a); }
                 }
                 let (n, q) = (crate::launcher::picking(p).unwrap_or("").to_string(), std::mem::take(&mut p.query));
-                p.sel_all = false;
+                p.clear_query();
                 if q.trim().is_empty() { return self.group_do(crate::launcher::Do::Done); }
                 (p.scroll, p.sel) = (0.0, 0);
                 match self.pick_first(&q) { Some(t) => self.group_do(crate::launcher::Do::Put(n, t)), None => self.draw_pop() }
             }
-            (VK_ESCAPE, Kind::Apps) if crate::launcher::picking(p).is_some() && !p.query.is_empty() => { p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); self.draw_pop(); }
+            (VK_ESCAPE, Kind::Apps) if crate::launcher::picking(p).is_some() && !p.query.is_empty() => { p.clear_query(); (p.scroll, p.sel) = (0.0, 0); self.draw_pop(); }
             // 正在给分组起名
-            (VK_ESCAPE, Kind::Apps) if p.page.is_some() => { p.page = None; p.query.clear(); (p.sel, p.sel_all) = (0, false); self.draw_pop(); self.apps_focus(); }
+            (VK_ESCAPE, Kind::Apps) if p.page.is_some() => { p.page = None; p.clear_query(); p.sel = 0; self.draw_pop(); self.apps_focus(); }
             (VK_RETURN, Kind::Apps) if p.page.is_some() => self.group_named(),
             (VK_ESCAPE, Kind::Apps) if p.folder.is_some() => { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; p.sel = 0; self.draw_pop(); }
-            (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); self.draw_pop(); }
+            (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.clear_query(); (p.scroll, p.sel) = (0.0, 0); self.draw_pop(); }
             (VK_ESCAPE, Kind::Panel(_)) if panel_live && esc_act.is_some() => {
                 if let Some(a) = esc_act { return self.panel_set(&a, ""); }
             }
             (VK_ESCAPE, Kind::Panel(_)) if panel_live && !p.query.is_empty() => {
-                p.query.clear();
+                p.clear_query();
                 let picked = p.sel > 0;
                 (p.scroll, p.sel, p.sel_all) = (0.0, 0, false);
                 if let Some(a) = sel_act.filter(|_| picked) { self.panel_set_ex(&a, "", false); }
@@ -2770,7 +2799,7 @@ impl App {
                     if let Some(a) = self.panel_input() { self.panel_act(&a); }
                 }
             }
-            (VK_ESCAPE, Kind::Wifi) if p.page.is_some() => { p.page = None; p.query.clear(); self.draw_pop(); }
+            (VK_ESCAPE, Kind::Wifi) if p.page.is_some() => { p.page = None; p.clear_query(); self.draw_pop(); }
             (VK_BACK | VK_DELETE, Kind::Wifi) if editing => { p.edit_query(erase); self.draw_pop(); }
             (VK_RETURN, Kind::Wifi) => self.wifi_do(&crate::wifi::Do::Join),
             (VK_ESCAPE | VK_LEFT, Kind::Menu(_)) if p.child.is_some() => {
@@ -2836,16 +2865,21 @@ impl App {
         }
     }
     pub fn pop_char(&mut self, c: u16) {
-        if (c < 32 && !matches!(c, 1 | 3 | 6 | 22)) || c == 127 { return; }
+        if (c < 32 && !matches!(c, 1 | 3 | 6 | 22 | 24 | 25 | 26)) || c == 127 { return; }
         let Some(p) = self.pop.as_ref() else { return };
         if c == 6 {
             if matches!(p.kind, Kind::Settings) { self.setting(Act::PlugFocus(crate::settings::FIND.into())); }
             return;
         }
         let Some(ch) = p.cursor.decode(c) else { return };
+        let command = match c {
+            1 => Some(Edit::SelectAll), 3 => Some(Edit::Copy), 24 => Some(Edit::Cut),
+            25 => Some(Edit::Redo), 26 => Some(Edit::Undo), _ => None,
+        };
         if matches!(p.kind, Kind::Settings) {
             if p.focus.is_none() { return; }
-            if c == 22 {
+            if let Some(action) = command { self.edit(action); }
+            else if c == 22 {
                 let multiline = p.focus.as_deref() == Some(crate::feedback::FOCUS);
                 let mut t = if multiline { tasks::clip_all() } else { tasks::clip_text() };
                 t.retain(|c| multiline && c == '\n' || !c.is_control());
@@ -2853,7 +2887,13 @@ impl App {
             } else if !ch.is_control() { self.edit(Edit::Insert(ch.encode_utf8(&mut [0; 4]))); }
             return;
         }
-        if matches!(p.kind, Kind::Wifi) { return self.wifi_type(c); }
+        if matches!(p.kind, Kind::Wifi) {
+            if c == 1 && p.page.is_some() {
+                if let Some(p) = &mut self.pop { p.edit_query(Edit::SelectAll); }
+                return self.draw_pop();
+            }
+            return self.wifi_type(c);
+        }
         let typing = self.panel_input().is_some();
         let live_panel = typing && self.panel_input_live().is_some();
         let stale = live_panel && self.panel_stale();
@@ -2861,14 +2901,16 @@ impl App {
         let opt_sel = sel_act.is_some();
         if let Some(p) = &mut self.pop {
             if matches!(p.kind, Kind::Apps) {
-                if c == 3 { return; }
+                if c == 3 { p.edit_query(Edit::Copy); return; }
                 if c == 1 {
                     p.sel_all = !p.query.is_empty();
                     self.draw_pop();
                     return;
                 }
                 let is_naming = crate::launcher::naming(p);
-                if c == 22 { p.edit_query(Edit::Insert(&tasks::clip_text())); } else { p.edit_query(Edit::Insert(ch.encode_utf8(&mut [0; 4]))); }
+                if let Some(action) = command { p.edit_query(action); }
+                else if c == 22 { p.edit_query(Edit::Insert(&tasks::clip_text())); }
+                else { p.edit_query(Edit::Insert(ch.encode_utf8(&mut [0; 4]))); }
                 if !is_naming {
                     p.scroll = 0.0;
                     if crate::launcher::picking(p).is_none() { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; }
@@ -2887,8 +2929,8 @@ impl App {
                 }
                 if c == 3 {
                     if live_panel {
-                        if p.sel_all && !p.query.is_empty() {
-                            tasks::copy_text(&p.query);
+                        if p.sel_all || p.cursor.selected(&p.query) {
+                            p.edit_query(Edit::Copy);
                         } else if p.sel > 0 || !stale && !opt_sel {
                             let idx = if p.sel > 0 { p.sel - 1 } else { 0 };
                             let copy = self.panel_nav.borrow().get(idx).map(|n| n.copy.clone()).unwrap_or_default();
@@ -2897,7 +2939,9 @@ impl App {
                     }
                     return;
                 }
-                if c == 22 { p.edit_query(Edit::Insert(&tasks::clip_text())); } else { p.edit_query(Edit::Insert(ch.encode_utf8(&mut [0; 4]))); }
+                if let Some(action) = command { p.edit_query(action); }
+                else if c == 22 { p.edit_query(Edit::Insert(&tasks::clip_text())); }
+                else { p.edit_query(Edit::Insert(ch.encode_utf8(&mut [0; 4]))); }
                 if live_panel {
                     let picked = p.sel > 0;
                     (p.scroll, p.sel) = (0.0, 0);
@@ -2983,7 +3027,7 @@ impl App {
             Act::AppsTab(i) => {
                 self.cfg.apps_tab = *i;
                 self.cfg.save();
-                if let Some(p) = &mut self.pop { p.page = None; p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); p.tip_key.clear(); p.tip_ready = false; }
+                if let Some(p) = &mut self.pop { p.page = None; p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; p.clear_query(); (p.scroll, p.sel) = (0.0, 0); p.tip_key.clear(); p.tip_ready = false; }
                 self.untimer(T_APPS_TIP);
                 return self.draw_pop();
             }
@@ -3007,7 +3051,7 @@ impl App {
             Act::AppsFocus => {
                 let cancel_inline = self.pop.as_ref().is_some_and(|p| crate::launcher::naming(p) && !self.search_is_naming(p));
                 if let Some(p) = &mut self.pop {
-                    if cancel_inline { p.page = None; p.query.clear(); }
+                    if cancel_inline { p.page = None; p.clear_query(); }
                     p.sel_all = false;
                     p.sel = 0;
                     unsafe { let _ = SetForegroundWindow(p.surf.hwnd); let _ = SetFocus(Some(p.surf.hwnd)); }
@@ -3015,7 +3059,7 @@ impl App {
                 self.draw_pop();
                 return self.apps_focus();
             }
-            Act::AppsClear => { if let Some(p) = &mut self.pop { p.query.clear(); (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); } return self.draw_pop(); }
+            Act::AppsClear => { if let Some(p) = &mut self.pop { p.clear_query(); (p.scroll, p.sel) = (0.0, 0); } return self.draw_pop(); }
             Act::KindMenu(_) => {
                 self.cascade_current(&a, false);
                 return;
@@ -3047,7 +3091,7 @@ impl App {
                 }
                 return self.draw_pop();
             }
-            Act::Tab(i) if matches!(self.pop, Some(Popup { kind: Kind::Apps | Kind::Monitor, .. })) => { if let Some(p) = &mut self.pop { (p.tab, p.scroll, p.page) = (*i, 0.0, None); p.query.clear(); } return self.draw_pop(); }
+            Act::Tab(i) if matches!(self.pop, Some(Popup { kind: Kind::Apps | Kind::Monitor, .. })) => { if let Some(p) = &mut self.pop { (p.tab, p.scroll, p.page) = (*i, 0.0, None); p.clear_query(); } return self.draw_pop(); }
             Act::Goto(i) => { let i = *i; self.sub = None; if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.leave = true; self.close_pop(); } self.open_prefs(); return self.in_prefs(|s| s.setting(Act::Tab(i))); }
             Act::Monitor => {
                 let w = (self.screen.right - self.screen.left) as f32 / self.scale;
@@ -3356,7 +3400,7 @@ impl App {
             if let Some(old) = renamed_from.as_deref() {
                 if p.folder.as_deref() == Some(old) { p.folder = Some(name.clone()); }
             }
-            p.page = None; p.query.clear(); (p.sel, p.sel_all) = (0, false); p.tab = tab.unwrap_or(p.tab);
+            p.page = None; p.clear_query(); p.sel = 0; p.tab = tab.unwrap_or(p.tab);
         }
         self.draw_pop();
         self.apps_focus();
@@ -3460,7 +3504,7 @@ impl App {
                 for p in [&mut self.pop, &mut self.sub].into_iter().flatten() {
                     if matches!(p.kind, Kind::Apps) {
                         // 正给别的分组起名就先取消，否则接着输入会改到看不见的那个
-                        if p.page.take().is_some() { p.query.clear(); p.sel_all = false; }
+                        if p.page.take().is_some() { p.clear_query(); }
                         p.folder = Some(n.clone());
                         p.folder_scroll = 0.0;
                         p.folder_max = 0.0;
@@ -3532,7 +3576,7 @@ impl App {
             }
             Do::NameOk => return self.group_named(),
             Do::NameCancel => {
-                if let Some(p) = &mut self.pop { p.page = None; p.query.clear(); (p.sel, p.sel_all) = (0, false); }
+                if let Some(p) = &mut self.pop { p.page = None; p.clear_query(); p.sel = 0; }
                 self.draw_pop();
                 self.apps_focus();
                 return;
@@ -3551,7 +3595,7 @@ impl App {
                 return;
             }
             Do::Apps(n) => { self.group_ask(format!("*{n}")); self.draw_pop(); self.apps_focus(); return; }
-            Do::Done => if let Some(p) = &mut self.pop { (p.page, p.scroll, p.sel, p.sel_all) = (None, 0.0, 0, false); p.query.clear(); },
+            Do::Done => if let Some(p) = &mut self.pop { (p.page, p.scroll, p.sel, p.sel_all) = (None, 0.0, 0, false); p.clear_query(); },
             Do::New(t) => { self.group_ask(format!("+{t}")); self.draw_pop(); self.apps_focus(); return; }
             Do::Rename(n) => { self.group_ask(format!("={n}")); self.draw_pop(); self.apps_focus(); return; }
             Do::Put(n, t) => self.cfg.group_put(&n, &t),

@@ -421,7 +421,7 @@ pub fn close(app: &mut App, entry: Entry) -> bool {
                 app.home(|a| a.mru.retain(|x| *x != h));
                 return true;
             }
-            let use_fx = !unsafe { IsIconic(tasks::hw(h)) }.as_bool() && app.genie_ok() && tasks::can_direct_close(h);
+            let use_fx = !unsafe { IsIconic(tasks::hw(h)) }.as_bool() && app.cfg.genie_close && app.genie_ok() && tasks::can_direct_close(h);
             if use_fx && fx::send(fx::Cmd::Close(h, app.spot_here(h))).is_ok() {
                 return true;
             }

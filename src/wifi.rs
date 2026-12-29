@@ -358,7 +358,7 @@ impl app::App {
         let Some(p) = self.pop.as_mut().filter(|p| p.page.is_some()) else { return };
         let text = if c == 22 { tasks::clip_text().trim().to_owned() } else { char::from_u32(c as u32).unwrap_or_default().to_string() };
         let text: String = text.chars().filter(|c| (' '..='~').contains(c)).collect();
-        p.cursor.edit(&mut p.query, crate::input::Edit::Insert(&text), 64);
+        p.cursor.apply(&mut p.query, crate::input::Edit::Insert(&text), 64, true);
         self.draw_pop();
     }
 
