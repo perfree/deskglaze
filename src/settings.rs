@@ -44,8 +44,6 @@ const TABS: [(&str, u32, u32); 13] = [
 ];
 /// Act::Tab、Act::Goto 的编号：第几页 + 第几小节 × 100
 pub const APPS: usize = 3;
-/// 外观里放「真正的液态玻璃」的那一节
-pub const GLASS: usize = 300;
 pub const SWITCHER: usize = 4;
 const PANELS: usize = 5;
 const ICONS: usize = 6;
@@ -749,7 +747,7 @@ impl App {
     pub fn find_show(&mut self) {
         let Some(zoom) = self.prefs_mut().map(|p| p.zoom) else { return };
         let vh = self.prefs_size(zoom).1 - TOP - 20.0;
-        self.glide.wheel.set(None);
+        self.glide.cancel_wheel();
         if let Some(p) = self.prefs_mut() { let y = p.sel as f32 * 50.0; p.scroll = p.scroll.clamp((y + 50.0 - vh).max(0.0), y); }
         self.draw_pop();
     }
@@ -869,7 +867,11 @@ impl App {
             let want = if !find && p.tab == i { 1.0 } else { 0.0 };
             let on = if g.dry.get() { want } else { self.glide.at_in(&format!("#tab{i}"), want, r.inset(-1.0)) };
             if on > 0.0 { g.fill(r, 9.0, C { a: g.accent.a * on, ..g.accent }); }
-            if (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1) { g.fill(r, 9.0, g.hover()); }
+            if !g.dry.get() {
+                let hot = (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1);
+                let k = self.glide.slow_in(&format!("#over{i}"), hot as u8 as f32, crate::glide::QUICK, r.inset(-1.0));
+                if k > 0.0 { g.fill(r, 9.0, C { a: g.hover().a * k, ..g.hover() }); }
+            }
             let k = (r.h - 5.0).min(21.0);
             let q = R::new(r.x + 8.0, r.y + (r.h - k) / 2.0, k, k);
             g.fill(q, 5.5, rgba(c, 1.0));
@@ -969,7 +971,7 @@ impl App {
         let (top, bot) = (M + TOP + tabs_height, M + h - if guide.is_some() { 62.0 } else { 1.0 });
         if g.dry.get() { self.tall.borrow_mut().clear(); }
         // 换页时新内容整页原地淡入
-        let k = if g.dry.get() { 1.0 } else { self.glide.page(&if let Some(d) = guide { format!("guide/{}", d.step) } else if find { "搜索".into() } else { format!("{}/{sec}/{}", p.tab, p.page.as_deref().unwrap_or("")) }) };
+        let k = if g.dry.get() { 1.0 } else { self.glide.page(&if let Some(d) = guide { format!("guide/{}", d.step) } else if find { "搜索".into() } else { format!("{}/{sec}/{}/{}", p.zoom, p.tab, p.page.as_deref().unwrap_or("")) }) };
         let view = R::new(CX, top, cw, bot - top);
         if !g.dry.get() {
             self.glide.view.set(Some(R::new(CX, top - 2.0, cw, bot - top + 3.0)));
@@ -1128,9 +1130,6 @@ impl App {
         r.head(t!("set.dock.material"));
         r.pick(t!("set.material"), "style", &[t!("set.frost"), t!("set.liquid"), t!("set.clear"), t!("set.solid")]);
         r.slide(t!("set.tint"), "alpha", pc);
-        r.switch(t!("set.lens"), t!("set.lens.sub"), self.cfg.lens, Act::Toggle("lens"));
-        if self.cfg.lens && !crate::lens::on() { r.note(if sys::win10() { t!("set.lens.old") } else { t!("set.lens.off") }); }
-        else if !self.cfg.lens && crate::lens::was_off() { r.note(t!("lens.fell.note")); }
         if self.cfg.needs_glass() { r.slide(t!("set.blur"), "blur", pc); }
         if self.cfg.any_liquid() { r.slide(t!("set.lens.power"), "lens_power", pc); }
         if !sys::transparency() { r.note(t!("set.transparency")); }
@@ -2878,7 +2877,9 @@ impl App {
         if self.prefs.is_none() {
             let Ok(s) = self.prefs_surf() else { return };
             // 上次关掉时停在哪一页不算数：新开的窗口直接就位，否则整页一边淡入一边跟着窗口滑进来，每帧都要重画
+            let still = self.glide.still.get();
             self.glide = Default::default();
+            self.glide.still.set(still);
             self.prefs = Some(Popup::new(Kind::Settings, s, At::Center));
             if let Some(p) = &mut self.prefs { onboarding::init(p, first); }
             self.prefs_on = 0;
@@ -2944,7 +2945,7 @@ impl App {
             return;
         };
         if loaded && !from_script { self.finish_prefs(); }
-        self.glide.wheel.set(None);
+        self.glide.cancel_wheel();
         self.open_prefs();
         if nic { sys::nics_async(self.ctl); }
         if let Some(p) = self.prefs_mut() {
@@ -3022,7 +3023,7 @@ impl App {
             p.cursor.edit(&mut p.find, action, 40);
             p.find = p.find.chars().filter(|c| !c.is_control()).take(40).collect();
             (p.finding, p.scroll, p.sel) = (true, 0.0, 0);
-            self.glide.wheel.set(None);
+            self.glide.cancel_wheel();
             self.look();
             return self.draw_pop();
         }
@@ -3044,7 +3045,7 @@ impl App {
             p.cursor.edit(&mut p.query, action, 40);
             p.query = p.query.chars().filter(|c| !c.is_control()).take(40).collect();
             p.scroll = 0.0;
-            self.glide.wheel.set(None);
+            self.glide.cancel_wheel();
             return self.draw_pop();
         }
         let mut v = p.draft.take().unwrap_or_else(|| {
@@ -3088,7 +3089,7 @@ impl App {
     }
 
     pub fn setting(&mut self, a: Act) {
-        self.glide.wheel.set(None);
+        self.glide.cancel_wheel();
         if let Act::Guide(action) = a { return self.guide_action(action); }
         if matches!(a, Act::Tab(_) | Act::PlugPage(_) | Act::PlugFocus(_)) {
             if let Some(g) = self.prefs_mut().and_then(|p| p.guide.as_deref_mut()) { g.paused = true; }

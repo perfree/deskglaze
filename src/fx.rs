@@ -1,7 +1,7 @@
 //! 窗口动画：神奇效果（打开、关闭、最小化、还原）与拖动晃动。
 //! 不注入别的进程：用系统的窗口捕获取得画面，在鼠标穿透的覆盖层上做网格变形。
 //! 动画期间真窗口临时变透明并打上标记，任何异常退出后都由 rescue() 恢复。
-//! 独立线程；显卡资源只在需要时创建，空闲十几秒后释放，只留取窗口画面用的那一个捕获（见 Studio）。
+//! 独立线程；显卡资源只在需要时创建，闲置后缩小画布，保留取窗口画面用的那一个捕获（见 Studio）。
 use crate::config::log;
 use crate::tasks::{self, hw};
 use std::cell::Cell;
@@ -1748,13 +1748,13 @@ impl Stage {
             let (w, h) = (area.right - area.left, area.bottom - area.top);
             let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
             if top { ex |= WS_EX_TOPMOST; }
-            let h = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, area.left, area.top, w, h, None, None, None, None)?;
-            let hwnd = OwnedHwnd(if top { h } else { crate::zorder::park_new(h)? });
+            let h = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, area.left, area.top, w, h, None, None, None, None).stage("Stage.window")?;
+            let hwnd = OwnedHwnd(if top { h } else { crate::zorder::park_new(h).stage("Stage.park")? });
             let on = BOOL::from(true);
             let _ = DwmSetWindowAttribute(hwnd.0, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
-            let _target = comp.CreateTargetForHwnd(hwnd.0, true)?;
-            let vis = comp.CreateVisual()?;
-            _target.SetRoot(&vis)?;
+            let _target = comp.CreateTargetForHwnd(hwnd.0, true).stage("CreateTargetForHwnd")?;
+            let vis = comp.CreateVisual().stage("CreateVisual")?;
+            _target.SetRoot(&vis).stage("SetRoot")?;
             Ok(Stage { _target, vis, hwnd })
         }
     }
@@ -1875,10 +1875,10 @@ impl Face {
     fn new(dev: &ID3D11Device, area: RECT) -> Result<Face> {
         let d = DXGI_SWAP_CHAIN_DESC1 { Width: (area.right - area.left) as u32, Height: (area.bottom - area.top) as u32, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default() };
         unsafe {
-            let f: IDXGIFactory2 = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
-            let chain = f.CreateSwapChainForComposition(dev, &d, None)?;
+            let f: IDXGIFactory2 = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent().stage("DXGI.factory")?;
+            let chain = f.CreateSwapChainForComposition(dev, &d, None).stage("CreateSwapChainForComposition")?;
             let mut rtv = None;
-            dev.CreateRenderTargetView(&chain.GetBuffer::<ID3D11Texture2D>(0)?, None, Some(&mut rtv))?;
+            dev.CreateRenderTargetView(&chain.GetBuffer::<ID3D11Texture2D>(0)?, None, Some(&mut rtv)).stage("CreateRenderTargetView")?;
             Ok(Face { chain, rtv: rtv.ok_or_else(windows::core::Error::empty)?, area })
         }
     }
@@ -1945,50 +1945,91 @@ unsafe fn hang(v: &IDCompositionVisual, f: &Face, desk: RECT) -> Result<()> {
 }
 unsafe fn aim(ctx: &ID3D11DeviceContext, a: RECT) { ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: (a.right - a.left) as f32, Height: (a.bottom - a.top) as f32, MaxDepth: 1.0, ..Default::default() }])); }
 
+// 只在失败时记录阶段。保留原 HRESULT，预热与正式播放共用此路径。
+trait InitStage<T> {
+    fn stage(self, name: &'static str) -> Self;
+}
+impl<T> InitStage<T> for Result<T> {
+    fn stage(self, name: &'static str) -> Self {
+        self.inspect_err(|_| INIT_STAGE.set(name))
+    }
+}
+thread_local! {
+    #[cfg(test)]
+    static REJECT_HOST: Cell<bool> = const { Cell::new(false) };
+    static INIT_STAGE: Cell<&'static str> = const { Cell::new("GPU") };
+    static LAST_ERROR: Cell<Option<(&'static str, i32, Instant)>> = const { Cell::new(None) };
+}
+fn init_failure(e: &windows::core::Error, fallback: bool) {
+    let name = INIT_STAGE.get();
+    let code = e.code().0;
+    if LAST_ERROR.get().is_some_and(|(n, c, t)| n == name && c == code && t.elapsed() < Duration::from_secs(30)) { return; }
+    LAST_ERROR.set(Some((name, code, Instant::now())));
+    let r = screen();
+    let what = if fallback { "动画捕获失败，改用静态帧" } else { "动画不可用" };
+    log(&format!("{what} [{name}] 0x{code:08X} {e} · {}×{} · {} · {}", r.right-r.left, r.bottom-r.top, crate::feedback::versions(), crate::feedback::cards()));
+}
+
+#[cfg(feature = "shot")]
+pub fn probe_init() -> String {
+    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    let mut lines = Vec::new();
+    for enabled in [false, true] {
+        let result = Gpu::new_with_studio(HWND::default(), enabled).and_then(|g| {
+            g.clear();
+            g.present()?;
+            Ok(g.studio.is_some())
+        });
+        lines.push(format!("GPU 请求捕获={enabled} 实时捕获={result:?} 阶段={}", INIT_STAGE.get()));
+    }
+    lines.join(" / ")
+}
+
 impl Gpu {
     /// 画布先建在窗口 h 所在的屏上
     fn new(h: HWND) -> Result<Gpu> { Self::new_with_studio(h, !crate::sys::win10()) }
     fn new_with_studio(h: HWND, with_studio: bool) -> Result<Gpu> {
+        INIT_STAGE.set("GPU");
         let none = windows::core::Error::empty;
         unsafe {
             let (mut dev, mut ctx) = (None, None);
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).stage("D3D11CreateDevice")?;
             let (dev, ctx) = (dev.ok_or_else(none)?, ctx.ok_or_else(none)?);
             // 捕获在系统的线程上送来画面，会和动画线程同时用到它
             if let Ok(m) = ctx.cast::<ID3D11Multithread>() { let _ = m.SetMultithreadProtected(true); }
-            let dxgi: IDXGIDevice = dev.cast()?;
+            let dxgi: IDXGIDevice = dev.cast().stage("DXGI.cast")?;
             // 最多排一帧：跟手，也让「画过几帧」和「上了屏」对得上
             if let Ok(d) = dxgi.cast::<IDXGIDevice1>() { let _ = d.SetMaximumFrameLatency(1); }
             // 着色器只编译一次：空闲十几秒就会释放显卡资源，下次动画重建时不必再编译
             static CODE: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
-            let (v, p) = match CODE.get() { Some(c) => c, None => { let c = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?); CODE.get_or_init(|| c) } };
+            let (v, p) = match CODE.get() { Some(c) => c, None => { let c = (compile(s!("vs"), s!("vs_4_0")).stage("compile.vs")?, compile(s!("ps"), s!("ps_4_0")).stage("compile.ps")?); CODE.get_or_init(|| c) } };
             let (mut vs, mut ps, mut il, mut sm, mut bl) = (None, None, None, None, None);
-            dev.CreateVertexShader(&v, None, Some(&mut vs))?;
-            dev.CreatePixelShader(&p, None, Some(&mut ps))?;
+            dev.CreateVertexShader(&v, None, Some(&mut vs)).stage("CreateVertexShader")?;
+            dev.CreatePixelShader(&p, None, Some(&mut ps)).stage("CreatePixelShader")?;
             let e = |n, off| D3D11_INPUT_ELEMENT_DESC { SemanticName: n, Format: DXGI_FORMAT_R32G32_FLOAT, AlignedByteOffset: off, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, ..Default::default() };
-            dev.CreateInputLayout(&[e(s!("POSITION"), 0), e(s!("TEXCOORD"), 8)], &v, Some(&mut il))?;
-            dev.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_ANISOTROPIC, MaxAnisotropy: 16, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sm))?;
+            dev.CreateInputLayout(&[e(s!("POSITION"), 0), e(s!("TEXCOORD"), 8)], &v, Some(&mut il)).stage("CreateInputLayout")?;
+            dev.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_ANISOTROPIC, MaxAnisotropy: 16, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sm)).stage("CreateSamplerState")?;
             // 预乘透明度混合
             let mut bd = D3D11_BLEND_DESC::default();
             bd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC { BlendEnable: true.into(), SrcBlend: D3D11_BLEND_ONE, DestBlend: D3D11_BLEND_INV_SRC_ALPHA, BlendOp: D3D11_BLEND_OP_ADD, SrcBlendAlpha: D3D11_BLEND_ONE, DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA, BlendOpAlpha: D3D11_BLEND_OP_ADD, RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8 };
-            dev.CreateBlendState(&bd, Some(&mut bl))?;
+            dev.CreateBlendState(&bd, Some(&mut bl)).stage("CreateBlendState")?;
             // 网格会翻折，双面都画
             let mut rs = None;
-            dev.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ..Default::default() }, Some(&mut rs))?;
+            dev.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ..Default::default() }, Some(&mut rs)).stage("CreateRasterizerState")?;
             let buf = |n: usize, bind: D3D11_BIND_FLAG| -> Result<ID3D11Buffer> {
                 let mut b = None;
-                dev.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: n as u32, Usage: D3D11_USAGE_DYNAMIC, BindFlags: bind.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default() }, None, Some(&mut b))?;
+                dev.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: n as u32, Usage: D3D11_USAGE_DYNAMIC, BindFlags: bind.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default() }, None, Some(&mut b)).stage("CreateBuffer")?;
                 b.ok_or_else(none)
             };
             let (vb, cb) = (buf(MAX_V * 16, D3D11_BIND_VERTEX_BUFFER)?, buf(size_of::<Consts>(), D3D11_BIND_CONSTANT_BUFFER)?);
 
             let (desk, area) = (screen(), home(h));
             let face = Face::new(&dev, area)?;
-            let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi).stage("DCompositionCreateDevice")?;
             // 置顶画布一建出来就带 WS_EX_TOPMOST，避免首次显示系统偶发未置顶
             let top = Stage::new(&comp, desk, true)?;
-            hang(&top.vis, &face, desk)?;
-            comp.Commit()?;
+            hang(&top.vis, &face, desk).stage("DComp.bind")?;
+            comp.Commit().stage("comp.Commit")?;
             ctx.IASetInputLayout(il.as_ref());
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.IASetVertexBuffers(0, 1, Some(&Some(vb.clone())), Some(&16), Some(&0));
@@ -1999,12 +2040,17 @@ impl Gpu {
             ctx.OMSetBlendState(bl.as_ref(), None, u32::MAX);
             ctx.RSSetState(rs.as_ref());
             aim(&ctx, area);
-            let studio = if with_studio {
-                let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-                Some(Rc::new(Studio::new(&dev, &winrt, desk)?))
-            } else {
-                None
-            };
+            // #132：捕获会话取不到时保留 D3D 和合成画布，沿用静态帧路径。
+            let rejected = LAST_ERROR.get().is_some_and(|(name, code, t)| {
+                name == "CreateForWindow" && code == E_INVALIDARG.0 && t.elapsed() < Duration::from_secs(30)
+            });
+            let studio = if with_studio && !rejected {
+                let capture = || -> Result<Studio> {
+                    let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi).stage("WinRT.device")?.cast().stage("WinRT.cast")?;
+                    Studio::new(&dev, &winrt, desk)
+                };
+                capture().inspect_err(|e| init_failure(e, true)).ok().map(Rc::new)
+            } else { None };
             Ok(Gpu { dev, ctx, vb, cb, top, mid: std::cell::RefCell::new(None), face: face.into(), comp, desk, need: Cell::default(), loose: Cell::new(false), studio, up: Cell::new(false), on_top: Cell::new(true), z: Cell::new(0), drawn: Cell::new(None), last: Cell::new(None), whole: Cell::new(true), dirty: Cell::new(false) })
         }
     }
@@ -2326,6 +2372,8 @@ impl Gpu {
         self.show(Layer::Mid(norm))
     }
     fn hide(&self) -> Result<()> {
+        // 最后一张窗口纹理还绑在像素着色器上。解绑后，只有待保存的预览需要继续持有它。
+        unsafe { self.ctx.PSSetShaderResources(0, Some(&[None])); }
         let was_up = self.up.replace(false);
         let needs_clear = was_up || self.dirty.get();
         if !needs_clear { return Ok(()); }
@@ -2528,34 +2576,46 @@ impl Studio {
         unsafe {
             let d = D3D11_TEXTURE2D_DESC { Width: DOT as u32 * 3, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
             let mut peek = None;
-            d3d.CreateTexture2D(&d, None, Some(&mut peek))?;
+            d3d.CreateTexture2D(&d, None, Some(&mut peek)).stage("CreateTexture2D")?;
             let peek = peek.ok_or_else(windows::core::Error::empty)?;
             let make_host = |style, w, h| CreateWindowExW(style, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, desk.left, desk.top, w, h, None, None, None, None).and_then(crate::zorder::park_new);
-            let host = make_host(ex, size.0, size.1 + DOT)?;
-            let dot = make_host(ex & !WS_EX_NOREDIRECTIONBITMAP, DOT, DOT).inspect_err(|_| { let _ = DestroyWindow(host); })?;
-            let make = || -> Result<(isize, Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
+            let host = make_host(ex, size.0, size.1 + DOT).stage("Studio.host")?;
+            let dot = make_host(ex & !WS_EX_NOREDIRECTIONBITMAP, DOT, DOT).stage("Studio.dot").inspect_err(|_| { let _ = DestroyWindow(host); })?;
+            let mark = Cell::new(0);
+            let make = || -> Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
                 // 先藏好再显示：合成器照样画它们，只是不上屏幕
                 let on = BOOL::from(true);
                 for h in [host, dot] {
-                    SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA)?;
-                    DwmSetWindowAttribute(h, DWMWA_CLOAK, &on as *const _ as _, 4)?;
-                    SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+                    SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA).stage("SetLayeredWindowAttributes")?;
+                    DwmSetWindowAttribute(h, DWMWA_CLOAK, &on as *const _ as _, 4).stage("DwmSetWindowAttribute")?;
+                    SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW).stage("Studio.show")?;
                 }
                 // 涂黑，不然是透明的
                 let dc = GetDC(Some(dot));
                 let _ = PatBlt(dc, 0, 0, DOT, DOT, BLACKNESS);
                 ReleaseDC(Some(dot), dc);
-                let mark = DwmRegisterThumbnail(host, dot)?;
-                let item: GraphicsCaptureItem = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForWindow(host)?;
+                mark.set(DwmRegisterThumbnail(host, dot).stage("DwmRegisterThumbnail")?);
+                #[cfg(test)]
+                if REJECT_HOST.get() { return Err(windows::core::Error::from_hresult(E_INVALIDARG)).stage("CreateForWindow"); }
+                let item: GraphicsCaptureItem = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().stage("GraphicsCaptureItem.factory")?.CreateForWindow(host).stage("CreateForWindow")?;
                 // 只要一张缓冲：拿到就复制走，不攒着
-                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(dev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, SizeInt32 { Width: size.0, Height: size.1 + DOT })?;
-                let session = pool.CreateCaptureSession(&item)?;
+                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(dev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, SizeInt32 { Width: size.0, Height: size.1 + DOT }).stage("CreateFreeThreaded")?;
+                let session = pool.CreateCaptureSession(&item).stage("CreateCaptureSession").inspect_err(|_| { let _ = pool.Close(); })?;
                 let _ = session.SetIsCursorCaptureEnabled(false);
                 let _ = session.SetIsBorderRequired(false);
-                session.StartCapture()?;
-                Ok((mark, pool, session))
+                session.StartCapture().stage("StartCapture").inspect_err(|_| { let _ = session.Close(); let _ = pool.Close(); })?;
+                Ok((pool, session))
             };
-            let (dot_thumb, pool, session) = match make() { Ok(x) => x, Err(e) => { let _ = DestroyWindow(host); let _ = DestroyWindow(dot); return Err(e); } };
+            let (pool, session) = match make() {
+                Ok(x) => x,
+                Err(e) => {
+                    if mark.get() != 0 { let _ = DwmUnregisterThumbnail(mark.get()); }
+                    let _ = DestroyWindow(host);
+                    let _ = DestroyWindow(dot);
+                    return Err(e);
+                }
+            };
+            let dot_thumb = mark.get();
             Ok(Studio { host, pool, session, size, thumb: Cell::new(0), who: Cell::new(0), last: Cell::new(0), at: Cell::new(Instant::now()), fed: Cell::new(false), fit: Cell::new((0, 0)), dot, dot_thumb, right: Cell::new(false), sure: Cell::new(false), peek })
         }
     }
@@ -2744,8 +2804,11 @@ pub mod probe {
 
 /// 正在飞的画面数。有画面在飞时别的线程不拍背景遮罩：会把飞到一半的画面拍进去
 static FLYING: AtomicUsize = AtomicUsize::new(0);
-/// 显卡资源空闲这么久才释放：留久一点，隔一会儿再点标题栏按钮时不必重建，赶得上手速
-const IDLE: Duration = Duration::from_secs(12);
+/// 有常驻捕获时只缩小画布，保留设备、捕获池和预热能力。
+/// 没有常驻捕获时需重建设备，沿用原有的等待时间。
+fn idle_limit(has_studio: bool) -> Duration {
+    Duration::from_secs(if has_studio { 3 } else { 12 })
+}
 /// 鼠标离开标题栏按钮后，预先取着的画面再留这么久
 const WARM: Duration = Duration::from_secs(2);
 /// 展开播完、真窗口恢复之后，画面至少再盖这么久，等它自己重画好。
@@ -2872,6 +2935,7 @@ struct Fx {
     /// 上次用到显卡资源的时间
     idle: Instant,
     gpu: Option<Gpu>,
+    retry: Option<Instant>,
 }
 
 fn plain(c: &Cmd) {
@@ -2912,11 +2976,15 @@ fn run(rx: Receiver<Cmd>) {
                             Err(std::sync::mpsc::TryRecvError::Empty) => { unsafe { MsgWaitForMultipleObjectsEx(None, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE); } pump(); None }
                             Err(_) => return,
                         }
-                    } else if f.gpu.is_some() {
+                    } else if let Some(g) = &f.gpu {
                         // 覆盖层还在时要继续处理窗口消息，否则会拖慢系统广播
                         match f.rx.recv_timeout(Duration::from_millis(if f.warm.is_some() { 15 } else { 40 })) {
                             Ok(c) => Some(c),
-                            Err(RecvTimeoutError::Timeout) => { pump(); if f.warm.is_none() && f.idle.elapsed() > IDLE { f.doze(); } None }
+                            Err(RecvTimeoutError::Timeout) => {
+                                pump();
+                                if f.warm.is_none() && f.idle.elapsed() > idle_limit(g.studio.is_some()) { f.doze(); }
+                                None
+                            }
                             Err(_) => return,
                         }
                     } else { match f.rx.recv() { Ok(c) => Some(c), Err(_) => return } }
@@ -2929,8 +2997,25 @@ fn run(rx: Receiver<Cmd>) {
         (f.began, f.slim) = (Instant::now(), false);
         // 屏幕布局变了：重建覆盖层
         if f.gpu.as_ref().is_some_and(|g| g.desk != screen()) { f.reset(); }
-        if f.gpu.is_none() {
-            match Gpu::new(hw(c.win())) { Ok(g) => f.gpu = Some(g), Err(e) => { log(&format!("动画不可用: {e}")); plain(&c); continue; } }
+        if !f.ensure_gpu(hw(c.win())) {
+            // 未进入 appear，不能让预先藏好的窗口一直等到超时。
+            match &c {
+                Cmd::Open(id, _) => {
+                    let held = take(*id);
+                    shield_down(*id, false);
+                    if let Some(faded) = held {
+                        if faded { fade(hw(*id), false); }
+                        quiet(hw(*id), false);
+                    }
+                }
+                Cmd::Restore(id, _) => if let Some(faded) = unprep(hw(*id)) {
+                    if faded { fade(hw(*id), false); }
+                    quiet(hw(*id), false);
+                },
+                _ => {}
+            }
+            plain(&c);
+            continue;
         }
         let mut done = false;
         let r = f.play(&c, &mut done);
@@ -2945,7 +3030,19 @@ fn run(rx: Receiver<Cmd>) {
 
 impl Fx {
     fn new(rx: Receiver<Cmd>) -> Fx {
-        Fx { rx, queue: Default::default(), cur: (0, 0), began: Instant::now(), flights: vec![], haste: 1.0, warm: None, want: None, rest: false, slim: false, room: None, shots: vec![], idle: Instant::now(), gpu: None }
+        Fx { rx, queue: Default::default(), cur: (0, 0), began: Instant::now(), flights: vec![], haste: 1.0, warm: None, want: None, rest: false, slim: false, room: None, shots: vec![], idle: Instant::now(), gpu: None, retry: None }
+    }
+    fn ensure_gpu(&mut self, h: HWND) -> bool {
+        if self.gpu.is_some() { return true; }
+        if self.retry.is_some_and(|t| t > Instant::now()) { return false; }
+        match Gpu::new(h) {
+            Ok(g) => { self.gpu = Some(g); self.retry = None; true }
+            Err(e) => {
+                self.retry = Some(Instant::now() + Duration::from_secs(3));
+                init_failure(&e, false);
+                false
+            }
+        }
     }
     /// 放下所有显卡资源。在飞的画面带着的守卫随之恢复各自的真窗口，Flight::drop 仅撤掉各自实际接管的替身实例
     fn reset(&mut self) {
@@ -2974,7 +3071,7 @@ impl Fx {
     fn take_in(&mut self, c: Cmd) -> Option<Cmd> {
         // 之后又来了别的命令，说明动画重新打开了
         self.rest = matches!(c, Cmd::Rest);
-        if self.rest { self.want = None; return None; }
+        if self.rest { self.want = None; self.retry = None; return None; }
         if let Cmd::Warm(h) = c {
             self.want = Some(match (self.want, h) { (Some(w), 0) => w, _ => h });
             return None;
@@ -2991,11 +3088,11 @@ impl Fx {
     fn serve(&mut self) {
         if let Some(h) = self.want.take() {
             if self.gpu.as_ref().is_some_and(|g| g.desk != screen()) { self.reset(); }
-            if self.gpu.is_none() { self.gpu = Gpu::new(hw(h)).ok(); }
+            self.ensure_gpu(hw(h));
             (self.idle, self.slim) = (Instant::now(), false);
             // 画布也先建好
             if let Some(g) = &self.gpu { let _ = g.cover(home(hw(h))); }
-            if h != 0 && !crate::sys::win10() {
+            if h != 0 && self.gpu.as_ref().is_some_and(|g| g.studio.is_some()) {
                 if self.warm.as_ref().is_some_and(|w| w.h.0 as isize == h) {
                     if let Some(w) = &mut self.warm { w.at = Instant::now(); }
                 } else if let Some(g) = &self.gpu {
@@ -3154,6 +3251,9 @@ impl Fx {
         let t = Instant::now();
         loop {
             if cap.poll(self.gpu.as_ref().unwrap())? { return Ok(true); }
+            // 兼容分支对已经显示的窗口只取一次，失败立即把操作交还系统。
+            // 还原和打开仍由 ready 等待应用绘制首帧。
+            if cap.live.is_none() && !crate::sys::win10() { return Ok(false); }
             if t.elapsed() > Duration::from_millis(ms) { return Ok(false); }
             self.rest(if cap.live.is_some() { 2 } else { 20 })?;
         }
@@ -3193,6 +3293,7 @@ impl Fx {
             fn drop(&mut self) { for host in self.0.drain(..) { leave_host(host); } }
         }
         let find_host = |win: isize| STAND.lock().unwrap().iter().find(|x| x.win == win && !x.done).map(|x| x.host);
+        let snapshot = self.gpu.as_ref().is_none_or(|g| g.studio.is_none());
         let mut pending = BatchGuard(find_host(*h).into_iter().collect());
         let (mut all, mut fly) = (vec![(*h, *s)], Vec::<Flight>::new());
         let t = Instant::now();
@@ -3210,11 +3311,11 @@ impl Fx {
                 }
             }
             let due = STAND.lock().unwrap().iter().filter(|s| !s.done && !all.iter().any(|x| x.0 == s.win)).count();
-            if !crate::sys::win10() || due == 0 || !self.queue.is_empty() || t.elapsed() > Duration::from_millis(80) { break; }
+            if !snapshot || due == 0 || !self.queue.is_empty() || t.elapsed() > Duration::from_millis(80) { break; }
             self.rest(3)?;
         }
-        // Windows 10 上直接拍屏幕：先让还在飞的画面落地，免得一起拍进去
-        if crate::sys::win10() { self.beat(|_| Ok(()))?; self.rush()?; }
+        // 没有常驻捕获时直接拍屏幕：先让还在飞的画面落地，免得一起拍进去
+        if snapshot { self.beat(|_| Ok(()))?; self.rush()?; }
         for (h, s) in all {
             let Some((host, b, flat)) = STAND.lock().unwrap().iter().find(|x| x.win == h && !x.done).map(|x| (hw(x.host), x.b, x.flat)) else {
                 continue;
@@ -3224,7 +3325,7 @@ impl Fx {
             let mut f = Flight::new(hw(h), Cap::blank(host), b, s, if flat || crate::sys::win10() { 0.0 } else { Self::radius(hw(h)) }, false);
             (f.iconic, f.stand) = (true, Some((host.0 as isize, 0)));
             pending.0.retain(|x| *x != host.0 as isize);
-            if crate::sys::win10() {
+            if snapshot {
                 // 先把它的替身提到最前，免得拍到别的替身
                 if !topmost(host) { continue; }
                 unsafe { let _ = SetWindowPos(host, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS); let _ = DwmFlush(); let _ = DwmFlush(); }
@@ -3266,7 +3367,7 @@ impl Fx {
         let _q = Quiet(h);
         // 鼠标停在按钮上时已经在取它的画面了：直接用，不必从头等第一帧
         let mut cap = match self.warm.take().filter(|w| w.h == h) { Some(w) => w.cap, None => Cap::new(self.gpu.as_ref().unwrap(), h) };
-        if !self.wait(&mut cap, 250)? { return skip(c, "250 毫秒内没拿到窗口画面"); }
+        if !self.wait(&mut cap, 250)? { return skip(c, if cap.live.is_none() { "静态帧不可用" } else { "250 毫秒内没拿到窗口画面" }); }
         // 点标题栏按钮时窗口何时收起由应用决定。备好之前它就收起了：系统动画已经播了一段，
         // 这时再盖上完整的画面播我们的，看起来就是先缩了一下又闪回来，所以不播
         claim(Some(h));
@@ -3446,6 +3547,7 @@ impl Fx {
         let mut b = loop {
             if !moving(h) || self.hurry() != Hurry::No { return Ok(()); }
             let _ = cap.poll(self.gpu.as_ref().unwrap());
+            if cap.live.is_none() && cap.tex.is_none() { return Ok(()); }
             if let Some(n) = frame(h).filter(|n| *n != b0) {
                 if !zoomed && ((n.w() - b0.w()).abs() > 1.0 || (n.h() - b0.h()).abs() > 1.0) { return Ok(()); }
                 if cap.tex.is_some() { break n; }
@@ -3605,7 +3707,14 @@ mod tests {
     }
     /// 两个颜色不同的窗口轮流取，第一帧就必须是对的那个；中途缩小画布再用也一样：cargo test live_studio -- --ignored --nocapture
     #[test] #[ignore]
-    fn live_studio() {
+    fn live_studio() { check_studio(false); }
+
+    /// #132：拒绝辅助窗口之后仍能抓取、上传、重复使用画布。
+    #[test] #[ignore]
+    fn live_studio_rejected_host() { check_studio(true); }
+
+    fn check_studio(reject: bool) {
+        let _guard = z_test_lock();
         unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             unsafe {
                 if m == WM_ERASEBKGND {
@@ -3634,7 +3743,15 @@ mod tests {
             let all = [(mk(100, 900, 600, 0x0000E0), 0xE00000u32), (mk(500, 700, 500, 0xE00000), 0x0000E0), (mk(300, 900, 600, 0x00E000), 0x00E000)];
             let t = Instant::now();
             while t.elapsed() < Duration::from_millis(600) { pump(); std::thread::sleep(Duration::from_millis(5)); }
-            let g = Gpu::new(all[0].0).unwrap();
+            REJECT_HOST.set(reject);
+            let g = Gpu::new_with_studio(all[0].0, true).unwrap();
+            REJECT_HOST.set(false);
+            if reject {
+                assert!(g.studio.is_none());
+                assert_eq!(INIT_STAGE.get(), "CreateForWindow");
+                assert_eq!(LAST_ERROR.get().unwrap().1, E_INVALIDARG.0);
+            }
+            println!("拒绝宿主={reject} 实时捕获={}", g.studio.is_some());
             let mid = |c: &Cap| -> u32 {
                 let (src, _, w, h) = c.tex.as_ref().unwrap();
                 let d = D3D11_TEXTURE2D_DESC { Width: 1, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
@@ -3718,6 +3835,12 @@ mod tests {
             assert!(g.loose.get() && g.face.borrow().area == one);
             for _ in 0..3 { g.clear(); g.present().unwrap(); assert!(!g.loose.get()); }
         }
+    }
+    #[test]
+    fn canvas_outlasts_warm_capture() {
+        assert!(idle_limit(true) > WARM);
+        assert!(idle_limit(true) < idle_limit(false));
+        assert_eq!(idle_limit(false), Duration::from_secs(12));
     }
     #[test]
     fn sifts_repeats() {

@@ -697,6 +697,10 @@ impl Plugin {
         (self.bar, self.until) = (b, 0);
         self.count(now);
     }
+    #[cfg(feature = "shot")]
+    pub fn motion_fixture(&mut self, text: &str) {
+        self.put_ui(text.lines().filter_map(crate::panel::el).collect(), 0);
+    }
     fn put_ui(&mut self, u: Vec<El>, now: u64) {
         self.raw_ui = if u.iter().any(|e| [&e.text, &e.right, &e.sub, &e.value].iter().any(|t| t.contains("{left:"))) { u.clone() } else { vec![] };
         self.ui = u;

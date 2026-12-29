@@ -1,7 +1,7 @@
 //! 桌面壁纸采样：顶栏按壁纸明暗选择黑 / 白文字，Dock 的玻璃边缘折射壁纸。
 //! 只在启动和更换壁纸时解码一次，之后只留底部一条半分辨率像素（约 1 MB）。
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::*;
@@ -9,6 +9,11 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// 静态壁纸的边缘折射强度，和系统模糊独立。
+static POWER: AtomicU32 = AtomicU32::new(100);
+pub fn set_power(v: f32) { POWER.store((v * 100.0).round() as u32, Relaxed); }
+fn power() -> f32 { POWER.load(Relaxed) as f32 / 100.0 }
 
 pub type Pic = (u32, u32, Vec<u8>);
 pub struct Wall {
@@ -98,7 +103,7 @@ impl Edge {
         if d <= -0.5 || d >= self.band { return [0; 4]; }
         let (nx, ny) = if qx > 0.0 && qy > 0.0 { (qx / len, qy / len) } else if qx > qy { (1.0, 0.0) } else { (0.0, 1.0) };
         let e = 1.0 - (d / self.band).clamp(0.0, 1.0);
-        let m = 34.0 * self.s * e * e * crate::lens::power();
+        let m = 34.0 * self.s * e * e * power();
         let p = w.at(x as f32 + self.o.0 - nx * dx.signum() * m, y as f32 + self.o.1 - ny * dy.signum() * m);
         let l = lum(p[0], p[1], p[2]);
         let a = (d + 0.5).min(1.0) * e.powf(1.4) * 0.78;
@@ -151,7 +156,7 @@ impl Bend {
     /// 让留着的列盖住屏幕上的 [a, b)，只算缺的
     fn grow(&mut self, w: &Arc<Wall>, g: &Edge, ys: Vec<i32>, (a, b): (i32, i32)) {
         let p = Arc::as_ptr(w) as usize as u64;
-        let key = [g.cy.to_bits(), g.hh.to_bits(), g.rad.to_bits(), g.s.to_bits(), g.o.1.to_bits(), p as u32, (p >> 32) as u32, crate::lens::power().to_bits()];
+        let key = [g.cy.to_bits(), g.hh.to_bits(), g.rad.to_bits(), g.s.to_bits(), g.o.1.to_bits(), p as u32, (p >> 32) as u32, power().to_bits()];
         let end = self.from + self.rows.first().map_or(0, |v| v.len() as i32 / 4);
         // 换了形状、壁纸，或者离得太远接不上：重来
         let fresh = self.key != key || self.rows.len() != ys.len() || a > end || b < self.from;

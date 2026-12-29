@@ -1717,6 +1717,7 @@ mod tests {
     }
     #[test]
     fn ipc_copy_data_loopback() {
+        let _lock = crate::fx::z_test_lock();
         use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, PostThreadMessageW, SendMessageW, WM_QUIT};
         unsafe extern "system" fn echo(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if m == WM_COPYDATA && lp.0 != 0 {

@@ -334,11 +334,9 @@ pub fn watchdog(pid: u32, recovered: bool) {
                     break;
                 }
             }
-            // 液态玻璃崩的：下次启动会先关掉它，可以放心再开
             let mut code = 0;
             if GetExitCodeProcess(h, &mut code).is_ok() && crashed(code) {
                 crate::config::log(&format!("主进程崩溃，退出码 {code:08X}"));
-                revive |= crate::lens::fell();
             }
             let _ = CloseHandle(h);
         }

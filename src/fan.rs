@@ -57,7 +57,7 @@ impl App {
     /// 展开的动画走一帧；返回还要不要继续
     pub fn fan_tick(&mut self) -> bool {
         let Some(Popup { kind: Kind::Fan(f), .. }) = &mut self.pop else { return false };
-        let on = f.born.is_some_and(|b| b.elapsed().as_secs_f32() * 1000.0 < OPEN);
+        let on = f.born.is_some_and(|b| b.elapsed().as_secs_f32() * crate::glide::speed() * 1000.0 < OPEN);
         if !on { f.born = None; }
         self.draw_pop();
         let Some((h, x, y)) = self.pop.as_ref().filter(|p| p.pull.as_ref().is_some_and(|q| q.on)).map(|p| (p.surf.hwnd.0 as isize, p.surf.x, p.surf.y)) else { return on };
@@ -111,7 +111,7 @@ impl App {
     pub fn fan(&self, g: &Gfx, p: &Popup, f: &Fan, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let (mx, my) = p.mouse;
         let n = f.leaves.len();
-        let t = ease(f.born.map_or(1.0, |b| b.elapsed().as_secs_f32() * 1000.0 / OPEN));
+        let t = ease(f.born.map_or(1.0, |b| b.elapsed().as_secs_f32() * crate::glide::speed() * 1000.0 / OPEN));
         let px = ((IC * 1.15 * self.max_scale()).ceil() as i32).max(64);
         let pic = |l: &Leaf, r: R| match (!g.dry.get()).then(|| self.icons.get(&l.key, &l.from, l.win, px)).flatten() {
             Some(b) => g.image(&b, r, if p.pull.as_ref().is_some_and(|q| q.on && matches!(&l.act, Act::Kid(k) if *k == q.key)) { 0.25 } else { t.max(0.2) }),

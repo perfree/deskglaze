@@ -29,9 +29,9 @@ pub const MODS: [(&str, &str); 13] = [
 ];
 
 /// 控制中心的模块：(标识, 显示名, 图标, 形状)。形状：0 方块（一行两个）1 整行 2 小按钮（一行五个）
-pub const CTLS: [(&str, &str, u32, u8); 30] = [
+const CTLS: &[(&str, &str, u32, u8)] = &[
     ("wifi", "ctl.wifi", 0xE701, 0), ("bt", "ctl.bt", 0xE702, 0), ("dark", "ctl.dark", 0xE708, 0), ("net", "ctl.net", 0xE968, 0),
-    ("dnd", "ctl.dnd", 0xE7ED, 0), ("hide", "ctl.hide", 0xE90E, 0), ("genie", "ctl.genie", 0xE81E, 0), ("lens", "ctl.lens", 0xEB42, 0),
+    ("dnd", "ctl.dnd", 0xE7ED, 0), ("hide", "ctl.hide", 0xE90E, 0), ("genie", "ctl.genie", 0xE81E, 0),
     ("media", "ctl.media", 0xE8D6, 1), ("bright", "ctl.bright", 0xE706, 1), ("sound", "ctl.sound", 0xE767, 1), ("stats", "ctl.stats", 0xE9D9, 1),
     ("shot", "ctl.shot", 0xE7C5, 2), ("cast", "ctl.cast", 0xEBC6, 2), ("night", "ctl.night", 0xF08C, 2), ("power", "ctl.power", 0xE945, 2), ("sys", "ctl.sys", 0xE713, 2),
     ("lock", "ctl.lock", 0xE72E, 2), ("sleep", "ctl.sleep", 0xE708, 2), ("record", "ctl.record", 0xE714, 2), ("clip", "ctl.clip", 0xE77F, 2), ("calc", "ctl.calc", 0xE8EF, 2),
@@ -139,7 +139,7 @@ opts! {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
+        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
         desk_ink = false, desk_dbl = false, isle_multi = false, isle_timers = true, dock_tray = false,
     }
@@ -232,7 +232,7 @@ impl Opts {
     pub fn bar_total(&self) -> f32 { if self.bar_on() { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
     /// 自动隐藏只在被窗口挡住时发生
     pub fn dodge(&self) -> bool { self.dock_on() && self.autohide && self.hide_when > 0 }
-    /// 底边的 Dock 会把壁纸折射进玻璃边缘（真玻璃没开时）
+    /// 底边的 Dock 会把壁纸折射进玻璃边缘
     pub fn dock_bends(&self) -> bool { self.dock_on() && self.dock_pos == 0 && self.style == LIQUID }
     /// 顶栏自动隐藏只在被窗口挡住或最大化时发生
     pub fn bar_dodge(&self) -> bool { self.bar_on() && self.bar_autohide && self.bar_hide_when > 0 }
@@ -805,6 +805,16 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retired_lens_does_not_change_material_or_neighboring_controls() {
+        let c = Config::parse("lens=1\nstyle=1\nlens_power=0.8\ncontrol2=genie,lens,media\ncontrol_order=lens,media,genie\n");
+        assert_eq!(c.style, LIQUID);
+        assert_eq!(c.lens_power, 0.8);
+        let text = c.text();
+        assert!(!text.lines().any(|l| l.starts_with("lens=")));
+        assert!(text.contains("control2=genie,media\n"));
+        assert!(text.contains("control_order=media,genie\n"));
+    }
     #[test]
     fn desktop_and_island_shortcuts_round_trip() {
         let old = Config::parse("bar_dbl=3");

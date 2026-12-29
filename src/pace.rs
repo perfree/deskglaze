@@ -22,7 +22,7 @@ pub fn vsync() {
         None => flush(),
     };
     if !ok {
-        let hz = crate::lens::HZ.load(std::sync::atomic::Ordering::Relaxed).clamp(30, 360);
+        let hz = crate::view::HZ.load(std::sync::atomic::Ordering::Relaxed).clamp(30, 360);
         let frame = Duration::from_secs_f64(1.0 / hz as f64);
         if let Some(left) = frame.checked_sub(start.elapsed()) { std::thread::sleep(left); }
     }

@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const MAX: u32 = 4 << 20;
 
@@ -51,11 +52,11 @@ fn get_icon(i: &mut impl Read) -> std::io::Result<(String, Option<Pixels>)> {
 
 /// 子进程入口；父进程退出或关闭管道后自行结束。
 /// 图标由几个线程同时取：慢在等待磁盘和 Shell 扩展，不是计算。缩放和底板也在这里做完，界面线程拿到就能画
-pub fn child(size: i32, tile: bool) {
+pub fn child(size: i32, tile: bool, list: bool) {
     use windows::Win32::System::Com::*;
     crate::tile::ON.store(tile, std::sync::atomic::Ordering::Relaxed);
     let o = Mutex::new(std::io::BufWriter::new(std::io::stdout()));
-    if put_list(&mut *o.lock().unwrap(), &tasks::all_apps()).is_err() { return; }
+    if list && put_list(&mut *o.lock().unwrap(), &tasks::all_apps()).is_err() { return; }
     let (tx, rx) = channel::<String>();
     let rx = Mutex::new(rx);
     std::thread::scope(|s| {
@@ -148,7 +149,7 @@ pub fn ask(args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
-pub struct Helper { slot: Slot, tx: Sender<String> }
+pub struct Helper { slot: Slot, tx: Sender<String>, background: Arc<AtomicBool> }
 
 fn end(mut c: Child) {
     // 子进程只读取信息，直接结束是安全的
@@ -163,33 +164,83 @@ fn read(o: &mut impl Read, on_list: impl FnOnce(Vec<Item>), on_icon: impl Fn(Str
     while let Ok((k, p)) = get_icon(o) { on_icon(k, p); }
 }
 
+// 枚举过应用以后，后台预热只需要图标。每隔一批检查 Shell 扩展保留的
+// 私有提交，超过预算时等回包全部读完再换进程。列表只发一次。
+fn recycle(slot: &Slot) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::ProcessStatus::*;
+    let s = slot.lock().unwrap();
+    let Some(c) = &s.1 else { return true };
+    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+    unsafe { GetProcessMemoryInfo(HANDLE(c.as_raw_handle()), &mut m as *mut _ as _, size_of_val(&m) as u32).is_ok() && m.PrivateUsage >= 16 << 20 }
+}
+
+fn launch(slot: &Slot, tile: bool, list: bool) -> std::io::Result<(std::process::ChildStdin, BufReader<std::process::ChildStdout>)> {
+    if slot.lock().unwrap().0 { return Err(std::io::ErrorKind::Interrupted.into()); }
+    let mut c = Command::new(std::env::current_exe()?).args([if list { "--apps" } else { "--app-icons" }, if tile { "1" } else { "0" }])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let pipes = (c.stdin.take().unwrap(), BufReader::new(c.stdout.take().unwrap()));
+    let mut s = slot.lock().unwrap();
+    if s.0 { drop(s); end(c); return Err(std::io::ErrorKind::Interrupted.into()); }
+    s.1 = Some(c);
+    Ok(pipes)
+}
+
 impl Helper {
     /// on_end：没启动起来或者管道断了，不会再有新的。关闭（drop）后也会来一次
-    pub fn start(tile: bool, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
+    pub fn start(tile: bool, warm: bool, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
         let (tx, rx) = channel::<String>();
         let slot = Slot::default();
         let s = slot.clone();
+        let background = Arc::new(AtomicBool::new(warm));
+        let warming = background.clone();
         // 启动进程要几十毫秒，写管道也可能阻塞，都不能放在界面线程
         std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
-            let c = std::env::current_exe().and_then(|e| Command::new(e).args(["--apps", if tile { "1" } else { "0" }]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn());
-            let mut c = match c { Ok(c) => c, Err(e) => { crate::config::log(&format!("应用列表进程启动失败: {e}")); return on_end(); } };
-            let (i, o) = (c.stdin.take(), c.stdout.take());
-            {
-                let mut s = s.lock().unwrap();
-                // 还没启动完面板就关了
-                if s.0 { drop(s); return end(c); }
-                s.1 = Some(c);
+            let (mut i, mut o) = match launch(&s, tile, true) {
+                Ok(p) => p,
+                Err(e) => { if !s.lock().unwrap().0 { crate::config::log(&format!("应用列表进程启动失败: {e}")); } return on_end(); }
+            };
+            if warm {
+                // 后台一次只发一个，避免多份高分辨率 Shell 图标同时解码。前台仍走并行路径。
+                let run = move || -> std::io::Result<()> {
+                    on_list(get_list(&mut o)?);
+                    let mut tasks = rx.into_iter().enumerate();
+                    while let Some((n, t)) = tasks.next() {
+                        if !warming.load(Relaxed) {
+                            // 面板在预热途中打开，交还给并行管道。上一条请求已经完整收回。
+                            std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+                                for key in std::iter::once(t).chain(tasks.map(|(_, k)| k)) {
+                                    if writeln!(i, "{key}").is_err() { break; }
+                                }
+                            })?;
+                            while let Ok((k, p)) = get_icon(&mut o) { on_icon(k, p); }
+                            break;
+                        }
+                        if n % 16 == 0 && recycle(&s) {
+                            let old = s.lock().unwrap().1.take();
+                            if let Some(c) = old { end(c); }
+                            (i, o) = launch(&s, tile, false)?;
+                        }
+                        writeln!(i, "{t}")?;
+                        let (k, p) = get_icon(&mut o)?;
+                        if k != t { return Err(std::io::ErrorKind::InvalidData.into()); }
+                        on_icon(k, p);
+                    }
+                    Ok(())
+                };
+                let _ = run();
+                return on_end();
             }
-            let (Some(mut i), Some(o)) = (i, o) else { return on_end() };
             let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
-                let mut o = BufReader::new(o);
                 read(&mut o, on_list, on_icon);
                 on_end();
             });
             for t in rx { if writeln!(i, "{t}").is_err() { return; } }
         })?;
-        Ok(Helper { slot, tx })
+        Ok(Helper { slot, tx, background })
     }
+    pub fn foreground(&self) { self.background.store(false, Relaxed); }
     pub fn icon(&self, target: &str) { let _ = self.tx.send(target.into()); }
 }
 impl Drop for Helper {

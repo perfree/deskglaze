@@ -430,7 +430,12 @@ pub type Used = HashMap<String, (u32, u64)>;
 pub struct Lift { at: (i32, i32), name: String, pub x: f32, v: f32, pub hot: bool }
 impl Lift {
     pub fn moving(&self) -> bool { let to = self.hot as u8 as f32; (self.x - to).abs() > 0.004 || self.v.abs() > 0.05 }
+    pub fn highlight(&mut self, dt: f32) {
+        self.v = 0.0;
+        self.x = crate::glide::approach(self.x, self.hot as u8 as f32, dt, 0.025 / crate::glide::speed());
+    }
     pub fn step(&mut self, dt: f32, bouncy: bool) {
+        let dt = if self.v == 0.0 { crate::glide::first_dt() } else { dt } * crate::glide::speed();
         // 弹跳只在抬起时来回晃，放下时干脆
         let (w, z) = match (self.hot, bouncy) { (true, true) => (20.0, 0.28), (true, false) => (24.0, 0.62), _ => (20.0, 1.0) };
         let to = self.hot as u8 as f32;
@@ -720,9 +725,16 @@ impl Cache {
     fn same_at(&self, f: &std::path::Path) -> bool { self.stamp.is_some() && self.stamp == Self::stamp_at(f) }
     pub fn get(&self, k: &str) -> Option<(u32, &[u8])> { self.map.get(k).map(|&(n, a, b)| (n, &self.blob[a..b])) }
 
+    #[cfg(test)]
     fn pack(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>) -> Vec<u8> { Self::pack_in(tile, items, old, fresh, CACHE_MAX) }
-    /// 放不下的图标不写：写超了下次整份都不能用
+    #[cfg(test)]
     fn pack_in(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        Self::write_to(&mut b, tile, items, old, fresh, max).unwrap();
+        b
+    }
+    /// 图标直接从新旧缓存写出，不在内存里再拼整份文件。超出上限的整项跳过。
+    fn write_to(mut out: impl std::io::Write, tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> std::io::Result<()> {
         let mut o = MAGIC.to_vec();
         o.push(tile as u8);
         o.extend((items.len() as u32).to_le_bytes());
@@ -734,16 +746,24 @@ impl Cache {
             None => old.and_then(|c| c.get(&i.target)).map(|(n, p)| (&i.target[..], n, p)),
         }).scan(o.len() + 4, |at, x| { *at += 8 + x.0.len() + x.2.len(); (*at <= max).then_some(x) }).collect();
         o.extend((v.len() as u32).to_le_bytes());
-        for (k, n, p) in v { put(&mut o, k.as_bytes()); o.extend(n.to_le_bytes()); o.extend(p); }
-        o
+        out.write_all(&o)?;
+        for (k, n, p) in v {
+            out.write_all(&(k.len() as u32).to_le_bytes())?;
+            out.write_all(k.as_bytes())?;
+            out.write_all(&n.to_le_bytes())?;
+            out.write_all(p)?;
+        }
+        out.flush()
     }
     /// 在后台线程写盘
     pub fn save(tile: bool, items: Vec<Item>, old: Option<Cache>, fresh: Vec<(String, Option<Pixels>)>) {
         let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
             let _g = SAVING.lock();
-            let b = Self::pack(tile, &items, old.as_ref(), &fresh.into_iter().collect());
             let tmp = dir().join("apps.tmp");
-            if std::fs::write(&tmp, b).is_ok() { let _ = std::fs::rename(tmp, cache_file()); }
+            let result = std::fs::File::create(&tmp).and_then(|f| {
+                Self::write_to(std::io::BufWriter::new(f), tile, &items, old.as_ref(), &fresh.into_iter().collect(), CACHE_MAX)
+            });
+            if result.is_ok() { let _ = std::fs::rename(tmp, cache_file()); }
         });
     }
 }
@@ -839,7 +859,7 @@ impl App {
             // 还没到：一块淡淡的底上有微光扫过，看得出正在读；不拿字母顶替
             AppIcon::Wait => {
                 let q = q.inset(q.w * 0.05);
-                if !self.fx_ok() { return g.fill(q, q.w * 0.22, g.card()); }
+                if self.glide.still.get() { return g.fill(q, q.w * 0.22, g.card()); }
                 self.loading.set(true);
                 g.shine(q, q.w * 0.22, ((self.born.elapsed().as_secs_f32() / 1.3).fract() * 1.25).min(1.0));
             }
@@ -856,10 +876,16 @@ impl App {
     /// 画悬浮底色，返回图标此刻的位置
     pub fn app_lift(&self, g: &Gfx, name: &str, r: R, q: R, rad: f32, hot: bool) -> R {
         let fx = self.cfg.apps_fx;
-        if fx == 3 { if hot { g.fill(r.inset(3.0), rad, g.hover()); } return q; }
+        if self.glide.still.get() { if hot { g.fill(r.inset(3.0), rad, g.hover()); } return q; }
         let at = (r.x as i32, r.y as i32);
         let mut v = self.lift.borrow_mut();
-        let i = v.iter().position(|l| l.at == at && l.name == name);
+        let i = v.iter().position(|l| l.at == at && l.name == name).or_else(|| {
+            // 滚动时接续同一目标的抬起进度，已被另一格占用的同名项不复用。
+            if !hot { return None; }
+            let i = v.iter().position(|l| !l.hot && l.name == name)?;
+            v[i].at = at;
+            Some(i)
+        });
         let k = match i {
             Some(i) => { v[i].hot = hot; v[i].x }
             // 省电模式下不做动画，直接到位
@@ -868,6 +894,7 @@ impl App {
         };
         let h = g.hover();
         g.fill(r.inset(3.0), rad, crate::gfx::C { a: h.a * k.clamp(0.0, 1.0), ..h });
+        if fx == 3 { return q; }
         let (s, up) = match fx { 1 => (1.04, 6.0), 2 => (1.10, 7.0), _ => (1.17, 0.0) };
         let w = q.w * (1.0 + (s - 1.0) * k);
         R::new(q.x + (q.w - w) / 2.0, q.y + (q.h - w) / 2.0 - up * k, w, w)
@@ -1532,7 +1559,9 @@ impl App {
 
     /// 悬停气泡提示：长名称被截断、隐藏应用名或无文字图标按钮时显示完整内容
     fn draw_apps_tip(&self, g: &Gfx, p: &Popup, geo: &AppsGeo, (w, h): (f32, f32)) {
-        if g.dry.get() || !p.tip_ready || self.sub.is_some() || p.apps_drag.as_ref().is_some_and(|d| d.on) { return; }
+        if g.dry.get() { return; }
+        if !p.tip_ready { p.go.lose("app-tip"); return; }
+        if self.sub.is_some() || p.apps_drag.as_ref().is_some_and(|d| d.on) { return; }
         let Some((anchor, text, key)) = &geo.tip else { return };
         if *key != p.tip_key || text.is_empty() { return; }
         let max_tw = (w - 40.0).clamp(100.0, 300.0);
@@ -1548,6 +1577,8 @@ impl App {
             (anchor.y - ph - 4.0).max(M + 6.0)
         };
         let b = R::new(x, y, pw, ph);
+        let k = p.go.come("app-tip");
+        if k < 1.0 { g.sheer(b.inset(-5.0), k); }
         let rad = g.soft(8.0).min(12.0);
         for (d, a) in [(2.5, 0.08), (1.0, 0.12)] { g.fill(R::new(b.x - d, b.y - d + 1.0, b.w + 2.0 * d, b.h + 2.0 * d), rad + d, rgba(0, a)); }
         g.fill(b, rad, if g.dark { rgba(0x2B2B2E, 0.97) } else { rgba(0xFCFCFE, 0.98) });
@@ -1559,6 +1590,7 @@ impl App {
                 g.text(line, R::new(b.x + 10.0, b.y + 5.0 + i as f32 * 17.0, tw + 2.0, 17.0), 12.0, false, Al::L, g.fg());
             }
         }
+        if k < 1.0 { g.unlayer(); }
     }
 
     pub fn apps(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
@@ -2334,6 +2366,10 @@ mod tests {
         let v = vec![it("微信", "wx", "", ""), it("无图标", "none", "", ""), it("新装", "new", "", "")];
         let fresh = HashMap::from([(v[0].target.clone(), Some((2u32, vec![7u8; 16]))), (v[1].target.clone(), None)]);
         let b = Cache::pack(true, &v, None, &fresh);
+        // 像素没有写完时，临时文件不能替换原缓存。
+        let mut short = vec![0; b.len() - 1];
+        assert_eq!(Cache::write_to(&mut short[..], true, &v, None, &fresh, CACHE_MAX).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(short, &b[..b.len() - 1]);
         let (w, c) = Cache::parse(b.clone(), true).unwrap();
         assert_eq!(w, v);
         assert_eq!(c.get(&v[0].target), Some((2, &[7u8; 16][..])));

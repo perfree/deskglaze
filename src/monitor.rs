@@ -335,7 +335,7 @@ impl app::App {
         if !g.dry.get() { g.fill(R::new(p.go.at("#tab", list.x + cw - 156.0 + p.tab as f32 * 74.0), y + 6.0, 70.0, 22.0), 11.0, g.accent); }
         for (i, t) in [t!("monitor.cpu"), t!("monitor.memory")].into_iter().enumerate() {
             let q = R::new(list.x + cw - 156.0 + i as f32 * 74.0, y + 6.0, 70.0, 22.0);
-            if p.tab != i && over(q) { g.fill(q, 11.0, g.hover()); }
+            p.hover(g, q, 11.0, p.tab != i && over(q));
             g.text(t, q, 11.5, p.tab == i, Al::C, if p.tab == i { rgba(0xFFFFFF, 1.0) } else { fg });
             hits.push((q, Act::Tab(i)));
         }
@@ -362,7 +362,7 @@ impl app::App {
         for (i, (t, e)) in [(t!("monitor.taskmgr"), "taskmgr.exe"), (t!("monitor.resmon"), "resmon.exe")].into_iter().enumerate() {
             let q = R::new(x0 + i as f32 * (half + 8.0), y, half, 30.0);
             g.fill(q, 15.0, g.card());
-            if over(q) { g.fill(q, 15.0, g.hover()); }
+            p.hover(g, q, 15.0, over(q));
             g.text(t, q, 12.0, false, Al::C, fg);
             hits.push((q, Act::Launch(e.into(), String::new())));
         }

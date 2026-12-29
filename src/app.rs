@@ -230,7 +230,13 @@ impl Icons {
     pub fn apps_open(&self, ctl: HWND, warm: bool) {
         // 后台准备到一半时打开面板：接着用同一个子进程
         if self.helper.borrow().is_some() {
-            if !self.apps_dead() { if !warm { self.warming.set(false); } return; }
+            if !self.apps_dead() {
+                if !warm {
+                    self.warming.set(false);
+                    if let Some(h) = &*self.helper.borrow() { h.foreground(); }
+                }
+                return;
+            }
             // 那个已经断了：收好取到的，重新来
             self.warm_fail();
         }
@@ -251,7 +257,7 @@ impl Icons {
         let gen = APPS_GEN.load(SeqCst);
         let ui = ctl.0 as isize;
         let h = crate::helper::Helper::start(
-            tile,
+            tile, warm,
             move |v| {
                 if APPS_GEN.load(SeqCst) != gen { return; }
                 let mut a = APPS.lock().unwrap();
@@ -864,29 +870,27 @@ fn import_pins() -> Vec<Pin> {
 }
 
 /// 把外观设置同步到绘图层
-fn look(g: &mut Gfx, c: &Config, ctl: HWND, layers: &mut [crate::layer::Layer]) {
+fn look(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) {
     g.dark = c.dark();
     (g.pal, g.tones) = (if c.tones.is_some() { c.palette.max(1) } else { c.palette }, c.tones);
     let accent = if c.accent_auto { crate::wall::get().map(|w| w.tone).unwrap_or(c.accent) } else { c.accent };
     g.accent = rgba(accent, 1.0);
     (g.edge, g.shadow, g.cast) = (c.edge, c.shadow, crate::gfx::cast(c.shadow_dist, c.shadow_angle));
-    crate::lens::set_power(c.lens_power);
+    crate::wall::set_power(c.lens_power);
     g.finish.set(c.finish);
     g.set_font(c.font);
     fx::SPEED.store((c.speed * 100.0) as u32, SeqCst);
     view::set_ui(c.ui_scale, c.text_follow);
     crate::tile::LOOK.store((c.icon_look as u32) << 24 | if c.icon_look == 2 { accent } else { 0 }, SeqCst);
     (g.style, g.alpha, g.blur) = (c.style, c.alpha, c.blur);
-    sync_glass(g, c, ctl, layers);
+    sync_glass(g, c, layers);
     crate::tile::ON.store(c.tile, SeqCst);
 }
 
-pub(crate) fn sync_glass(g: &mut Gfx, c: &Config, ctl: HWND, layers: &mut [crate::layer::Layer]) {
-    let was = (g.has_glass(), crate::lens::on());
-    let (glass, liquid) = crate::layer::effects(layers);
-    g.enable_glass(c.needs_glass() || glass);
-    crate::lens::set(c.lens && g.can_lens() && (c.any_liquid() || liquid), ctl);
-    if was != (g.has_glass(), crate::lens::on()) { crate::layer::refresh_glass(g, layers, was.0 != g.has_glass()); }
+pub(crate) fn sync_glass(g: &mut Gfx, c: &Config, layers: &mut [crate::layer::Layer]) {
+    let was = g.has_glass();
+    g.enable_glass(c.needs_glass() || crate::layer::effects(layers));
+    if was != g.has_glass() { crate::layer::refresh_glass(g, layers); }
 }
 
 fn save_retry(tries: &mut u8) -> Option<u32> {
@@ -1113,8 +1117,6 @@ impl App {
         // 上次导入到一半就断了的，先放回原来的再读设置
         crate::backup::recover(&crate::config::dir());
         let mut cfg = Config::load();
-        // 要赶在开玻璃之前
-        let fell = crate::lens::recover(&mut cfg);
         if cfg.first_run {
             cfg.pins = import_pins();
             if !cfg!(feature = "shot") { crate::settings::onboarding::prepare(&mut cfg); }
@@ -1127,7 +1129,7 @@ impl App {
         cfg.adopt(&plugins.enlist(&cfg.plugins));
         cfg.dress(plugins.looks(&cfg.plugins));
         let mut g = Gfx::new(cfg.render)?;
-        look(&mut g, &cfg, ctl, &mut []);
+        look(&mut g, &cfg, &mut []);
         let all = view::displays();
         let view::Info { id, mon, rect: screen, scale, hz, .. } = all[view::pick_home(&all, &cfg.home)].clone();
         let mut a = App {
@@ -1190,10 +1192,6 @@ impl App {
         if !a.cfg.plugins.is_empty() {
             a.sync_dock();
             a.plug_sync();
-        }
-        if fell {
-            notify::FRESH.lock().unwrap().push(notify::Note { id: crate::update::NOTE_LENS, app: "DeskGlaze".into(), aumid: String::new(), title: t!("lens.fell").into(), body: t!("lens.fell.sub").into(), time: 0 });
-            a.timer(T_TOAST, 4000);
         }
         if a.cfg.first_run && !cfg!(feature = "shot") { a.open_guide(); }
         Ok(a)
@@ -1505,9 +1503,9 @@ impl App {
         if self.cfg.plugins != old.plugins { self.plugins.sync(&self.cfg.plugins, false); }
         self.cfg.adopt(&self.plugins.enlist(&self.cfg.plugins));
         self.cfg.dress(self.plugins.looks(&self.cfg.plugins));
-        let glass = (self.g.has_glass(), crate::lens::on());
+        let glass = self.g.has_glass();
         let (tone, ui) = (crate::tile::LOOK.load(SeqCst), view::ui());
-        look(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
+        look(&mut self.g, &self.cfg, &mut self.layers);
         if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
         self.corner_arm();
         let n = self.cfg.clone();
@@ -1557,7 +1555,7 @@ impl App {
             (c.theme, c.palette, c.accent, c.accent_auto, c.tones, c.font),
         );
         if layer_look(&n) != layer_look(old) { self.layer_redraw(); }
-        if glass != (self.g.has_glass(), crate::lens::on()) {
+        if glass != self.g.has_glass() {
             self.tray_drag_cancel();
             self.toast = None;
             self.sub = None;
@@ -1943,7 +1941,7 @@ impl App {
         self.each(|a| {
             a.bar.fit = None;
             if a.cfg.dodge() { on = true } else { a.dock.blocked = false }
-            if a.cfg.dock_bends() && !crate::lens::on() { on = true } else { a.dock.over_win = false }
+            if a.cfg.dock_bends() { on = true } else { a.dock.over_win = false }
             if a.cfg.bar_dodge() { on = true } else { a.bar.blocked = false }
             a.bar.dirty = true;
         });
@@ -2004,7 +2002,7 @@ impl App {
             let on = if self.cfg.bar_hide_when == 2 { self.covered(b, &desk) } else { self.maxed(&desk) };
             if on != self.bar.blocked { self.bar.blocked = on; self.bar.dirty = true; }
         }
-        let bends = self.cfg.dock_bends() && !crate::lens::on();
+        let bends = self.cfg.dock_bends();
         if !bends && !self.cfg.dodge() { return; }
         let d = self.dock_area();
         if bends {
@@ -2292,9 +2290,9 @@ impl App {
     }
     /// 面板的打开、关闭动画按现在的设置来；打开或关闭面板之前调用
     pub fn pop_fx(&self) {
-        let mut on = windows::core::BOOL(1);
-        if self.cfg.panel_fx { unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()); } }
-        crate::fade::set(if self.cfg.panel_fx && on.as_bool() && !sys::saver() { self.cfg.speed } else { 0.0 });
+        let motion = self.fx_ok();
+        self.glide.still.set(!motion);
+        crate::fade::set(if self.cfg.panel_fx && motion { self.cfg.speed } else { 0.0 });
     }
     pub fn tick(&mut self) {
         // 音柱跟着音乐一直在跳，不算
@@ -2325,7 +2323,7 @@ impl App {
         let whole = self.prefs.as_ref().is_some_and(|p| p.stale && !p.bit);
         if self.prefs_moving() || self.prefs.as_ref().is_some_and(|p| p.stale) {
             if self.glide.wheel.get().is_some() { self.glide.rolls(); }
-            if let Some(p) = &mut self.prefs { p.scroll = self.glide.roll(p.scroll, p.max); } else { self.glide.wheel.set(None); }
+            if let Some(p) = &mut self.prefs { p.scroll = self.glide.roll(p.scroll, p.max); } else { self.glide.cancel_wheel(); }
             self.glide.frame();
             if whole { self.glide.part.set(None); }
             self.draw_prefs();
@@ -2376,7 +2374,10 @@ impl App {
         if !matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { return self.lift.borrow_mut().clear(); }
         {
             let mut v = self.lift.borrow_mut();
-            v.iter_mut().for_each(|l| l.step(dt, self.cfg.apps_fx == 2));
+            for l in v.iter_mut() {
+                if self.cfg.apps_fx == 3 { l.highlight(dt); }
+                else { l.step(dt, self.cfg.apps_fx == 2); }
+            }
             v.retain(|l| l.hot || l.moving());
         }
         self.pop_soon();
@@ -2602,7 +2603,7 @@ impl App {
             Ev::Timer(T_OSD) => {
                 self.untimer(T_OSD);
                 self.pop_fx();
-                if let Some(mut o) = self.osd.take() { crate::fade::bury(&mut o, &[], std::mem::replace(&mut self.osd_fade, crate::fade::Fade::new())); }
+                if let Some(mut o) = self.osd.take() { crate::fade::bury(&mut o, &[], std::mem::replace(&mut self.osd_fade, crate::fade::Fade::new()), None); }
             }
             Ev::Timer(T_SWITCH) => self.switcher_poll_any(),
             Ev::Timer(T_SWITCH_SHOW) => self.switcher_show_due(),
@@ -2685,7 +2686,7 @@ impl App {
             Ev::Display => { self.tray_drag_cancel(); self.timer(T_DISPLAY, 600); }
             Ev::Text => if self.moved(&view::displays()) { self.timer(T_DISPLAY, 600); },
             Ev::Theme => {
-                look(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
+                look(&mut self.g, &self.cfg, &mut self.layers);
                 self.plugins.theme(self.g.dark);
                 self.layer_redraw();
                 self.redraw_all();
@@ -2807,7 +2808,6 @@ impl App {
         self.each(|a| a.close_pop());
         self.switcher_cache = None;
         self.toast = None;
-        let lens = crate::lens::on();
         let stale = self.stale(&all);
         if k != self.scale {
             let same = (&i.id, s) == (&self.id, self.screen);
@@ -2830,21 +2830,9 @@ impl App {
             (self.eq, self.eq2) = (None, None);
             self.island = None;
         }
-        // 分辨率或主屏变了：重新捕获
-        if crate::lens::on() {
-            crate::lens::set(false, self.ctl);
-            crate::lens::set(true, self.ctl);
-            crate::layer::refresh_glass(&self.g, &mut self.layers, false);
-            if let (Ok(b), Ok(d)) = (Bar::new(&self.g, k), Dock::new(&self.g, k)) {
-                self.bar.surf = b.surf;
-                self.bar.sensor = b.sensor;
-                self.dock.surf = d.surf;
-                self.dock.sensor = d.sensor;
-            }
-        }
         (self.screen, self.id, self.mon, self.hz) = (s, i.id, i.mon, i.hz);
         // 旧屏的占位和窗口一起释放，再按现在接着的屏重建
-        if stale || lens { self.rebuild_rest(&all); }
+        if stale { self.rebuild_rest(&all); }
         self.mask();
         self.wall();
         taskbar::keep_hidden();
@@ -3089,7 +3077,7 @@ impl App {
             NOTE_WALL => {
                 if self.cfg.accent_auto {
                     let tone = crate::tile::LOOK.load(SeqCst);
-                    look(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
+                    look(&mut self.g, &self.cfg, &mut self.layers);
                     if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
                 }
                 self.draw_prefs();
@@ -3098,7 +3086,7 @@ impl App {
                 if self.cfg.desk_ink || self.cfg.accent_auto { self.home(|a| a.layer_redraw()); }
             }
             NOTE_TRAY => { tray::save_seats(); let v = std::mem::take(&mut *tray::ALERT.lock().unwrap()); for e in v { self.alert(&e); }
-                self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.draw_pop(); }); }
+                self.sync_tray_dock(); self.draw_bar(); self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Tray, .. })) { a.pop_soon(); }); }
             NOTE_TASKS => { self.busy_tick(); self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
             NOTE_BADGE => self.each(|a| a.dock_badges()),
             NOTE_EXPLORER => {
@@ -3135,7 +3123,7 @@ impl App {
                 self.next_toast();
                 self.dirty_docks();
                 self.draw_bars();
-                self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes, .. })) { a.draw_pop(); });
+                self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes, .. })) { a.pop_soon(); });
                 self.isle_notes_changed();
             }
             NOTE_ICON => {
@@ -3157,14 +3145,10 @@ impl App {
                 if other { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes | Kind::Panel(_) | Kind::Fan(_) | Kind::Switcher, .. })) { a.pop_soon(); }); }
             }
             NOTE_APPS => { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Apps, .. })) { a.pop_soon(); }); self.icons.apps_fill(); }
-            // 显卡出错等：退回系统模糊
-            NOTE_LENS => { self.switcher_cancel_any(0); self.each(|a| a.close_pop()); self.switcher_cache = None; self.toast = None; self.rebuild_surfaces(); self.prefs_rebuild(); self.draw_prefs(); }
             NOTE_AWAY => self.each(|a| {
                 if a.dock.panel_game != 0 || a.pop.as_ref().is_some_and(|p| p.quiet) { a.close_pop(); }
             }),
             NOTE_ICONSET => if let Some(b) = crate::iconset::take() { self.arts_put(b); self.arts_draw(); },
-            // 面板或横幅的玻璃画好了第一帧
-            NOTE_GLASS => self.each(|a| { if a.pop.is_some() { a.draw_pop(); } if !a.away() { a.draw_toast(); } }),
             NOTE_BIN => {
                 let full = tasks::bin_cached();
                 let mut changed = false;
@@ -3193,7 +3177,7 @@ impl App {
                 self.draw_prefs();
             }
             NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.pop_soon(); }),
-            NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.draw_pop(); }); self.anim(); }
+            NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) { a.pop_soon(); }); self.anim(); }
             NOTE_PLUGIN => {
                 let changed = self.plugins.drain(self.ctl);
                 self.plugin_requests();

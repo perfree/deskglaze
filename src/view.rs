@@ -18,6 +18,9 @@ use windows::Win32::UI::HiDpi::*;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Info { /** 设备接口路径：插拔、重启后不变，用来记住设置 */ pub id: String, pub mon: isize, pub rect: RECT, /** 界面的缩放：系统缩放再乘上设置里的界面缩放 */ pub scale: f32, /** 系统缩放 */ pub dpi: f32, /** 刷新率 */ pub hz: u32, pub primary: bool }
 
+/// 等帧接口不可用时，按最快一块屏幕的刷新率控制动画。
+pub static HZ: AtomicU32 = AtomicU32::new(60);
+
 /// 设置里的界面缩放（百分比），以及要不要再乘上 Windows 的「文本大小」
 static UI: AtomicU32 = AtomicU32::new(100);
 static FOLLOW: AtomicBool = AtomicBool::new(false);
@@ -46,7 +49,7 @@ pub fn displays() -> Vec<Info> {
     // 正在切换显示器时可能一块都枚举不到
     if v.is_empty() { v.extend(info(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })); }
     v.sort_by_key(|i| (!i.primary, i.rect.left, i.rect.top));
-    crate::lens::HZ.store(v.iter().map(|i| i.hz).max().unwrap_or(60), std::sync::atomic::Ordering::Relaxed);
+    HZ.store(v.iter().map(|i| i.hz).max().unwrap_or(60), std::sync::atomic::Ordering::Relaxed);
     v
 }
 

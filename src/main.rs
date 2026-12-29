@@ -42,7 +42,6 @@ mod jshost;
 mod jump;
 mod launcher;
 mod layout;
-mod lens;
 mod lunar;
 mod media;
 mod migrate;
@@ -125,7 +124,6 @@ pub const NOTE_WALL: usize = 13;
 pub const NOTE_ADMIN: usize = 14;
 pub const NOTE_NET: usize = 15;
 pub const NOTE_APPS: usize = 16;
-pub const NOTE_LENS: usize = 17;
 pub const NOTE_CLIP: usize = 18;
 pub const NOTE_MON: usize = 19;
 pub const NOTE_BORN: usize = 20;
@@ -138,7 +136,6 @@ pub const NOTE_PEEK: usize = 30;
 pub const NOTE_SEAM: usize = 65;
 pub const NOTE_STORE: usize = 21;
 pub const NOTE_PICS: usize = 22;
-pub const NOTE_GLASS: usize = 23;
 pub const NOTE_WIFI: usize = 24;
 pub const NOTE_BIN: usize = 25;
 pub const NOTE_NICS: usize = 26;
@@ -374,7 +371,6 @@ fn shutdown_clean(keep_shots: bool) {
     fade::stop();
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
     drop(a);
-    lens::set(false, HWND::default());
     winkey::stop();
     fx::stop();
     tray::stop();
@@ -434,7 +430,11 @@ fn main() {
     match args.first().map(|s| s.as_str()) {
         Some("--plugin-host") => { jshost::main(); return; }
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).is_some_and(|a| a == taskbar::AGAIN)); } return; }
-        Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
+        Some("--apps" | "--app-icons") => {
+            unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+            helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1"), args[0] == "--apps");
+            return;
+        }
         // 抓窗口预览，见 peek.rs
         Some("--shots") => { peek::child(); return; }
         Some("--start-pins") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } startpins::child(); return; }
@@ -475,6 +475,19 @@ pub fn ctl_window(name: PCWSTR) -> windows::core::Result<HWND> {
     unsafe { zorder::park_new(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CTL_CLASS, name, WS_POPUP, 0, 0, 0, 0, None, None, Some(GetModuleHandleW(None)?.into()), None)?) }
 }
 
+/// 活跃帧给消息处理留一部分时间，避免持续输入饿死动画。其余消息保持原有顺序。
+unsafe fn pump_frame(m: &mut MSG) -> bool {
+    let start = std::time::Instant::now();
+    let budget = glide::first_dt() * 0.4;
+    while PeekMessageW(m, None, 0, 0, PM_REMOVE).as_bool() {
+        if m.message == WM_QUIT { return false; }
+        let _ = TranslateMessage(m);
+        DispatchMessageW(m);
+        if start.elapsed().as_secs_f32() >= budget { break; }
+    }
+    true
+}
+
 unsafe fn run() -> windows::core::Result<()> {
     // 接收拖放要用 OLE，单有 COM 不够
     windows::Win32::System::Ole::OleInitialize(None)?;
@@ -507,11 +520,7 @@ unsafe fn run() -> windows::core::Result<()> {
     loop {
         let busy = APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.animating()));
         if busy {
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                if m.message == WM_QUIT { return Ok(()); }
-                let _ = TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
+            if !pump_frame(&mut m) { return Ok(()); }
             APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
             vsync();
             // 只剩音柱时跳过中间的显示帧；有消息来就立即去处理

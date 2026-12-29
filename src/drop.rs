@@ -139,6 +139,7 @@ mod tests {
     /// 用系统真正的数据对象走一遍：进入、松手，窗口收到的文件和落点都要对
     #[test]
     fn drop_becomes_message() {
+        let _lock = crate::fx::z_test_lock();
         use windows::core::{w, HSTRING};
         use windows::Win32::UI::Shell::*;
         use windows::Win32::UI::WindowsAndMessaging::*;

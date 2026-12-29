@@ -50,14 +50,14 @@ impl Fade {
     pub fn step(&mut self) {
         // 第一帧往往很慢（正在画内容），不能算进动画里，否则一上来就跳掉一截
         // 但也不能从零开始：那样点下去的头一帧什么都看不见，显得不跟手
-        let dt = self.last.replace(Instant::now()).map_or(0.016, |t| t.elapsed().as_secs_f32().min(0.034));
+        let dt = self.last.replace(Instant::now()).map_or_else(crate::glide::first_dt, |t| t.elapsed().as_secs_f32().min(0.034));
         self.go(dt * SPEED.get().max(0.5));
     }
     fn go(&mut self, dt: f32) { self.t = (self.t + if self.out { -dt / OUT } else { dt / IN }).clamp(0.0, 1.0); }
     /// (不透明度, 偏移)，偏移按 scale 换成物理像素
     pub fn pose(&self, scale: f32) -> (f32, i32, i32) {
         let far = (1.0 - self.t).powi(3) * scale;
-        // 打开：头一帧就看得见三成，两三帧过半，后面慢慢补满，点下去立刻有反应。关闭：一关就开始变淡
+        // 打开：首帧就可见，后面慢慢补满，点下去立刻有反应。关闭：一关就开始变淡
         let a = if self.out { self.t * self.t } else { 1.0 - (1.0 - self.t).powi(3) };
         (a, (self.from.0 * far).round() as i32, (self.from.1 * far).round() as i32)
     }
@@ -107,16 +107,33 @@ impl Thumb {
 impl Drop for Thumb { fn drop(&mut self) { unsafe { let _ = DwmUnregisterThumbnail(self.id); } } }
 
 /// 已经关掉、还在淡出的面板。thumbs 排在前面：先注销缩略图，再销毁窗口
-struct Ghost { thumbs: Vec<Thumb>, surf: Surface, fade: Fade }
+type KindId = std::mem::Discriminant<crate::popup::Kind>;
+struct Ghost { kind: Option<KindId>, thumbs: Vec<Thumb>, surf: Surface, fade: Fade }
 
 /// 面板要销毁了：接过它的画面继续淡出
-pub fn bury(surf: &mut Surface, thumbs: &[Thumb], mut fade: Fade) {
+pub fn bury(surf: &mut Surface, thumbs: &[Thumb], mut fade: Fade, kind: Option<KindId>) {
     if !on() || !surf.shown.get() || fade.gone() { return; }
     let Some(surf) = surf.ghost() else { return };
     let a = fade.pose(surf.scale).0;
     let thumbs = thumbs.iter().filter_map(|t| t.onto(surf.hwnd, a)).collect();
     fade.leave();
-    GHOSTS.with(|g| g.borrow_mut().push(Ghost { surf, thumbs, fade }));
+    GHOSTS.with(|g| g.borrow_mut().push(Ghost { kind, surf, thumbs, fade }));
+}
+/// 同一个面板在原位立即重开，继承退场层的透明度。先释放借用再销毁窗口。
+pub fn resume(kind: &crate::popup::Kind, rect: (i32, i32, i32, i32), fade: &mut Fade) {
+    if !on() || fade.t > 0.0 { return; }
+    let old = GHOSTS.with(|v| {
+        let mut v = v.borrow_mut();
+        let i = v.iter().rposition(|o| {
+            let s = &o.surf;
+            o.kind == Some(std::mem::discriminant(kind)) && (s.x, s.y, s.w, s.h) == rect
+        })?;
+        Some(v.remove(i))
+    });
+    if let Some(old) = old {
+        *fade = old.fade;
+        fade.enter(false);
+    }
 }
 pub fn busy() -> bool { GHOSTS.with(|g| !g.borrow().is_empty()) }
 pub fn contains(h: HWND) -> bool {

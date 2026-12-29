@@ -370,7 +370,7 @@ impl app::App {
         let over = |r: R| r.has(p.mouse.0, p.mouse.1);
         // 标题：返回、名称、总开关
         let b = R::new(x0 - 4.0, M + 10.0, 28.0, 28.0);
-        if over(b) { g.fill(b, 14.0, g.hover()); }
+        p.hover(g, b, 14.0, over(b));
         g.glyph(0xE76B, b, 11.0, fg);
         hits.push((b, Act::Wlan(Do::Back)));
         g.text(t!("wifi.title"), R::new(x0 + 30.0, b.y, 180.0, 28.0), 14.0, true, Al::L, fg);
@@ -396,7 +396,7 @@ impl app::App {
         let note = |y: &mut f32, v: &[&str]| { for t in v { g.text(t, R::new(x0 + 6.0, *y, cw - 12.0, 20.0), 12.0, false, Al::L, fg2); *y += 20.0; } *y += 8.0; };
         let link = |y: &mut f32, hits: &mut Vec<(R, Act)>, t: &str, u: &str| {
             let r = R::new(x0, *y, cw, 32.0);
-            if over(r) { g.fill(r, g.soft(9.0), g.hover()); }
+            p.hover(g, r, g.soft(9.0), over(r));
             g.text(t, R::new(r.x + 8.0, r.y, r.w - 30.0, r.h), 12.5, false, Al::L, fg);
             g.glyph(0xE76C, R::new(r.x + r.w - 22.0, r.y, 14.0, r.h), 9.0, fg2);
             hits.push((r, Act::Launch(u.into(), String::new())));
@@ -443,7 +443,7 @@ impl app::App {
                     }
                     let busy = st.busy.as_ref() == Some(&n.ssid);
                     let r = R::new(x0, q, cw, ROW);
-                    if hot(r) && !n.on { g.fill(r, g.soft(9.0), g.hover()); }
+                    p.hover(g, r, g.soft(9.0), hot(r) && !n.on);
                     g.circle(r.x + 20.0, r.y + ROW / 2.0, 13.0, if n.on { g.accent } else { g.track() });
                     g.glyph(signal(n.bars), R::new(r.x + 7.0, r.y + 5.0, 26.0, 26.0), 12.5, if n.on { white } else { fg });
                     let (side, sw) = if busy { (t!("wifi.joining"), 70.0) } else { ("", 0.0) };
@@ -453,7 +453,7 @@ impl app::App {
                     hit(r, Act::Wlan(Do::Pick(n.ssid.clone())));
                     if n.on {
                         let c = R::new(r.x + cw - 56.0, r.y + 6.0, 52.0, 24.0);
-                        g.fill(c, 12.0, if hot(c) { g.hover() } else { g.card() });
+                        g.fill(c, 12.0, crate::gfx::blend(g.card(), g.hover(), p.hover_amount(g, c, hot(c))));
                         g.text(t!("wifi.leave"), c, 11.5, false, Al::C, fg);
                         hit(c, Act::Wlan(Do::Leave));
                     } else {

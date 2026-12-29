@@ -415,10 +415,9 @@ impl Dock {
     fn hide_to(&self, c: &Opts) -> f32 { if c.autohide && self.drag.is_none() && (self.duck || (c.hide_when == 0 || self.blocked) && self.mouse.is_none() && self.stay.is_none() && !self.peek && self.panel_game == 0) { 1.0 } else { 0.0 } }
 
     pub fn step(&mut self, c: &Opts) {
-        // 歇着的时候不走这里，隔了很久才来的第一步只算半帧，否则一上来就跳掉大半截
-        let dt = match self.last.elapsed().as_secs_f32() { e if e > 0.1 => 0.008, e => e.min(0.034) };
+        let dt = self.last.elapsed().as_secs_f32();
         self.last = Instant::now();
-        let go = |v: f32, to: f32, t: f32| { let n = v + (to - v) * (1.0 - (-dt / t).exp()); if (n - to).abs() < 0.004 { to } else { n } };
+        let go = |v, to, t| if self.go.still.get() { to } else { crate::glide::approach(v, to, dt, t) };
         self.amp = go(self.amp, self.amp_to(c), 0.05 / c.speed);
         self.hide = if c.slide_fx { go(self.hide, self.hide_to(c), 0.07 / c.speed) } else { self.hide_to(c) };
         self.bounce.retain(|_, t| t.elapsed().as_secs_f32() < 1.8);
@@ -927,7 +926,6 @@ impl App {
         // 真正画出来的底板：半截的只到图标腰部
         let face = if c.finish == STAND { let cut = snap(plate_h * 0.46); R::new(plate.x, plate.y + cut, plate.w, plate_h - cut) } else { plate };
         let rad = (plate_h * c.radius).min(face.h / 2.0);
-        self.dock.surf.liquid.set(c.style == crate::config::LIQUID);
         self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(out(face)).filter(|_| c.finish != TILES), rad, c.blur);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         // 鼠标先落进底板上方阴影区并停住时，放大动画会把图标顶到光标下面；此时补挂悬停计时

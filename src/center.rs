@@ -75,7 +75,7 @@ impl App {
         let mut bx = M + W - 42.0;
         let mut btn = |ic: u32, tip: &str, on: bool, a: Act| {
             let r = R::new(bx, M + 7.0, 32.0, 32.0);
-            if on { g.fill(r, 16.0, g.accent); } else if r.has(mx, my) { g.fill(r, 16.0, g.hover()); }
+            if on { g.fill(r, 16.0, g.accent); } else { p.hover(g, r, 16.0, r.has(mx, my)); }
             g.glyph(ic, r, 14.0, if on { rgba(0xFFFFFF, 1.0) } else { g.fg() });
             if r.has(mx, my) { g.text(tip, R::new(M + 130.0, M, 104.0, 46.0), 11.0, false, Al::R, g.fg2()); }
             hits.push((r, a));
@@ -129,7 +129,7 @@ impl App {
                 for (k, (t, a)) in [(t!("notes.clear"), Act::NoteDelMany(v.iter().map(|n| n.id).collect())), (t!("notes.collapse"), Act::NoteGroup(key.clone()))].into_iter().enumerate() {
                     let r = R::new(x + W - 60.0 - k as f32 * 62.0, y + 1.0, 56.0, 26.0);
                     card(r, 13.0, top, bot);
-                    if over(r) { g.fill(r, 13.0, g.hover()); }
+                    p.hover(g, r, 13.0, over(r));
                     g.text(t, r, 12.0, false, Al::C, g.fg());
                     if let Some(q) = vis(r) { hits.push((q, a)); }
                 }
@@ -156,8 +156,11 @@ impl App {
                         g.clip(None);
                     }
                     card(r, rad, top, bot);
+                    if !dry {
+                        if let Some(q) = vis(r) { p.note_rects.borrow_mut().push((n.id, q)); }
+                    }
                     let hv = over(r);
-                    if hv { g.fill(r, rad, g.hover()); }
+                    p.hover(g, r, rad, hv);
                     // 应用图标
                     let q = R::new(x + 14.0, y + 13.0, 38.0, 38.0);
                     if !dry {
@@ -185,6 +188,7 @@ impl App {
             }
             y = down;
         }
+        if !dry { p.departures.borrow_mut().draw(g, &p.go); }
         g.clip(None);
         let used = y + p.scroll - GAP;
         let max = (used - bot).max(0.0);
@@ -220,13 +224,13 @@ impl App {
         g.text(&t!("date.month", yr, mo, tr(MONTHS[(mo as usize + 11) % 12])), R::new(x0, y, 160.0, 24.0), 14.0, true, Al::L, g.fg());
         for (i, (c, d)) in [(0xE76B, -1), (0xE76C, 1)].into_iter().enumerate() {
             let b = R::new(M + w - 74.0 + i as f32 * 30.0, y, 26.0, 24.0);
-            if b.has(mx, my) { g.fill(b, 7.0, g.hover()); }
+            p.hover(g, b, 7.0, b.has(mx, my));
             g.glyph(c, b, 11.0, g.fg());
             hits.push((b, Act::Month(d)));
         }
         if p.month != 0 {
             let b = R::new(M + w - 122.0, y, 44.0, 24.0);
-            if b.has(mx, my) { g.fill(b, 7.0, g.hover()); }
+            p.hover(g, b, 7.0, b.has(mx, my));
             g.text(t!("date.today"), b, 12.0, false, Al::C, g.accent);
             hits.push((b, Act::Month(-p.month)));
         }

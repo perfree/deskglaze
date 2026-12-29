@@ -223,25 +223,14 @@ fn full(plug: &str, name: &str) {
     v.push((plug.into(), Instant::now()));
     crate::plog::add(plug, "warn", &t!("layer.full", name));
 }
-/// 屏幕取景包含前景窗口，只能给置顶图层使用。
-fn live_lens(deep: bool, material: u8) -> bool { !deep && material == crate::config::LIQUID }
-
-/// 只统计图层额外要求的效果，跟随全局的已经算在配置里。
-pub fn effects(layers: &[Layer]) -> (bool, bool) {
-    let mut glass = false;
-    for l in layers.iter().filter(|l| l.glass.is_some() && l.cost() > 0.0) {
-        match l.appearance.material {
-            Some(m) if live_lens(l.deep, m) => return (true, true),
-            Some(crate::config::FROST | crate::config::LIQUID) => glass = true,
-            _ => {}
-        }
-    }
-    (glass, false)
+/// 只统计图层额外要求的系统模糊，跟随全局的已经算在配置里。
+pub fn effects(layers: &[Layer]) -> bool {
+    layers.iter().any(|l| l.glass.is_some() && l.cost() > 0.0 && matches!(l.appearance.material, Some(crate::config::FROST | crate::config::LIQUID)))
 }
 
-/// 合成器或折射设备变了，旧窗口上的画刷不能再用。拖动中的等松手再换。
-pub fn refresh_glass(g: &Gfx, layers: &mut [Layer], compositor_changed: bool) {
-    for l in layers.iter_mut().filter(|l| l.glass.is_some() && (compositor_changed || !l.deep)) {
+/// 合成器变了，旧窗口上的画刷不能再用。拖动中的等松手再换。
+pub fn refresh_glass(g: &Gfx, layers: &mut [Layer]) {
+    for l in layers.iter_mut().filter(|l| l.glass.is_some()) {
         l.stale = true;
         l.fit(g, l.surf.scale);
     }
@@ -437,9 +426,9 @@ impl App {
             self.sync_layer_effects(old);
         }
     }
-    fn sync_layer_effects(&mut self, old: (bool, bool)) {
+    fn sync_layer_effects(&mut self, old: bool) {
         if old != effects(&self.layers) {
-            crate::app::sync_glass(&mut self.g, &self.cfg, self.ctl, &mut self.layers);
+            crate::app::sync_glass(&mut self.g, &self.cfg, &mut self.layers);
         }
     }
     pub fn layer_tick(&mut self) {
@@ -751,7 +740,6 @@ impl App {
             let (look, blur) = l.appearance.resolve(&self.cfg);
             let glass = l.glass.map(|r| r.min(full.w.min(full.h) / 2.0));
             if let Some(r) = glass {
-                l.surf.liquid.set(live_lens(l.deep, look.0));
                 l.surf.glass((look.0 < crate::config::CLEAR).then_some(full), r, blur);
             }
             // 小组件的文字跟着它背后的壁纸变深浅；自己写死了颜色的不受影响
@@ -1515,7 +1503,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_glass_never_captures_foreground_windows() {
+    fn desktop_and_top_layers_request_system_blur() {
         let _lock = crate::fx::z_test_lock();
         use crate::config::{LIQUID, FROST, CLEAR, SOLID};
         let mut layers = [test_layer()];
@@ -1523,14 +1511,13 @@ mod tests {
         layers[0].glass = Some(24.0);
         for m in [LIQUID, FROST, CLEAR, SOLID] {
             layers[0].appearance.material = Some(m);
-            assert!(!live_lens(true, m));
-            assert_eq!(effects(&layers), (m < CLEAR, false));
+            assert_eq!(effects(&layers), m < CLEAR);
         }
         layers[0].deep = false;
         layers[0].appearance.material = Some(LIQUID);
-        assert_eq!(effects(&layers), (true, true));
+        assert!(effects(&layers));
         layers[0].glass = None;
-        assert_eq!(effects(&layers), (false, false));
+        assert!(!effects(&layers));
     }
     /// 释放后窗口不会露出来，要画的还在
     #[test]

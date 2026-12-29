@@ -123,28 +123,25 @@ impl Task {
 }
 static CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
 const SWEEP: f32 = 0.36;
-/// 来回走的那一段单独画在很小的浮层上：每帧重画整条 Dock 太费，还会让液态玻璃不停地重新取景
+/// 来回走的那一段单独画在很小的浮层上：每帧重画整条 Dock 太费
 #[derive(Default)]
-pub struct Sweep { surf: Option<(crate::gfx::Surface, bool)>, /** 各个进度条，所在窗口内的逻辑坐标 */ at: Vec<crate::gfx::R> }
+pub struct Sweep { surf: Option<crate::gfx::Surface>, /** 各个进度条，所在窗口内的逻辑坐标 */ at: Vec<crate::gfx::R> }
 impl Sweep {
     pub fn set(&mut self, at: Vec<crate::gfx::R>, from: (i32, i32), s: f32) { self.at = at; self.draw(from, s); }
     /// from 是所在窗口的左上角
     pub fn draw(&mut self, (ox, oy): (i32, i32), s: f32) {
-        // 开关液态玻璃后要重建，新窗口才会登记为取景时要略过的
-        let lens = crate::lens::on();
-        if self.at.is_empty() || self.surf.as_ref().is_some_and(|q| q.1 != lens) { self.surf = None; }
-        if self.at.is_empty() { return; }
+        if self.at.is_empty() { self.surf = None; return; }
         let edge = |f: fn(&crate::gfx::R) -> f32, pick: fn(f32, f32) -> f32| self.at.iter().map(|r| f(r) * s).reduce(pick).unwrap_or(0.0);
         let (x, y) = (edge(|r| r.x, f32::min).floor() as i32 - 1, edge(|r| r.y, f32::min).floor() as i32 - 1);
         let (w, h) = (edge(|r| r.x + r.w, f32::max).ceil() as i32 + 1 - x, edge(|r| r.y + r.h, f32::max).ceil() as i32 + 1 - y);
-        if self.surf.is_none() { self.surf = crate::gfx::Surface::bare(crate::SURF_CLASS, false, s).ok().map(|q| { q.pass(); (q, lens) }); }
-        let Some((q, _)) = &mut self.surf else { return };
+        if self.surf.is_none() { self.surf = crate::gfx::Surface::bare(crate::SURF_CLASS, false, s).ok().inspect(|q| q.pass()); }
+        let Some(q) = &mut self.surf else { return };
         q.place(ox + x, oy + y, w, h);
         let (a, n) = sweep(CLOCK.elapsed().as_secs_f32());
         q.poke(|px, w, h| for r in &self.at { pill(px, (w, h), ((r.x + r.w * a) * s - x as f32, r.y * s - y as f32, r.w * n * s, r.h * s)); });
     }
     #[cfg(feature = "shot")]
-    pub fn save(&self, f: &std::path::Path) { if let Some(q) = &self.surf { q.0.save(f); } }
+    pub fn save(&self, f: &std::path::Path) { if let Some(q) = &self.surf { q.save(f); } }
 }
 /// 绿色的圆头短条，边缘抗锯齿；px 是预乘的 BGRA
 fn pill(px: &mut [u8], (w, h): (i32, i32), (x, y, len, tall): (f32, f32, f32, f32)) {

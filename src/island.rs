@@ -146,6 +146,7 @@ pub struct Island {
     /// 尺寸变化的速度（弹簧）与是否回弹
     vel: (f32, f32),
     pub springy: bool,
+    line_motion: bool,
     /// 展开内容的尺寸：收起途中仍按它排版
     full: (f32, f32),
     /// 音乐条的位置（窗口内逻辑坐标）；live 时由单独的小图层绘制，岛本身不用跟着每帧重画
@@ -169,7 +170,7 @@ impl Island {
             DragAcceptFiles(surf.hwnd, true);
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
-        Ok(Island { surf, go: Default::default(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, cover: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
+        Ok(Island { surf, go: Default::default(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, key: false, wait: vec![], over: None, aim: None, leaving: false, slide: false, cover: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, line_motion: false, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
@@ -666,12 +667,16 @@ impl App {
             self.plugins.publish_island(&focus,i.open,if i.open {(bw,big)} else {compact});
         }
         let big = big + self.provider_header();
+        let calm = !self.fx_ok();
         let Some(i) = &mut self.island else { return };
         let big = big + if i.tip.is_some() { TIP } else { 0.0 };
         let going = i.moving();
+        i.line_motion = i.to == LINE_BOX || going && i.line_motion;
         i.springy = springy;
         if i.open && i.flash.is_none() && c.is_some() { i.full = (bw, big); }
         i.to = match c { Some(_) if i.open && i.flash.is_none() => (bw, big), Some(c) => c, None => (0.0, 0.0) };
+        i.line_motion |= i.to == LINE_BOX;
+        if calm { i.cur = i.to; i.vel = (0.0, 0.0); }
         if c.is_none() { i.open = false; }
         // 首次出现从中间一点展开
         if i.cur.0 == 0.0 && i.to.0 > 0.0 { i.cur = (i.to.1, i.to.1); }
@@ -1159,16 +1164,20 @@ impl App {
         let bub = if i.flash.is_none() && !i.open { rest.len() as f32 * (hh + 6.0) } else { 0.0 };
         let (cw, ch) = if i.moving() { i.canvas } else { i.cur };
         let top_bar = self.cfg.bar_on() && !self.cfg.low();
+        let on_bar = top_bar && self.cfg.bar_gap < 1.0;
+        let sensor_h = if top_bar { (self.cfg.bar_gap + self.cfg.bar_h * 0.45).clamp(8.0, 20.0) } else { 8.0 };
+        let line_color = |ink: C, hot: bool| if on_bar {
+            C { a: if hot { 0.75 } else { 0.38 }, ..ink }
+        } else { rgba(0xFFFFFF, if hot { 0.9 } else { 0.6 }) };
         if line && !i.moving() {
             // 窗口就是感应区：比线大一圈，鼠标靠近就算；没有顶栏时矮一些，少挡下面窗口的标题栏
-            let (zw, zh) = (cw * 2.0, if top_bar { (self.cfg.bar_gap + self.cfg.bar_h * 0.45).clamp(8.0, 20.0) } else { 8.0 });
+            let (zw, zh) = (cw * 2.0, sensor_h);
             let (pw, ph) = ((zw * s).round() as i32, (zh * s).round() as i32);
             i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top, pw, ph.max(tall));
             g.ink.set(self.bar.ink);
             let ink = g.fg();
             g.ink.set(0);
             // 在顶栏上用顶栏的文字颜色，深浅底都看得清；压在壁纸或窗口上时（没有顶栏、顶栏悬浮）用白线加深色描边
-            let on_bar = top_bar && self.cfg.bar_gap < 1.0;
             let mut c = POINT::default();
             unsafe { let _ = GetCursorPos(&mut c); }
             let q = &i.surf;
@@ -1178,7 +1187,8 @@ impl App {
                 // 全透明的地方鼠标会穿过去，铺一层看不出来的底才能感应
                 g.fill(R::new(0.0, 0.0, zw, zh), 0.0, rgba(if g.lit() { 0 } else { 0xFFFFFF }, 0.01));
                 let q = R::new((zw - cw) / 2.0 + 10.0, 2.0, cw - 20.0, 2.4);
-                if on_bar { g.fill(q, 1.2, C { a: if hot { 0.75 } else { 0.38 }, ..ink }); } else { g.fill(q.inset(-0.8), 2.0, rgba(0, 0.28)); g.fill(q, 1.2, rgba(0xFFFFFF, if hot { 0.9 } else { 0.6 })); }
+                if !on_bar { g.fill(q.inset(-0.8), 2.0, rgba(0, 0.28)); }
+                g.fill(q, 1.2, line_color(ink, hot));
             });
             (i.hits, i.eq) = (vec![], None);
             if !i.surf.shown.get() { i.surf.show(true); }
@@ -1220,6 +1230,7 @@ impl App {
         let (ink, ink2, groove, lit) = (g.fg(), g.fg2(), g.track(), g.lit());
         g.ink.set(0);
         let base = if soft { mix(groove, base, dk) } else { base };
+        let inset = if soft { 1.0 - dk } else { 0.0 };
         let soft = soft && dk < 0.5;
         let (white, dim, faint) = if soft { (ink, ink2, groove) } else { (white, dim, faint) };
         let vol = if soft && !lit { g.accent } else { vol };
@@ -1260,26 +1271,52 @@ impl App {
         };
         let flash = i.flash.as_ref().map(|f| &f.0);
         // 展开着换一页，新内容淡入；收起时换活动也一样
-        let turn = i.go.page(&if flash.is_some() { "flash".into() } else { format!("{act:?}") });
+        let turn = i.go.page(&match flash {
+            Some(Flash::Msg(..)) => format!("msg{:?}", i.flash.as_ref().unwrap().1),
+            Some(Flash::Power(..)) => "power".into(),
+            Some(Flash::Volume(..)) => "volume".into(),
+            None => format!("{act:?}"),
+        });
         let (tip, over_n, aim) = (i.tip.as_ref().map(|f| &f.0), i.over.map_or(0, |o| o.0), i.aim);
         // 两套内容此消彼长：先淡出收起时的，再淡入展开后的
         let big = flash.is_none() && p > 0.28 && (i.open || i.moving());
         let show = if !i.moving() { 1.0 } else if big { ease((p - 0.28) / 0.6) } else if quiet { 0.0 } else if i.open { 1.0 - p / 0.26 } else { 1.0 - (i.cur.1 - i.to.1).max(0.0) / 34.0 }.clamp(0.0, 1.0);
         // 嵌在顶栏里：上下各留一点，不贴屏幕边
-        let r = if soft && notch && !big { let e = (1.0 - dk) * 3.0; let f = (r.h / hh).min(1.0); R::new(r.x, r.y + (self.cfg.bar_gap * (1.0 - dk) + e) * f, r.w, r.h - (self.cfg.bar_gap * (1.0 - dk) + 2.0 * e) * f) } else { r };
-        if soft { neck = 0.0; }
-        let capsule = soft && dk < 0.05;
-        let shape = r;
+        let r = if notch && inset > 0.0 {
+            let f = (r.h / hh).min(1.0) * inset;
+            R::new(r.x, r.y + (self.cfg.bar_gap + 3.0) * f, r.w, r.h - (self.cfg.bar_gap + 6.0) * f)
+        } else { r };
+        // 细线的命中区高 6，实际笔画只有 2.4。由当前弹簧高度推导轮廓，
+        // 中途反向也能沿同一条曲线回去，停稳换画布时不改变笔画。
+        let k = if i.line_motion && i.moving() {
+            let t = ((i.cur.1 - LINE_BOX.1) / (hh - LINE_BOX.1).max(1.0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else { 1.0 };
+        let lerp = |a: f32, b: f32| a + (b - a) * k;
+        let shape = if k < 1.0 {
+            let width = lerp(LINE_BOX.0 - 20.0, r.w).min(w);
+            R::new((w - width) / 2.0, lerp(2.0 - off.min(0) as f32 / s, r.y), width, lerp(2.4, r.h))
+        } else { r };
+        let base = if k < 1.0 { mix(line_color(ink, mouse.is_some()), base, k) } else { base };
+        let shoulder = (1.0 - inset) * k;
+        neck = (-shape.h / 2.0) * (1.0 - shoulder) + neck * shoulder;
+        let capsule = shoulder <= 0.0;
+        let show = show * k;
         // 展开的内容始终按最终大小排版，形状长到哪里就露出哪里
         let r = if big { R::new((w - i.full.0) / 2.0, r.y - (1.0 - show) * 10.0, i.full.0, i.full.1) } else { r };
         i.surf.draw(g, |g| {
-            let rad = if capsule { r.h / 2.0 } else { rad };
+            let rad = shape.h / 2.0 * (1.0 - shoulder) + rad.min(shape.h / 2.0) * shoulder;
             let notch = notch && !capsule;
+            if k < 1.0 {
+                let span = (LINE_BOX.0 * 2.0).min(w);
+                g.fill(R::new((w - span) / 2.0, 0.0, span, sensor_h), 0.0, rgba(if lit { 0 } else { 0xFFFFFF }, 0.01));
+                if !on_bar { g.fill(shape.inset(-0.8), rad + 0.8, rgba(0, 0.28 * (1.0 - k))); }
+            }
             // 鼠标顶到屏幕上沿时落在岛上方的空隙里：全透明的地方鼠标会穿过去，铺一层看不出来的底接住
             let catch = |q: R| if q.y > 0.0 { g.fill(R::new(q.x, 0.0, q.w, q.y + q.h / 2.0), 0.0, rgba(if lit { 0 } else { 0xFFFFFF }, 0.01)) };
             catch(shape);
             let Some(path) = (if notch { g.notch(shape, neck, rad, false) } else { g.round(shape, rad) }) else { return };
-            if let Some(o) = if notch { g.notch(shape, neck, rad, true) } else { Some(path.clone()) } {
+            if let Some(o) = if notch && neck > 0.0 { g.notch(shape, neck, rad, true) } else { Some(path.clone()) } {
                 // 投影随展开加深。岛本身就是深色的，浓淡、宽窄与面板的投影相当就够，也跟着「阴影」设置走
                 if p > 0.02 { for k in (1..=6).rev() { g.line_path(&o, rgba(0, 0.018 * p * g.shadow), k as f32 * 3.0); } }
                 g.path(&path, base);
@@ -1288,7 +1325,7 @@ impl App {
                     crate::canvas::draw(g,shape,1.0,s,&f.draw,|_,_|None);
                     g.unlayer();
                 }
-                if !soft { g.line_path(&o, rgba(0xFFFFFF, if notch { 0.09 } else { 0.12 }), 1.0); }
+                if inset < 1.0 { g.line_path(&o, rgba(0xFFFFFF, (if notch { 0.09 } else { 0.12 }) * k * (1.0 - inset)), 1.0); }
             }
             // 其他活动
             if bub > 0.0 && !i.moving() {
