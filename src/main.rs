@@ -48,6 +48,7 @@ mod ncm;
 mod net;
 mod news;
 mod panel;
+mod peek;
 mod people;
 mod notify;
 mod osd;
@@ -424,6 +425,7 @@ pub fn watch_windows(genie: bool, wobble: bool) {
     }
     HOOKS.set(v);
     if genie { if let Some(c) = APP_CTL.get() { fx::eye(HWND(*c as _)); } } else { fx::blind(); }
+    if !genie && !wobble { fx::rest(); }
 }
 static APP_CTL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
@@ -445,6 +447,8 @@ fn main() {
         Some("--plugin-host") => { jshost::main(); return; }
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).is_some_and(|a| a == taskbar::AGAIN)); } return; }
         Some("--apps") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1")); return; }
+        // 抓窗口预览，见 peek.rs
+        Some("--shots") => { peek::child(); return; }
         Some("--start-pins") => { unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } startpins::child(); return; }
         Some("--after-update") => { lang::set(config::Config::pick_lang()); update::finish(&args[1..]); return; }
         // 换回更新前的插件，见 docs/distribution.md
@@ -520,6 +524,8 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
             vsync();
+            // 只剩音柱时跳过中间的显示帧；有消息来就立即去处理
+            while APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.beat_rests())) && GetQueueStatus(QS_ALLINPUT) == 0 { vsync(); }
         } else {
             if !GetMessageW(&mut m, None, 0, 0).as_bool() { return Ok(()); }
             let _ = TranslateMessage(&m);

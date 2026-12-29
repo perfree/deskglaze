@@ -60,7 +60,7 @@ pub enum Act {
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), Reload,
+    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -487,6 +487,20 @@ impl Popup {
     pub(crate) fn hit(&self) -> Option<usize> { self.hits.iter().rposition(|h| h.0.has(self.mouse.0, self.mouse.1)) }
     pub fn unfind(&mut self) { self.find.clear(); self.found.clear(); self.finding = false; self.sel = 0; }
     pub fn hit_act(&self) -> Option<Act> { self.hit().map(|i| self.hits[i].1.clone()) }
+    /// 鼠标下面的东西能点，光标要变成小手
+    fn hand(&self) -> bool { self.hit().is_some_and(|i| clickable(&self.hits[i])) }
+}
+
+/// 应用面板、菜单里登记的这一块是不是能点的东西。空白处和输入框虽然也接点击，但不算
+fn clickable((r, a): &(R, Act)) -> bool {
+    use crate::launcher::Do;
+    match a {
+        Act::None | Act::AppsFocus | Act::Group(Do::NameFocus) => false,
+        Act::Keys(k) => !k.is_empty(),
+        // 展开的分组：右上角的叉算，点外面收起的那一大片不算
+        Act::Group(Do::CloseFolder) => r.w.max(r.h) < 60.0,
+        _ => true,
+    }
 }
 
 pub fn edit_menu() -> Vec<Mi> {
@@ -740,6 +754,7 @@ impl App {
         let toast = matches!(kind, Kind::Toast(_));
         let switcher = matches!(kind, Kind::Switcher);
         let cached = if switcher {
+            self.untimer(T_SWITCH_OLD);
             self.switcher_cache.take().filter(|p| p.surf.is_alive() && (p.surf.scale - self.scale).abs() < 0.001)
         } else {
             None
@@ -811,6 +826,8 @@ impl App {
             p.surf.show(false);
             p.min = true;
             self.switcher_cache = Some(p);
+            // 一分钟没再用就放掉，下次用时重新建
+            self.timer(T_SWITCH_OLD, 60_000);
         }
     }
 
@@ -2046,7 +2063,8 @@ impl App {
         // 用方向键选的结果，鼠标真正移动后再清掉
         if !matches!(p.kind, Kind::Settings) && (!is_apps || (m.0 - old.0).abs() > 0.5 || (m.1 - old.1).abs() > 0.5) { p.sel = 0; }
         let cleared_panel_sel = is_panel && was_sel > 0 && p.sel == 0;
-        if matches!(p.kind, Kind::Settings) { crate::settings::edge(h, p.hit_act()); }
+        if matches!(p.kind, Kind::Settings) { crate::settings::edge(h, p.hit_act(), false); }
+        else if is_apps || is_menu { crate::settings::edge(h, None, p.hand()); }
         if cleared_panel_sel {
             if let Some(a) = sel_act { self.panel_set(&a, ""); }
             else { self.draw_pop(); }
@@ -2117,7 +2135,7 @@ impl App {
                 return;
             }
             if self.pop.as_ref().is_some_and(|p| p.grip.is_some() || p.apps_drag.as_ref().is_some_and(|d| d.on)) { return; }
-            crate::settings::edge(h, None);
+            crate::settings::edge(h, None, false);
             self.untimer(T_APPS_TIP);
             if self.menu_sub_hwnd == h { self.cancel_menu_sub(); }
             if let Some(p) = &mut self.pop { p.mouse = (-1.0, -1.0); p.tip_key.clear(); p.tip_ready = false; }
@@ -2926,7 +2944,7 @@ impl App {
                 return self.open_sub_at(v, at);
             }
             Act::Pick(..) | Act::Plug(_) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::Place(..) | Act::Screen(..) | Act::HotkeySet(..) | Act::PlugSet(..) if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { self.close_pop(); return self.setting(a); }
-            Act::Ctl(_) | Act::CtlMove(..) | Act::CtlReset | Act::Slot(..) | Act::Layout(_) | Act::IconReset | Act::Tab(_) | Act::Sec(_) | Act::Jump(_) | Act::FindClear | Act::Pick(..) | Act::Accent(_) | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::HotkeySet(..) | Act::Place(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugShift(..) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::IsleShift(..) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::StoreGet(_) | Act::StoreList | Act::StoreTab(_) | Act::PlugKind(_) | Act::StoreClear | Act::PlugDrop(_) | Act::AppsUnhide | Act::Screen(..) | Act::Home(_) | Act::SwitchReset | Act::SwitcherKey(_) => return self.setting(a),
+            Act::Ctl(_) | Act::CtlMove(..) | Act::CtlReset | Act::Slot(..) | Act::Layout(_) | Act::IconReset | Act::Tab(_) | Act::Sec(_) | Act::Jump(_) | Act::FindClear | Act::Pick(..) | Act::Accent(_) | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::HotkeySet(..) | Act::Place(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugShift(..) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::IsleShift(..) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::StoreGet(_) | Act::StoreList | Act::StoreTab(_) | Act::PlugKind(_) | Act::StoreClear | Act::PlugDrop(_) | Act::PlugOld(_) | Act::AppsUnhide | Act::Screen(..) | Act::Home(_) | Act::SwitchReset | Act::SwitcherKey(_) => return self.setting(a),
             Act::Sub(..) => {
                 self.cascade_current(&a, false);
                 return;
@@ -3817,6 +3835,19 @@ mod tests {
         p.apps_backspace(true);
         assert!(p.query.is_empty());
         assert!(!p.sel_all);
+    }
+    #[test]
+    fn hand_only_over_things_to_click() {
+        use crate::launcher::Do;
+        let (small, wide) = (R::new(0.0, 0.0, 26.0, 26.0), R::new(0.0, 0.0, 900.0, 40.0));
+        for (r, a, want) in [
+            (small, Act::App("a".into()), true), (small, Act::AppsTab(1), true), (small, Act::Keys(vec![VK_F]), true),
+            (small, Act::None, false), (small, Act::AppsFocus, false), (small, Act::Group(Do::NameFocus), false), (wide, Act::Keys(vec![]), false),
+            (small, Act::Group(Do::CloseFolder), true), (wide, Act::Group(Do::CloseFolder), false),
+        ] {
+            let x = (r, a);
+            assert_eq!(clickable(&x), want, "{:?}", x.1);
+        }
     }
     #[test]
     fn prefs_up_needs_a_matching_press() {

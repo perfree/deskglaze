@@ -73,8 +73,10 @@ fn home(root: &Path, s: &Spec) -> Option<PathBuf> {
 }
 /// 压缩包里的图片，不管放在第几层文件夹；重名的以先出现的为准
 fn unzip(z: &Path, to: &Path) -> Result<(), String> {
-    let b = std::fs::read(z).map_err(|e| e.to_string())?;
+    // 不压缩时最大也就是内容加目录
+    let b = crate::update::read_in(z, MAX + (8 << 20)).map_err(|e| if e.kind() == std::io::ErrorKind::FileTooLarge { t!("icons.err.zip").to_string() } else { e.to_string() })?;
     let v = crate::update::members_in(&b, MAX, COUNT, crate::plugin::zip_name).ok_or(t!("icons.err.zip"))?;
+    drop(b);
     let tmp = to.with_extension(format!("tmp{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let put = || {

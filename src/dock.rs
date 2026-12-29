@@ -168,25 +168,28 @@ fn hit_at(rects: &[R], is_sep: impl Fn(usize) -> bool, plate_y: f32, icon: f32, 
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum ClickKind { Launch, Wake, Min }
+/// Wake 是把窗口切到前面，Tray 是唤醒缩进托盘的应用
+pub enum ClickKind { Launch, Wake, Tray, Min }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ClickAct { Launch, TrayWake, Show, Cycle, Min, Ignore }
 
-/// 决定点击 Dock 应用图标的动作：优先唤醒缩进托盘的实例，并吸收误双击引起的双开、刚唤起即最小化或刚最小化又弹开
+/// 决定点击 Dock 应用图标的动作：优先唤醒缩进托盘的实例，并吸收误双击引起的双开、刚唤起即最小化或刚最小化又弹开。
+/// gap：切到前面、最小化之后多少毫秒内的点击不算，用户可以调，0 是每次都算；启动和唤醒托盘的间隔不受它影响
 pub fn decide_click(
     win_count: usize,
     active: bool,
     has_tray: bool,
     shift: bool,
     click_min: bool,
+    gap: u128,
     prev: Option<(ClickKind, u128)>,
 ) -> ClickAct {
     if shift { return ClickAct::Launch; }
     let recent = |kind: ClickKind, limit: u128| prev.is_some_and(|(k, ms)| k == kind && ms < limit);
     if win_count == 0 {
         return if has_tray {
-            if recent(ClickKind::Wake, WAKE_GUARD_MS) { ClickAct::Ignore } else { ClickAct::TrayWake }
+            if recent(ClickKind::Tray, WAKE_GUARD_MS) { ClickAct::Ignore } else { ClickAct::TrayWake }
         } else if recent(ClickKind::Launch, LAUNCH_GUARD_MS) {
             ClickAct::Ignore
         } else {
@@ -194,15 +197,15 @@ pub fn decide_click(
         };
     }
     if active {
-        if recent(ClickKind::Wake, WAKE_GUARD_MS) || recent(ClickKind::Launch, WAKE_GUARD_MS) {
+        if recent(ClickKind::Wake, gap) || recent(ClickKind::Tray, WAKE_GUARD_MS) || recent(ClickKind::Launch, WAKE_GUARD_MS) {
             return ClickAct::Ignore;
         }
         if win_count == 1 {
-            if click_min && !recent(ClickKind::Min, WAKE_GUARD_MS) { ClickAct::Min } else { ClickAct::Ignore }
+            if click_min && !recent(ClickKind::Min, gap) { ClickAct::Min } else { ClickAct::Ignore }
         } else {
             ClickAct::Cycle
         }
-    } else if recent(ClickKind::Wake, WAKE_GUARD_MS) || recent(ClickKind::Min, WAKE_GUARD_MS) {
+    } else if recent(ClickKind::Wake, gap) || recent(ClickKind::Tray, WAKE_GUARD_MS) || recent(ClickKind::Min, gap) {
         ClickAct::Ignore
     } else {
         ClickAct::Show
@@ -1571,13 +1574,13 @@ impl App {
                 let act = wins.contains(&self.fg) && !unsafe { IsIconic(tasks::hw(self.fg)) }.as_bool();
                 let prev = self.dock.last_click.as_ref().filter(|(k, _, _)| *k == it.key).map(|(_, kind, t)| (*kind, t.elapsed().as_millis()));
                 // 别的屏上的窗口只切过去，不从这边把它最小化
-                match decide_click(wins.len(), act, tray_hit.is_some(), shift, self.cfg.click_min && far.is_empty(), prev) {
+                match decide_click(wins.len(), act, tray_hit.is_some(), shift, self.cfg.click_min && far.is_empty(), (self.cfg.click_gap * 1000.0).round() as u128, prev) {
                     ClickAct::Launch => {
                         if !shift { self.dock.last_click = Some((it.key.clone(), ClickKind::Launch, Instant::now())); }
                         self.start_app(it);
                     }
                     ClickAct::TrayWake => if let Some((h, u)) = tray_hit {
-                        self.dock.last_click = Some((it.key.clone(), ClickKind::Wake, Instant::now()));
+                        self.dock.last_click = Some((it.key.clone(), ClickKind::Tray, Instant::now()));
                         self.tray_click(h, u, 0);
                     },
                     ClickAct::Min => {
@@ -2068,13 +2071,14 @@ mod tests {
     }
     #[test]
     fn dock_click_tray_and_double_click_guard() {
+        let decide_click = |n, act, tray, shift, min, prev| super::decide_click(n, act, tray, shift, min, WAKE_GUARD_MS, prev);
         // 缩进托盘的后台应用：优先唤醒托盘，Shift 仍可强制新开
         assert_eq!(decide_click(0, false, true, false, true, None), ClickAct::TrayWake);
-        assert_eq!(decide_click(0, false, true, true, true, Some((ClickKind::Wake, 100))), ClickAct::Launch);
+        assert_eq!(decide_click(0, false, true, true, true, Some((ClickKind::Tray, 100))), ClickAct::Launch);
         // 双击托盘应用：窗口还没出来前忽略第 2 下，防止反复切换显示/隐藏；窗口已秒开则不立刻最小化
-        assert_eq!(decide_click(0, false, true, false, true, Some((ClickKind::Wake, 200))), ClickAct::Ignore);
-        assert_eq!(decide_click(1, true, true, false, true, Some((ClickKind::Wake, 200))), ClickAct::Ignore);
-        assert_eq!(decide_click(0, false, true, false, true, Some((ClickKind::Wake, WAKE_GUARD_MS))), ClickAct::TrayWake);
+        assert_eq!(decide_click(0, false, true, false, true, Some((ClickKind::Tray, 200))), ClickAct::Ignore);
+        assert_eq!(decide_click(1, true, true, false, true, Some((ClickKind::Tray, 200))), ClickAct::Ignore);
+        assert_eq!(decide_click(0, false, true, false, true, Some((ClickKind::Tray, WAKE_GUARD_MS))), ClickAct::TrayWake);
 
         // 未运行应用：双击防重入，超时后允许再次启动
         assert_eq!(decide_click(0, false, false, false, true, None), ClickAct::Launch);
@@ -2105,6 +2109,24 @@ mod tests {
         assert!(!should_focus_launched("weixin.exe", 1200, 10, 30, "weixin.exe", 20));
         assert!(!should_focus_launched("weixin.exe", LAUNCH_FOCUS_MS, 10, 10, "weixin.exe", 20));
         assert!(!should_focus_launched("weixin.exe", 1200, 10, 10, "qq.exe", 20));
+    }
+    #[test]
+    fn click_gap_is_adjustable() {
+        let go = |n, act, tray, gap, kind, ms| decide_click(n, act, tray, false, true, gap, Some((kind, ms)));
+        // 间隔调短：过了就算，没过照样不算
+        assert_eq!(go(1, true, false, 200, ClickKind::Wake, 300), ClickAct::Min);
+        assert_eq!(go(1, true, false, 200, ClickKind::Wake, 150), ClickAct::Ignore);
+        assert_eq!(go(1, false, false, 200, ClickKind::Min, 300), ClickAct::Show);
+        // 调到 0：每次点击都算
+        assert_eq!(go(1, true, false, 0, ClickKind::Wake, 0), ClickAct::Min);
+        assert_eq!(go(1, false, false, 0, ClickKind::Min, 0), ClickAct::Show);
+        assert_eq!(go(3, true, false, 0, ClickKind::Wake, 0), ClickAct::Cycle);
+        // 启动、唤醒托盘的保护不变
+        assert_eq!(go(0, false, false, 0, ClickKind::Launch, 250), ClickAct::Ignore);
+        assert_eq!(go(1, true, false, 0, ClickKind::Launch, 250), ClickAct::Ignore);
+        assert_eq!(go(0, false, true, 0, ClickKind::Tray, 250), ClickAct::Ignore);
+        assert_eq!(go(1, true, false, 0, ClickKind::Tray, 250), ClickAct::Ignore);
+        assert_eq!(go(1, false, false, 0, ClickKind::Tray, 250), ClickAct::Ignore);
     }
     #[test]
     fn hover_preview_blocks_repop_after_click_until_moved() {

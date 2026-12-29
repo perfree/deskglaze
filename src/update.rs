@@ -500,37 +500,182 @@ pub(crate) fn members_in(z: &[u8], max: usize, count: usize, text: impl Fn(&[u8]
     }
     Some(v)
 }
-/// 拼一个压缩包：(名字, 压缩方式, 原始长度, 校验, 数据)
-fn zip(v: &[(&str, u16, u32, u32, &[u8])]) -> Vec<u8> {
-    let (mut z, mut dir) = (vec![], vec![]);
-    for (n, how, size, crc, d) in v {
+/// 边拼边写的压缩包，写过的内容不留在内存里
+pub(crate) struct Packer<W> { to: W, at: u32, n: u16, dir: Vec<u8> }
+impl<W: std::io::Write> Packer<W> {
+    pub(crate) fn new(to: W) -> Self { Packer { to, at: 0, n: 0, dir: vec![] } }
+    /// 放一个文件：(名字, 压缩方式, 原始长度, 校验, 数据)
+    fn put(&mut self, n: &str, how: u16, size: u32, crc: u32, d: &[u8]) -> std::io::Result<()> {
         let mut h = vec![20, 0, 0, 8];
         h.extend(how.to_le_bytes());
         h.extend([0; 4]);
-        for x in [*crc, d.len() as u32, *size] { h.extend(x.to_le_bytes()); }
+        for x in [crc, d.len() as u32, size] { h.extend(x.to_le_bytes()); }
         h.extend((n.len() as u32).to_le_bytes());
-        dir.extend(b"PK\x01\x02\x14\x00".iter().chain(&h));
-        dir.extend([0; 10]);
-        dir.extend((z.len() as u32).to_le_bytes());
-        dir.extend(n.bytes());
-        z.extend(b"PK\x03\x04".iter().chain(&h).copied().chain(n.bytes()).chain(d.iter().copied()));
+        self.dir.extend(b"PK\x01\x02\x14\x00".iter().chain(&h));
+        self.dir.extend([0; 10]);
+        self.dir.extend(self.at.to_le_bytes());
+        self.dir.extend(n.bytes());
+        for b in [b"PK\x03\x04", &h[..], n.as_bytes(), d] { self.to.write_all(b)?; self.at += b.len() as u32; }
+        self.n += 1;
+        Ok(())
     }
-    let (at, n) = (z.len() as u32, v.len() as u16);
-    z.extend(&dir);
-    z.extend(b"PK\x05\x06\0\0\0\0");
-    for x in [n, n] { z.extend(x.to_le_bytes()); }
-    z.extend((dir.len() as u32).to_le_bytes().into_iter().chain(at.to_le_bytes()).chain([0, 0]));
-    z
+    /// 放一个文件，不压缩
+    pub(crate) fn add(&mut self, n: &str, b: &[u8]) -> std::io::Result<()> { self.put(n, 0, b.len() as u32, crc32(b), b) }
+    /// 写上末尾的目录
+    pub(crate) fn end(mut self) -> std::io::Result<W> {
+        let mut z = std::mem::take(&mut self.dir);
+        let len = z.len() as u32;
+        z.extend(b"PK\x05\x06\0\0\0\0");
+        for x in [self.n, self.n] { z.extend(x.to_le_bytes()); }
+        z.extend(len.to_le_bytes().into_iter().chain(self.at.to_le_bytes()).chain([0, 0]));
+        self.to.write_all(&z)?;
+        Ok(self.to)
+    }
+}
+/// 拼一个压缩包：(名字, 压缩方式, 原始长度, 校验, 数据)
+#[cfg(test)]
+fn zip(v: &[(&str, u16, u32, u32, &[u8])]) -> Vec<u8> {
+    let mut z = Packer::new(vec![]);
+    for (n, how, size, crc, d) in v { z.put(n, *how, *size, *crc, d).unwrap(); }
+    z.end().unwrap()
 }
 /// 不压缩的压缩包
+#[cfg(test)]
 pub(crate) fn stored(v: &[(&str, &[u8])]) -> Vec<u8> { zip(&v.iter().map(|(n, b)| (*n, 0, b.len() as u32, crc32(b), *b)).collect::<Vec<_>>()) }
-pub(crate) fn crc32(b: &[u8]) -> u32 { !b.iter().fold(!0u32, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))) }
+/// 用 deflate 压过的压缩包
+#[cfg(test)]
+pub(crate) fn deflated(v: &[(&str, &[u8])]) -> Vec<u8> {
+    let press = |d: &[u8]| {
+        let (mut o, mut n) = (vec![], 0usize);
+        let mut bit = |b: usize| { if n % 8 == 0 { o.push(0u8); } *o.last_mut().unwrap() |= (b as u8) << (n % 8); n += 1; };
+        for b in [1, 1, 0] { bit(b); }
+        // 码从高位写起，附加位从低位写起
+        let mut code = |v: usize, n: usize, more: usize, m: usize| { for i in (0..n).rev() { bit(v >> i & 1); } for i in 0..m { bit(more >> i & 1); } };
+        let mut i = 0;
+        while i < d.len() {
+            match [32768, 1].into_iter().find(|far| *far <= i && i + 258 <= d.len() && (i..i + 258).all(|k| d[k] == d[k - far])) {
+                Some(far) => { code(0xC5, 8, 0, 0); if far == 1 { code(0, 5, 0, 0) } else { code(29, 5, 8191, 13) } i += 258; }
+                None => { let b = d[i] as usize; if b < 144 { code(0x30 + b, 8, 0, 0) } else { code(0x190 + b - 144, 9, 0, 0) } i += 1; }
+            }
+        }
+        code(0, 7, 0, 0);
+        o
+    };
+    let v: Vec<_> = v.iter().map(|(n, b)| (*n, press(b), *b)).collect();
+    zip(&v.iter().map(|(n, z, b)| (*n, 8, b.len() as u32, crc32(b), &z[..])).collect::<Vec<_>>())
+}
+/// 整个读进来，超过 max 字节的不读：先看大小，读的时候变大了也会停。太大时错误是 FileTooLarge
+pub(crate) fn read_in(p: &Path, max: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(p)?;
+    let n = f.metadata()?.len();
+    let big = || std::io::Error::from(std::io::ErrorKind::FileTooLarge);
+    if n > max as u64 { return Err(big()); }
+    let mut b = Vec::with_capacity(n as usize);
+    f.take(max as u64 + 1).read_to_end(&mut b)?;
+    if b.len() > max { return Err(big()); }
+    Ok(b)
+}
+pub(crate) fn crc32(b: &[u8]) -> u32 { !crc_on(!0, b) }
+fn crc_on(c: u32, b: &[u8]) -> u32 { b.iter().fold(c, |c, x| (0..8).fold(c ^ *x as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))) }
 
-struct Bits<'a> { s: &'a [u8], i: usize, b: u32, n: u32 }
-impl Bits<'_> {
+// 下面几个从文件一项一项地读，内容不整个进内存；规则和 members_in 一样
+
+/// 压缩包文件里的一项，内容还在磁盘上
+pub(crate) struct Member { pub name: String, how: usize, crc: u32, len: u64, size: usize, head: u64 }
+fn bad() -> std::io::Error { std::io::ErrorKind::InvalidData.into() }
+fn le(b: &[u8], i: usize, n: usize) -> usize { b[i..i + n].iter().rev().fold(0, |v, x| v << 8 | *x as usize) }
+/// 正好读 n 字节，不够就是文件坏了
+fn exact(f: &mut impl std::io::Read, n: usize) -> std::io::Result<Vec<u8>> {
+    let mut b = vec![0; n];
+    f.read_exact(&mut b).map_err(|e| if e.kind() == std::io::ErrorKind::UnexpectedEof { bad() } else { e })?;
+    Ok(b)
+}
+/// 列出压缩包文件里的所有文件。内容不对时错误是 InvalidData，太多太大是 FileTooLarge
+pub(crate) fn list(f: &mut std::fs::File, max: usize, count: usize) -> std::io::Result<Vec<Member>> {
+    use std::io::{Read, Seek, SeekFrom::Start};
+    let big = || std::io::Error::from(std::io::ErrorKind::FileTooLarge);
+    let len = f.metadata()?.len();
+    let from = len.saturating_sub(22 + 65535);
+    f.seek(Start(from))?;
+    let tail = exact(&mut *f, (len - from) as usize)?;
+    let end = (0..=tail.len().checked_sub(22).ok_or_else(bad)?).rev().find(|i| tail[*i..].starts_with(b"PK\x05\x06")).ok_or_else(bad)?;
+    let (n, mut left, mut v) = (le(&tail, end + 10, 2), max, vec![]);
+    if n > count { return Err(big()); }
+    f.seek(Start(le(&tail, end + 16, 4) as u64))?;
+    let mut r = std::io::BufReader::new(f.take(len));
+    for _ in 0..n {
+        let h = exact(&mut r, 46)?;
+        if !h.starts_with(b"PK\x01\x02") { return Err(bad()); }
+        let name = String::from_utf8(exact(&mut r, le(&h, 28, 2))?).map_err(|_| bad())?;
+        exact(&mut r, le(&h, 30, 2) + le(&h, 32, 2))?;
+        let path = safe(name.strip_suffix(['/', '\\']).unwrap_or(&name)).ok_or_else(bad)?;
+        if name.ends_with(['/', '\\']) { continue; }
+        if le(&h, 8, 2) & 1 != 0 { return Err(bad()); }
+        let size = le(&h, 24, 4);
+        left = left.checked_sub(size).ok_or_else(big)?;
+        v.push(Member { name: path.join("/"), how: le(&h, 10, 2), crc: le(&h, 16, 4) as u32, len: le(&h, 20, 4) as u64, size, head: le(&h, 42, 4) as u64 });
+    }
+    Ok(v)
+}
+/// 解出一项写到 to；大小、校验对不上时错误是 InvalidData，这时已经写出去一部分
+pub(crate) fn extract(f: &mut std::fs::File, m: &Member, to: impl std::io::Write) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom::Start};
+    f.seek(Start(m.head))?;
+    let h = exact(&mut *f, 30)?;
+    if !h.starts_with(b"PK\x03\x04") { return Err(bad()); }
+    f.seek(Start(m.head + 30 + (le(&h, 26, 2) + le(&h, 28, 2)) as u64))?;
+    let (mut r, mut to) = (f.take(m.len), Sum { to, crc: !0 });
+    match m.how {
+        0 if m.len == m.size as u64 => if std::io::copy(&mut r, &mut to)? != m.len { return Err(bad()); },
+        8 => {
+            let mut s = Bytes { r: std::io::BufReader::with_capacity(64 << 10, r).bytes(), err: None };
+            let mut o = Sink { to: &mut to, buf: vec![], len: 0, err: None };
+            let ok = inflate_to(&mut s, m.size, &mut o).is_some();
+            if let Some(e) = o.err.or(s.err) { return Err(e); }
+            if !ok { return Err(bad()); }
+        }
+        _ => return Err(bad()),
+    }
+    if !to.crc != m.crc { return Err(bad()); }
+    to.to.flush()
+}
+/// 边写边算校验
+struct Sum<W> { to: W, crc: u32 }
+impl<W: std::io::Write> std::io::Write for Sum<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { let n = self.to.write(b)?; self.crc = crc_on(self.crc, &b[..n]); Ok(n) }
+    fn flush(&mut self) -> std::io::Result<()> { self.to.flush() }
+}
+/// 一个个字节地读，读出错时停下并记着
+struct Bytes<R> { r: std::io::Bytes<R>, err: Option<std::io::Error> }
+impl<R: std::io::BufRead> Iterator for Bytes<R> {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> { match self.r.next()? { Ok(b) => Some(b), Err(e) => { self.err = Some(e); None } } }
+}
+/// 解压出来的内容：写得差不多了就交出去，只留后面还可能引用到的 32 KB
+struct Sink<W> { to: W, buf: Vec<u8>, len: usize, err: Option<std::io::Error> }
+impl<W: std::io::Write> Sink<W> {
+    const BACK: usize = 32 << 10;
+    fn push(&mut self, b: u8) -> Option<()> {
+        self.buf.push(b);
+        self.len += 1;
+        if self.buf.len() >= Self::BACK * 4 { self.out(Self::BACK) } else { Some(()) }
+    }
+    /// 往回数第 far 个
+    fn back(&self, far: usize) -> Option<u8> { Some(self.buf[self.buf.len().checked_sub(far)?]) }
+    fn out(&mut self, keep: usize) -> Option<()> {
+        let n = self.buf.len() - keep;
+        if let Err(e) = self.to.write_all(&self.buf[..n]) { self.err = Some(e); return None; }
+        self.buf.drain(..n);
+        Some(())
+    }
+}
+
+struct Bits<S> { s: S, b: u32, n: u32 }
+impl<S: Iterator<Item = u8>> Bits<S> {
     /// 一次最多取 16 位
     fn get(&mut self, n: u32) -> Option<usize> {
-        while self.n < n { self.b |= (*self.s.get(self.i)? as u32) << self.n; self.i += 1; self.n += 8; }
+        while self.n < n { self.b |= (self.s.next()? as u32) << self.n; self.n += 8; }
         let v = self.b & ((1 << n) - 1);
         self.b >>= n;
         self.n -= n;
@@ -550,7 +695,7 @@ impl Tree {
         sym.sort_by_key(|i| len[*i as usize]);
         Some(Tree { count, sym })
     }
-    fn next(&self, b: &mut Bits) -> Option<usize> {
+    fn next(&self, b: &mut Bits<impl Iterator<Item = u8>>) -> Option<usize> {
         let (mut code, mut first, mut at) = (0usize, 0usize, 0usize);
         for n in 1..16 {
             code |= b.get(1)?;
@@ -564,16 +709,20 @@ impl Tree {
 }
 /// 解压 deflate 数据；结果必须正好是 size 字节
 fn inflate(s: &[u8], size: usize) -> Option<Vec<u8>> {
-    let (mut b, mut o) = (Bits { s, i: 0, b: 0, n: 0 }, Vec::with_capacity(size.min(MAX_EXE)));
+    let mut o = Sink { to: Vec::with_capacity(size.min(MAX_EXE)), buf: vec![], len: 0, err: None };
+    inflate_to(s.iter().copied(), size, &mut o)?;
+    Some(o.to)
+}
+fn inflate_to(s: impl Iterator<Item = u8>, size: usize, o: &mut Sink<impl std::io::Write>) -> Option<()> {
+    let mut b = Bits { s, b: 0, n: 0 };
     loop {
         let last = b.get(1)? == 1;
         let (lit, dist) = match b.get(2)? {
             0 => {
                 (b.b, b.n) = (0, 0);
                 let (n, m) = (b.get(16)?, b.get(16)?);
-                if n ^ m != 0xFFFF || o.len() + n > size { return None; }
-                o.extend_from_slice(b.s.get(b.i..b.i + n)?);
-                b.i += n;
+                if n ^ m != 0xFFFF || o.len + n > size { return None; }
+                for _ in 0..n { o.push(b.s.next()?)?; }
                 if last { break; }
                 continue;
             }
@@ -596,22 +745,21 @@ fn inflate(s: &[u8], size: usize) -> Option<Vec<u8>> {
         loop {
             let v = lit.next(&mut b)?;
             if v == 256 { break; }
-            if v < 256 { o.push(v as u8); } else {
+            if v < 256 { o.push(v as u8)?; } else {
                 const L: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
                 const D: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
                 let k = v - 257;
                 let n = *L.get(k)? as usize + b.get(if (8..28).contains(&k) { k as u32 / 4 - 1 } else { 0 })?;
                 let d = dist.next(&mut b)?;
                 let far = *D.get(d)? as usize + b.get((d as u32 / 2).saturating_sub(1))?;
-                let from = o.len().checked_sub(far)?;
-                if o.len() + n > size { return None; }
-                for i in from..from + n { o.push(o[i]); }
+                if o.len + n > size { return None; }
+                for _ in 0..n { o.push(o.back(far)?)?; }
             }
-            if o.len() > size { return None; }
+            if o.len > size { return None; }
         }
         if last { break; }
     }
-    (o.len() == size).then_some(o)
+    if o.len == size { o.out(0) } else { None }
 }
 
 // ---------- 界面 ----------

@@ -664,8 +664,11 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
 // ---------- 缓存 ----------
 
 /// 名称与图标的磁盘缓存；面板打开期间整块留在内存，关闭即释放
-pub struct Cache { blob: Vec<u8>, map: HashMap<String, (u32, usize, usize)>, pub old: bool }
+pub struct Cache { blob: Vec<u8>, map: HashMap<String, (u32, usize, usize)>, pub old: bool, /** 读的时候文件的 (修改时间, 大小) */ stamp: Stamp }
+type Stamp = Option<(std::time::SystemTime, u64)>;
 const MAGIC: &[u8; 4] = b"DGA6";
+/// 缓存文件最多多大（一千七百来个图标），超过的不读，重新建一份
+const CACHE_MAX: usize = 64 << 20;
 static SAVING: Mutex<()> = Mutex::new(());
 fn cache_file() -> std::path::PathBuf { dir().join("apps.cache") }
 
@@ -690,18 +693,36 @@ impl Cache {
             let (a, b) = c.take((n as usize).checked_mul(n as usize)?.checked_mul(4)?)?;
             map.insert(k, (n, a, b));
         }
-        Some((v, Cache { blob, map, old: false }))
+        Some((v, Cache { blob, map, old: false, stamp: None }))
     }
     pub fn load(tile: bool) -> Option<(Vec<Item>, Cache)> {
-        let f = cache_file();
-        let mut r = Self::parse(std::fs::read(&f).ok()?, tile)?;
-        // 每隔几天在后台重取一遍，跟上应用更新后的新图标
-        r.1.old = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 3 * 86400);
+        Self::load_at(&cache_file(), tile, CACHE_MAX)
+    }
+    fn load_at(f: &std::path::Path, tile: bool, max: usize) -> Option<(Vec<Item>, Cache)> {
+        // 先记时间再读：中途被换掉的话，下次对不上只是重读一遍
+        let stamp = Self::stamp_at(f);
+        let mut r = Self::parse(crate::update::read_in(f, max).ok()?, tile)?;
+        (r.1.old, r.1.stamp) = (Self::aged(stamp), stamp);
         Some(r)
     }
+    fn stamp_at(f: &std::path::Path) -> Stamp { std::fs::metadata(f).and_then(|m| Ok((m.modified()?, m.len()))).ok() }
+    /// 每隔几天在后台重取一遍，跟上应用更新后的新图标
+    fn aged(s: Stamp) -> bool { s.and_then(|s| s.0.elapsed().ok()).is_some_and(|d| d.as_secs() > 3 * 86400) }
+    /// 磁盘上的还够新，不用在后台重取。只看文件信息和开头几个字节
+    pub fn fresh(tile: bool) -> bool { Self::fresh_at(&cache_file(), tile, CACHE_MAX) }
+    fn fresh_at(f: &std::path::Path, tile: bool, max: usize) -> bool {
+        use std::io::Read;
+        let (s, mut b) = (Self::stamp_at(f), [0; 5]);
+        s.is_some_and(|s| s.1 <= max as u64) && !Self::aged(s) && std::fs::File::open(f).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b[..4] == MAGIC && b[4] == tile as u8
+    }
+    /// 磁盘上的还是读进来的这一份
+    pub fn same(&self) -> bool { self.same_at(&cache_file()) }
+    fn same_at(&self, f: &std::path::Path) -> bool { self.stamp.is_some() && self.stamp == Self::stamp_at(f) }
     pub fn get(&self, k: &str) -> Option<(u32, &[u8])> { self.map.get(k).map(|&(n, a, b)| (n, &self.blob[a..b])) }
 
-    fn pack(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>) -> Vec<u8> {
+    fn pack(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>) -> Vec<u8> { Self::pack_in(tile, items, old, fresh, CACHE_MAX) }
+    /// 放不下的图标不写：写超了下次整份都不能用
+    fn pack_in(tile: bool, items: &[Item], old: Option<&Cache>, fresh: &HashMap<String, Option<Pixels>>, max: usize) -> Vec<u8> {
         let mut o = MAGIC.to_vec();
         o.push(tile as u8);
         o.extend((items.len() as u32).to_le_bytes());
@@ -711,7 +732,7 @@ impl Cache {
             // 没取到的不写入，下次打开再试
             Some(None) => None,
             None => old.and_then(|c| c.get(&i.target)).map(|(n, p)| (&i.target[..], n, p)),
-        }).collect();
+        }).scan(o.len() + 4, |at, x| { *at += 8 + x.0.len() + x.2.len(); (*at <= max).then_some(x) }).collect();
         o.extend((v.len() as u32).to_le_bytes());
         for (k, n, p) in v { put(&mut o, k.as_bytes()); o.extend(n.to_le_bytes()); o.extend(p); }
         o
@@ -2352,6 +2373,20 @@ mod tests {
         assert!(Cache::parse(b.clone(), false).is_none());
         assert!(Cache::parse(b[..b.len() - 1].to_vec(), true).is_none());
         assert!(Cache::parse(vec![], true).is_none());
+        // 限了大小：放得下几个写几个，写出来的一定读得回来
+        let one = Cache::pack(true, &v[..1], None, &fresh);
+        for max in [one.len(), b.len() - 1, b.len()] { let z = Cache::pack_in(true, &v, None, &fresh, max); assert!(Cache::parse(z.clone(), true).unwrap().0 == v && (z.len() <= max || max == one.len()), "{max}"); }
+        // 磁盘上的：太大的不读；换过内容或样式就不是同一份
+        let f = std::env::temp_dir().join(format!("deskglaze-cache-{}", std::process::id()));
+        std::fs::write(&f, &b).unwrap();
+        assert!(Cache::load_at(&f, true, b.len() - 1).is_none() && !Cache::fresh_at(&f, true, b.len() - 1));
+        assert!(Cache::fresh_at(&f, true, b.len()) && !Cache::fresh_at(&f, false, b.len()));
+        let d = Cache::load_at(&f, true, b.len()).unwrap().1;
+        assert!(d.same_at(&f) && !d.old && !c.same_at(&f));
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(4 * 86400)).unwrap();
+        assert!(!d.same_at(&f) && !Cache::fresh_at(&f, true, b.len()) && Cache::load_at(&f, true, b.len()).unwrap().1.old);
+        std::fs::remove_file(&f).unwrap();
+        assert!(!d.same_at(&f) && !Cache::fresh_at(&f, true, b.len()));
     }
 
     #[test]

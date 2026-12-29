@@ -63,12 +63,14 @@ pub enum Cmd {
     Shrink(isize, Spot),
     /// 多半马上要用到：提前建好显卡资源；给了窗口的（鼠标正停在它的标题栏按钮上）顺便开始取它的画面
     Warm(isize),
+    /// 窗口动画全关了：手上的播完就放掉所有显卡资源，再打开时重新建
+    Rest,
     Quit,
 }
 impl Cmd {
-    fn win(&self) -> isize { match self { Cmd::Min(h, _) | Cmd::Close(h, _) | Cmd::Press(h, _) | Cmd::TrayHide(h, _, _) | Cmd::Restore(h, _) | Cmd::Open(h, _) | Cmd::Drag(h) | Cmd::Shrink(h, _) | Cmd::Warm(h) => *h, Cmd::Quit => 0 } }
+    fn win(&self) -> isize { match self { Cmd::Min(h, _) | Cmd::Close(h, _) | Cmd::Press(h, _) | Cmd::TrayHide(h, _, _) | Cmd::Restore(h, _) | Cmd::Open(h, _) | Cmd::Drag(h) | Cmd::Shrink(h, _) | Cmd::Warm(h) => *h, Cmd::Rest | Cmd::Quit => 0 } }
     /// 种类编号：最小化、关闭排在 PRESS 之前
-    fn kind(&self) -> u8 { match self { Cmd::Min(..) => 0, Cmd::Close(..) => 1, Cmd::Press(..) => PRESS, Cmd::Restore(..) => 3, Cmd::Open(..) => 4, Cmd::Drag(..) => 5, Cmd::Quit => 6, Cmd::Shrink(..) => 7, Cmd::TrayHide(..) => TRAY_HIDE, Cmd::Warm(..) => 9 } }
+    fn kind(&self) -> u8 { match self { Cmd::Min(..) => 0, Cmd::Close(..) => 1, Cmd::Press(..) => PRESS, Cmd::Restore(..) => 3, Cmd::Open(..) => 4, Cmd::Drag(..) => 5, Cmd::Quit => 6, Cmd::Shrink(..) => 7, Cmd::TrayHide(..) => TRAY_HIDE, Cmd::Warm(..) => 9, Cmd::Rest => 10 } }
 }
 const PRESS: u8 = 2;
 const TRAY_HIDE: u8 = 8;
@@ -100,6 +102,10 @@ static FX_TID: AtomicU32 = AtomicU32::new(0);
 fn wake() {
     let t = FX_TID.load(Ordering::SeqCst);
     if t != 0 { unsafe { let _ = PostThreadMessageW(t, WM_NULL, WPARAM(0), LPARAM(0)); } }
+}
+/// 窗口动画全关了：让动画线程放掉常驻的显卡资源。线程没开就不用管；只发命令，不等它
+pub fn rest() {
+    if let Some(t) = &*TX.lock().unwrap() { if t.send(Cmd::Rest).is_ok() { wake(); } }
 }
 pub fn stop() {
     arm(false);
@@ -2340,6 +2346,7 @@ impl Gpu {
             *self.face.borrow_mut() = new;
             self.ctx.Flush();
         }
+        crate::gfx::relax(&self.dev);
         self.need.set(RECT::default());
         self.loose.set(false);
         self.whole.set(true);
@@ -2354,11 +2361,16 @@ impl Gpu {
         unsafe {
             let mut d = D3D11_TEXTURE2D_DESC::default();
             src.GetDesc(&mut d);
+            // 大窗口先在显卡上缩小再读回来；缩不了就照旧读整张
+            let k = shrink_by(w, ht);
+            let mini = if k > 0 && (w >> k).min(ht >> k) >= 16 { halved(&self.dev, &self.ctx, src, w, ht, k) } else { None };
+            let (w, ht) = if mini.is_some() { (w >> k, ht >> k) } else { (w, ht) };
+            if mini.is_some() { (d.Width, d.Height, d.MipLevels) = (w, ht, 1); }
             (d.BindFlags, d.MiscFlags, d.Usage, d.CPUAccessFlags) = (0, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
             let mut st = None;
             if self.dev.CreateTexture2D(&d, None, Some(&mut st)).is_err() { return; }
             let Some(st) = st else { return };
-            self.ctx.CopyResource(&st, src);
+            match &mini { Some(t) => self.ctx.CopySubresourceRegion(&st, 0, 0, 0, 0, t, k, None), None => self.ctx.CopyResource(&st, src) }
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             if self.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_ok() {
                 let pitch = m.RowPitch as usize;
@@ -2371,6 +2383,22 @@ impl Gpu {
             }
         }
     }
+}
+
+/// 预览帧先在显卡上缩小几次（每次减半）：缩完仍不小于成品的两倍，最后一步再由处理器取均值，清晰度不变
+fn shrink_by(w: u32, h: u32) -> u32 { (w / (448 * 2)).max(h / (260 * 2)).checked_ilog2().unwrap_or(0) }
+/// 左上角 w×h 的画面连同逐级减半的各层，第 k 层就是缩小后的
+unsafe fn halved(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, w: u32, h: u32, k: u32) -> Option<ID3D11Texture2D> {
+    let mut d = D3D11_TEXTURE2D_DESC::default();
+    src.GetDesc(&mut d);
+    let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: k + 1, ArraySize: 1, Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, CPUAccessFlags: 0, MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32, ..d };
+    let (mut t, mut v) = (None, None);
+    dev.CreateTexture2D(&d, None, Some(&mut t)).ok()?;
+    let t: ID3D11Texture2D = t?;
+    dev.CreateShaderResourceView(&t, None, Some(&mut v)).ok()?;
+    ctx.CopySubresourceRegion(&t, 0, 0, 0, 0, src, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 }));
+    ctx.GenerateMips(v.as_ref()?);
+    Some(t)
 }
 
 /// 窗口现在的画面（BGRA，不透明）。还没画出内容、整张一个颜色时返回 None，稍后再拍。最后一项：有大片没画过的地方
@@ -2809,6 +2837,8 @@ struct Fx {
     warm: Option<Warm>,
     /// 要预热的窗口（0 = 只要显卡资源），等手上没有命令时办
     want: Option<isize>,
+    /// 动画全关了，等手上没事时把显卡资源全放掉
+    rest: bool,
     /// 闲了一阵，画布已经放掉
     slim: bool,
     /// 当前命令自己要画到的范围（在飞的画面另算）
@@ -2891,7 +2921,7 @@ fn run(rx: Receiver<Cmd>) {
 
 impl Fx {
     fn new(rx: Receiver<Cmd>) -> Fx {
-        Fx { rx, queue: Default::default(), cur: (0, 0), began: Instant::now(), flights: vec![], haste: 1.0, warm: None, want: None, slim: false, room: None, shots: vec![], idle: Instant::now(), gpu: None }
+        Fx { rx, queue: Default::default(), cur: (0, 0), began: Instant::now(), flights: vec![], haste: 1.0, warm: None, want: None, rest: false, slim: false, room: None, shots: vec![], idle: Instant::now(), gpu: None }
     }
     /// 放下所有显卡资源。在飞的画面带着的守卫随之恢复各自的真窗口，Flight::drop 仅撤掉各自实际接管的替身实例
     fn reset(&mut self) {
@@ -2918,6 +2948,9 @@ impl Fx {
     }
     /// 收下一条命令。预热不排队：记下来等手上没事时办，免得打断正在等窗口消失的动画
     fn take_in(&mut self, c: Cmd) -> Option<Cmd> {
+        // 之后又来了别的命令，说明动画重新打开了
+        self.rest = matches!(c, Cmd::Rest);
+        if self.rest { self.want = None; return None; }
         if let Cmd::Warm(h) = c {
             self.want = Some(match (self.want, h) { (Some(w), 0) => w, _ => h });
             return None;
@@ -2952,6 +2985,7 @@ impl Fx {
             let v = std::mem::take(&mut self.shots);
             if let Some(g) = &self.gpu { for (h, cap) in &v { g.save_shot(*h, cap); } }
         }
+        if std::mem::take(&mut self.rest) { self.reset(); }
     }
 
     /// 看看等着的画面备好了没有，备好的从这一帧开始飞
@@ -3122,7 +3156,7 @@ impl Fx {
             Cmd::Restore(h, s) | Cmd::Open(h, s) => self.appear(c, hw(*h), *s, done),
             Cmd::Drag(h) => self.drag(hw(*h)),
             Cmd::Shrink(..) => { *done = true; self.shrink(c) }
-            Cmd::Warm(..) | Cmd::Quit => Ok(()),
+            Cmd::Warm(..) | Cmd::Rest | Cmd::Quit => Ok(()),
         }
     }
 
@@ -3488,6 +3522,33 @@ pub fn live_canvas<T>(h: HWND, look: &dyn Fn() -> T) -> (T, T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 用处理器模拟的显卡：缩小后左右两半的颜色还在，尺寸对得上
+    #[test]
+    fn shrinks_on_the_card() {
+        assert_eq!([shrink_by(448, 260), shrink_by(1280, 720), shrink_by(1920, 1080), shrink_by(3840, 2160), shrink_by(300, 2100)], [0, 0, 1, 2, 2]);
+        unsafe {
+            let (mut dev, mut ctx) = (None, None);
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
+            let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+            let (w, h, k) = (2002u32, 1203u32, 2u32);
+            // 右边多出来的 14 列不属于窗口，不能混进来
+            let px: Vec<u8> = (0..h).flat_map(|_| (0..w + 14).flat_map(move |x| if x < w / 2 { [200u8, 40, 0, 255] } else if x < w { [0, 40, 200, 255] } else { [0; 4] })).collect();
+            let d = D3D11_TEXTURE2D_DESC { Width: w + 14, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
+            let mut src = None;
+            dev.CreateTexture2D(&d, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: (w + 14) * 4, SysMemSlicePitch: 0 }), Some(&mut src)).unwrap();
+            let t = halved(&dev, &ctx, &src.unwrap(), w, h, k).unwrap();
+            let mut st = None;
+            dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: w >> k, Height: h >> k, Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..d }, None, Some(&mut st)).unwrap();
+            let st: ID3D11Texture2D = st.unwrap();
+            ctx.CopySubresourceRegion(&st, 0, 0, 0, 0, &t, k, None);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let at = |x: u32, y: u32| std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch + x * 4) as usize), 4).to_vec();
+            assert_eq!((at(0, 0), at((w >> k) - 1, (h >> k) - 1)), (vec![200, 40, 0, 255], vec![0, 40, 200, 255]));
+            ctx.Unmap(&st, 0);
+        }
+    }
     const W: Box4 = Box4 { l: 200.0, t: 100.0, r: 1000.0, b: 700.0 };
     const S: Spot = Spot { x: 1300.0, y: 1400.0, w: 60.0, side: 0, off: 0.0 };
 
@@ -3649,6 +3710,13 @@ mod tests {
         let mut f = f;
         assert!(f.take_in(Cmd::Warm(9)).is_none() && f.take_in(Cmd::Warm(0)).is_none() && f.want == Some(9));
         assert!(f.take_in(Cmd::Min(8, S)).is_some());
+        // 动画全关了：不排队，预热作废；马上又打开的话不放
+        assert!(f.take_in(Cmd::Rest).is_none() && f.rest && f.want.is_none());
+        assert!(f.take_in(Cmd::Warm(0)).is_none() && !f.rest && f.want == Some(0));
+        f.want = None;
+        assert!(f.take_in(Cmd::Rest).is_none());
+        f.serve();
+        assert!(!f.rest && f.gpu.is_none());
     }
     #[test]
     fn crops() {

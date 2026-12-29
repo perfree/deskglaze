@@ -30,8 +30,8 @@ macOS 布局把 Dock 放在底部中央，Ubuntu 把它移到左侧，给文档�
 
 ## 快速上手
 
-1. 在 **Windows 11 或 Windows 10 22H2** 上，从 [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/deskglaze/deskglaze/-/releases) 下载压缩包。大多数电脑选 `x64.zip`，Windows on ARM 设备选 `arm64.zip`。
-2. **完整解压**，保留同目录的 `恢复系统任务栏.cmd`，双击 `deskglaze.exe`。默认会隐藏 Windows 任务栏，显示顶栏和 Dock。
+1. 在 **Windows 11 或 Windows 10 22H2** 上，从 [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/deskglaze/deskglaze/-/releases) 下载。推荐安装包 `setup.exe`，x64 和 ARM 通用，装好后直接看第 3 步。想免安装就下载压缩包，大多数电脑选 `x64.zip`，Windows on ARM 设备选 `arm64.zip`。
+2. 用压缩包时**完整解压**，保留同目录的 `恢复系统任务栏.cmd`，双击 `deskglaze.exe`。默认会隐藏 Windows 任务栏，显示顶栏和 Dock。
 3. 首次运行时，Windows 可能询问是否安装管理员助手。它让 DeskGlaze 能控制以管理员身份运行的窗口。选「否」仍可正常使用，之后可在「设置 → 系统 → 常规」中开启。
 
 | 想做什么 | 操作 |
@@ -42,7 +42,7 @@ macOS 布局把 Dock 放在底部中央，Ubuntu 把它移到左侧，给文档�
 | 退出并恢复任务栏 | 右键点击 Dock 或顶栏空白处，选择「退出并恢复系统任务栏」 |
 | **任务栏没有恢复** | 双击 `恢复系统任务栏.cmd`，或在程序目录的 PowerShell 中运行 `.\deskglaze.exe --restore` |
 
-> 本文和动图对应 `main` 分支。[v0.2.5](https://github.com/perfree/deskglaze/releases/tag/v0.2.5) 有 12 种布局。第 13 种「系统任务栏」布局、窗口切换器和 WebDAV 备份等功能在此后加入。
+> 本文和动图对应 `main` 分支。「系统任务栏」布局、窗口切换器和 WebDAV 备份需要 [v0.2.6](https://github.com/perfree/deskglaze/releases/tag/v0.2.6) 或更新的版本。
 
 ## 常用设置
 
@@ -86,6 +86,7 @@ hotkey=ctrl+alt+m|:monitor
 
 - **灵动岛**可以显示音乐、歌词、计时器和下载进度。开启「同时显示几个活动」后，收起时也能并排查看。
 - **桌面小组件**拖动时会互相吸附。按住 `Alt` 拖动可暂时取消吸附，按住 `Ctrl` 点选多个组件后可右键对齐或等距排列。
+- **小组件外观**　在「桌面小组件」插件 1.1.0 中，右键打开「管理小组件」，可以分别调节每个组件的材质、底色不透明度和模糊度，也可以选「纸张」或「无底板」。桌面层的液态玻璃保留背景模糊与高光，避免把从上方经过的窗口映进来。
 
 <details>
 <summary>写一个显示 CPU 和内存占用的顶栏插件</summary>

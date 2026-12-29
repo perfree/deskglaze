@@ -1686,7 +1686,26 @@ fn same_file(saved: &str, exe: &str) -> bool {
     let name = |s: &str| s.rsplit('\\').next().unwrap_or("").to_lowercase();
     saved.is_empty() || name(saved) == name(exe)
 }
-/// Explorer 托盘工具栏上的所有图标；Windows 11 没有这几条工具栏，返回空
+/// 工具栏问话接连没等到回应：哪个 Explorer（进程号和启动时间）、连着几次、最后一次是何时。
+/// 每次没等到都要在它那边留下一小块内存（见 buttons），不能一直问下去
+#[derive(Default)]
+struct Mute { who: (u32, u64), n: u32, at: Option<Instant> }
+impl Mute {
+    /// 连着这么多次没回应就先不问了
+    const MAX: u32 = 3;
+    /// 歇这么久再试一次；还不回应就接着歇
+    const REST: Duration = Duration::from_secs(600);
+    fn ask(&self, who: (u32, u64), now: Instant) -> bool { self.who != who || self.n < Self::MAX || self.at.is_none_or(|t| now.duration_since(t) >= Self::REST) }
+    /// 问完记一笔，返回是不是刚开始歇
+    fn done(&mut self, who: (u32, u64), late: bool, now: Instant) -> bool {
+        if self.who != who { *self = Mute { who, ..Default::default() }; }
+        (self.n, self.at) = if late { (self.n.saturating_add(1), Some(now)) } else { (0, None) };
+        self.n == Self::MAX
+    }
+}
+static MUTE: Mutex<Mute> = Mutex::new(Mute { who: (0, 0), n: 0, at: None });
+/// Explorer 托盘工具栏上的所有图标；Windows 11 没有这几条工具栏，返回空。
+/// 它老不回应时也返回空，这期间只靠应用自己来登记
 fn buttons(ex: HWND) -> Vec<Btn> {
     use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows::Win32::System::Memory::*;
@@ -1703,15 +1722,17 @@ fn buttons(ex: HWND) -> Vec<Btn> {
     let bars: Vec<HWND> = bars.into_iter().flatten().filter(|h| crate::taskbar::pid_of(*h) == pid).collect();
     let mut v = vec![];
     if bars.is_empty() { return v; }
+    let who = (pid, crate::tasks::start_of(pid));
+    if !MUTE.lock().unwrap().ask(who, Instant::now()) { return v; }
     unsafe {
         let Ok(p) = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, false, pid) else { return v };
         // 工具栏只会把按钮写进它自己进程的内存，得在那边借一小块来接
         let at = VirtualAllocEx(p, None, size_of::<TBBUTTON>(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        let mut late = false;
+        let (mut late, mut whole) = (false, true);
         if !at.is_null() {
             let ask = |h: HWND, m: u32, w: usize, l: isize| { let mut r = 0usize; (SendMessageTimeoutW(h, m, WPARAM(w), LPARAM(l), SMTO_ABORTIFHUNG, 300, Some(&mut r)).0 != 0).then_some(r) };
             'all: for h in bars {
-                let Some(n) = ask(h, TB_BUTTONCOUNT, 0, 0) else { break };
+                let Some(n) = ask(h, TB_BUTTONCOUNT, 0, 0) else { whole = false; break };
                 for i in 0..n.min(256) {
                     let Some(ok) = ask(h, TB_GETBUTTON, i, at as isize) else { late = true; break 'all };
                     let (mut t, mut b) = (TBBUTTON::default(), [0u8; BTN]);
@@ -1722,6 +1743,8 @@ fn buttons(ex: HWND) -> Vec<Btn> {
             }
             // 没等到回应的那条消息它以后可能还会处理，这时收回内存会让它写坏别处，宁可留着这一小块
             if !late { let _ = VirtualFreeEx(p, at, 0, MEM_RELEASE); }
+            // 只是没问出有几个按钮的，没留下内存，但也不算它恢复了
+            if (late || whole) && MUTE.lock().unwrap().done(who, late, Instant::now()) { crate::config::log("Explorer 的托盘工具栏一直不回应，先不问了"); }
         }
         let _ = CloseHandle(p);
     }
@@ -1943,6 +1966,23 @@ fn tell(i: &Icon, v: &[u32], x: i32, y: i32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stops_asking_a_mute_explorer() {
+        let (mut m, t, a, b) = (Mute::default(), Instant::now(), (7, 1), (7, 2));
+        // 偶尔一次没回应不要紧，回应了就重新数
+        assert!(!m.done(a, true, t) && !m.done(a, true, t) && !m.done(a, false, t) && !m.done(a, true, t) && m.ask(a, t));
+        assert!(!m.done(a, true, t) && m.done(a, true, t), "第三次开始歇");
+        assert!(!m.ask(a, t) && !m.ask(a, t + Mute::REST / 2));
+        // Explorer 重启过，进程号碰巧一样也算新的
+        assert!(m.ask(b, t));
+        // 歇够了只试一次，还不行接着歇
+        let u = t + Mute::REST;
+        assert!(m.ask(a, u) && !m.done(a, true, u) && !m.ask(a, u) && m.ask(a, u + Mute::REST));
+        assert!(!m.done(a, false, u) && m.ask(a, u));
+        m.done(a, true, u);
+        m.done(b, true, u);
+        assert_eq!((m.who, m.n), (b, 1));
+    }
     use super::*;
     /// 用到全局图标表的测试不能同时跑
     static ONE: Mutex<()> = Mutex::new(());

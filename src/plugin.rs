@@ -20,7 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 const OUT: usize = 64 * 1024;
 pub const MENU: usize = 30;
 /// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件，6 起能换应用图标（icons、icon_app、icon_sys），7 起有 ipc 权限（通用 WM_COPYDATA 与本地命名管道）、实时输入/居中面板/副动作/下拉菜单、顶栏输入框胶囊与双击修饰键热键、选行预览（sel_act、preview_act、esc_act）、只写管道、desk.hints 下拉建议、图层插件之间的 desk.peers 和 desk.send，8 起 space 事件里有 Dock 图标和顶栏各块的位置（dock.items、bar.parts），能用 desk.dock.poke 拨图标
-const API: &str = "8";
+/// 9 起图层能单独设置材质、底色浓度和模糊度，画布支持 #RRGGBBAA。
+const API: &str = "9";
 /// 插件要的能力版本比这个程序的高
 pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
 /// 权限声明「net, run」；不认识的略过
@@ -1012,7 +1013,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 要拨的 Dock 图标：(编号, 往哪边拨多远) */ pub pokes: Vec<(u32, Option<(f32, f32)>)>, /** 刚重新载入的 */ pub born: Vec<String> }
+pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 要拨的 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ pub pokes: Vec<(u32, Option<(f32, f32)>, String)>, /** 刚重新载入的 */ pub born: Vec<String> }
 
 impl Host {
     /// 启用着的官方灵动岛
@@ -1156,12 +1157,19 @@ impl Host {
     /// 有没有插件要每一块的位置、要名字
     pub fn wants_parts(&self) -> (bool, bool) { let has = |n: usize| self.list.iter().any(|p| p.on && p.may("layer") && p.detail() == n); (has(1), has(2)) }
     pub fn wants_layout(&self) -> bool { self.list.iter().any(|p| p.on && p.may("layer") && p.may("layout")) }
-    /// 布局变了告诉用图层的插件；窗口的位置只告诉有 layout 权限的
-    pub fn space(&mut self, now: &[String; 3], wins: &str) {
+    /// 知道有好几块屏的插件
+    pub fn wide(&self, id: &str) -> bool { self.list.iter().any(|p| p.id == id && p.detail() > 0) }
+    /// 布局变了告诉用图层的插件；窗口的位置只告诉有 layout 权限的，areas 是每块屏的，只告诉写了 api=8 的
+    pub fn space(&mut self, now: &[String; 3], wins: &str, areas: &[crate::layer::Area]) {
         for p in self.list.iter_mut().filter(|p| p.on && p.may("layer")) {
             if !self.live.has(&p.id) { continue; }
-            let now = &now[p.detail()];
-            let s = if p.may("layout") { format!("{{{now},\"windows\":[{wins}]}}") } else { format!("{{{now}}}") };
+            let (n, layout) = (p.detail(), p.may("layout"));
+            let own = |wins: &str| if layout { format!(",\"windows\":[{wins}]") } else { String::new() };
+            let all = if n == 0 { String::new() } else {
+                let v: Vec<String> = areas.iter().map(|a| format!("{{{},{}{}}}", a.head, a.now[n - 1], own(&a.wins))).collect();
+                format!(",\"screens\":[{}]", v.join(","))
+            };
+            let s = format!("{{{}{}{all}}}", now[n], own(wins));
             if s != p.space { self.live.event(&p.id, "space", &s); p.space = s; }
         }
     }
@@ -1366,7 +1374,7 @@ impl Host {
             match m.what {
                 What::Found(n, l) => if p.search { self.seek.put(n, at, p, l.into_iter().filter(|f| crate::live::may_open(&p.perms, &f.open)).collect()); },
                 What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
-                What::Poke(n, by) => if p.may("layer") && self.pokes.len() < 64 { self.pokes.push((n, by)); },
+                What::Poke(n, by, on) => if p.may("layer") && self.pokes.len() < 64 { self.pokes.push((n, by, on)); },
                 What::Layer(l) => if p.may("layer") { self.puts.push((p.id.clone(), l)); },
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if p.may_open(&t) && self.opens.len() < 4 { self.opens.push((t, a)); },

@@ -124,6 +124,8 @@ pub fn area_of(m: isize) -> Option<(RECT, RECT)> {
 }
 pub fn mon_at(x: i32, y: i32) -> isize { unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }.0 as isize }
 
+/// 告诉插件的屏幕编号：重启、插拔后不变，看不出显示器的型号
+pub fn tag(id: &str) -> String { format!("{:016x}", id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))) }
 /// 主位放在哪块屏：设置里指定的，没接上时用系统主屏
 pub fn pick_home(all: &[Info], want: &str) -> usize {
     all.iter().position(|i| !want.is_empty() && i.id == want).or_else(|| all.iter().position(|i| i.primary)).unwrap_or(0)
@@ -424,6 +426,12 @@ mod tests {
         let v = [at("a", 0, true), at("b", -1920, false)];
         // 没指定、指定的没接上：都用系统主屏
         assert_eq!((pick_home(&v, ""), pick_home(&v, "b"), pick_home(&v, "c")), (0, 1, 0));
+    }
+    #[test]
+    fn tags() {
+        // 插件会存下来，算法不能变
+        assert_eq!((tag(""), tag("a")), ("cbf29ce484222325".into(), "af63dc4c8601ec8c".into()));
+        assert_ne!(tag("a"), tag("b"));
     }
     #[test]
     fn owner() {

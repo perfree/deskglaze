@@ -50,6 +50,14 @@ impl People {
     pub fn face(&self, id: u64) -> Option<PathBuf> { self.pics.contains(&id).then(|| pic(id)) }
     pub fn author(&self) -> Option<PathBuf> { self.face(AUTHOR_ID) }
 }
+/// 名单里已经没有的人，头像也不留；只认自己起的名字
+fn sweep(d: &std::path::Path, ids: &[u64]) {
+    if crate::store::linked(d) { return; }
+    for f in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        let n = f.file_name();
+        if n.to_str().and_then(|n| n.strip_suffix(".img")?.parse().ok()).is_some_and(|id| !ids.contains(&id)) && f.file_type().is_ok_and(|t| t.is_file()) { let _ = std::fs::remove_file(f.path()); }
+    }
+}
 pub fn get<T>(f: impl FnOnce(&People) -> T) -> T { let mut p = PEOPLE.lock().unwrap(); p.ready(); f(&p) }
 
 /// 打开了关于页：在后台取一次新的，好了通知设置窗口重画
@@ -70,7 +78,7 @@ pub fn refresh(ui: isize) {
             // 名单没取到时，头像只补还没有的
             p.ids().into_iter().filter(|id| new.is_some() || !p.pics.contains(id)).collect()
         };
-        if let Some((b, _)) = &new { let _ = crate::dist::write(&dir().join("list.json"), b); }
+        if let Some((b, _)) = &new { let _ = crate::dist::write(&dir().join("list.json"), b); sweep(&dir(), &want); }
         tell();
         for v in want.chunks(12) { faces(v); tell(); }
         PEOPLE.lock().unwrap().loading = false;

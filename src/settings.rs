@@ -634,17 +634,19 @@ fn px(v: f32) -> String { format!("{v:.0}") }
 fn pc(v: f32) -> String { format!("{:.0}%", v * 100.0) }
 fn auto_px(v: f32) -> String { if v == 0.0 { t!("set.auto").into() } else { px(v) } }
 
-/// 鼠标在设置窗口的哪条边上：(窗口, 边)，决定光标形状
+/// 鼠标在哪个窗口的什么地方：设置窗口的哪条边，或者能点的东西（HAND），决定光标形状
+const HAND: u8 = 16;
 static EDGE: std::sync::Mutex<(isize, u8)> = std::sync::Mutex::new((0, 0));
 pub fn cursor(h: isize) -> PCWSTR {
     let (w, e) = *EDGE.lock().unwrap();
-    match if w == h { e } else { 0 } { 1 | 2 => IDC_SIZEWE, 4 | 8 => IDC_SIZENS, 5 | 10 => IDC_SIZENWSE, 6 | 9 => IDC_SIZENESW, _ => IDC_ARROW }
+    match if w == h { e } else { 0 } { 1 | 2 => IDC_SIZEWE, 4 | 8 => IDC_SIZENS, 5 | 10 => IDC_SIZENWSE, 6 | 9 => IDC_SIZENESW, HAND => IDC_HAND, _ => IDC_ARROW }
 }
-/// 鼠标移到了设置窗口的 a 上。WM_SETCURSOR 比鼠标移动先到，所以变了就当场换
-pub fn edge(h: isize, a: Option<Act>) {
-    let e = if let Some(Act::WinSize(e)) = a { e } else { 0 };
+/// 鼠标移到了设置窗口的 a 上，或者别的面板里能点的东西上。WM_SETCURSOR 比鼠标移动先到，所以变了就当场换
+pub fn edge(h: isize, a: Option<Act>, hand: bool) {
+    let e = if let Some(Act::WinSize(e)) = a { e } else if hand { HAND } else { 0 };
     let old = std::mem::replace(&mut *EDGE.lock().unwrap(), (h, e));
-    if old.1 != e { unsafe { SetCursor(LoadCursorW(None, cursor(h)).ok()); } }
+    // 离开面板的消息可能晚于图层接管光标。
+    if old != (h, e) && crate::layer::hwnd_owns_cursor(tasks::hw(h)) { unsafe { SetCursor(LoadCursorW(None, cursor(h)).ok()); } }
 }
 
 impl App {
@@ -1342,6 +1344,7 @@ impl App {
             r.flip(t!("set.bounce"), "bounce");
             r.switch(t!("set.stack"), t!("set.stack.sub"), self.cfg.stack, Act::Toggle("stack"));
             r.flip(t!("set.click_min"), "click_min");
+            if self.cfg.click_min { r.slide(t!("set.click_gap"), "click_gap", |v| if v < 0.005 { t!("set.off").into() } else { t!("set.dock.hide.secs", format!("{v:.2}")) }); }
             r.flip(t!("set.wheel"), "wheel");
             r.pick(t!("set.middle"), "middle", &[t!("set.middle.new"), t!("set.middle.close"), t!("set.none")]);
             return;
@@ -2306,6 +2309,22 @@ impl App {
             r.btns(vec![(t!("set.plugins.first"), g.accent, Act::PlugPage(crate::store::PAGE.into()))]);
         }
         r.note(t!("set.plugins.note"));
+        self.old_rows(r);
+    }
+    /// 换下来的旧插件占了多少，可以清掉
+    fn old_rows(&self, r: &mut Rows) {
+        use crate::catalog::olds::{mb, state};
+        let (s, fg, red) = (state(self.ctl.0 as isize), r.g.fg(), rgba(0xFF3B30, 1.0));
+        if let Some((n, b)) = s.done { r.note(&t!("set.olds.done", n, mb(b))); }
+        let Some(o) = s.now.filter(|o| o.all > 0) else { return };
+        r.note(&t!("set.olds", o.all, mb(o.bytes)));
+        if o.all > o.free { r.note(&t!("set.olds.kept", o.all - o.free)); }
+        if s.busy { r.note(t!("set.olds.busy")); }
+        else if o.free == 0 { }
+        else if s.ask {
+            r.note(&t!("set.olds.sure", o.free, mb(o.free_bytes)));
+            r.btns(vec![(t!("set.olds.yes"), red, Act::PlugOld(2)), (t!("set.dav.no"), fg, Act::PlugOld(0))]);
+        } else { r.btns(vec![(t!("set.olds.clean"), fg, Act::PlugOld(1))]); }
     }
 
     /// 装着的这个在商店里的情况；商店里没有的是空的
@@ -3068,6 +3087,7 @@ impl App {
                 crate::store::install(self.ctl.0 as isize, &id, self.store_src(), &own, self.store_tally());
                 return self.draw_pop();
             }
+            Act::PlugOld(k) => { crate::catalog::olds::act(self.ctl.0 as isize, k); return self.draw_pop(); }
             // 设置值留着，重新装回来还能用
             Act::PlugDrop(id) => {
                 if !crate::store::remove(&id) { return; }

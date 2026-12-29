@@ -91,13 +91,13 @@ jobs:
           name: installer
           path: out/DeskGlaze-*-setup.exe
           if-no-files-found: error
-  # 旧版本能不能打开商店、能不能更新到这个版本，只有它们自己的代码说了算
+  # 旧版本能不能打开商店、能不能更新到这个版本，只有它们自己的代码说了算。每种更新方式留代表，不用每发一版就加，见 compat.mjs
   compat:
     needs: build
     strategy:
       fail-fast: false
       matrix:
-        tag: [v0.1.0, v0.2.0, v0.2.1, v0.2.2, v0.2.3]
+        tag: [v0.2.0, v0.2.3, v0.2.5]
     runs-on: windows-latest
     steps:
       - run: git config --global core.autocrlf false

@@ -9,12 +9,17 @@ pub struct Req<'a> {
     pub method: &'a str,
     pub url: &'a str,
     pub headers: &'a [(&'a str, &'a str)],
-    pub body: Option<&'a [u8]>,
+    pub body: Option<Body<'a>>,
     pub max: usize,
     pub connect_ms: u32,
     pub secs: u32,
     pub redirects: u32,
 }
+
+/// 请求内容；大的放在文件里，边读边发，不进内存
+#[derive(Clone, Copy)]
+pub enum Body<'a> { Bytes(&'a [u8]), File(&'a std::path::Path) }
+enum Own { Bytes(Vec<u8>), File(std::path::PathBuf) }
 
 /// 超过这么大的请求内容分块发送
 const CHUNK: usize = 64 << 10;
@@ -34,7 +39,10 @@ pub fn text(url: &str, max: usize, secs: u32, headers: &[(&str, &str)]) -> Optio
 }
 
 /// ok_redirect 只约束跳转后的地址；初始地址由调用方先按自己的规则校验
-pub fn send(req: &Req<'_>, ok_redirect: &dyn Fn(&str) -> bool) -> Result<Reply, String> {
+pub fn send(req: &Req<'_>, ok_redirect: &dyn Fn(&str) -> bool) -> Result<Reply, String> { go(req, None, ok_redirect) }
+/// 和 send 一样，但 2xx 的内容直接写到文件 to，Reply 里是空的；没成功时 to 里可能有一半
+pub fn save(req: &Req<'_>, to: &std::path::Path, ok_redirect: &dyn Fn(&str) -> bool) -> Result<Reply, String> { go(req, Some(to), ok_redirect) }
+fn go(req: &Req<'_>, to: Option<&std::path::Path>, ok_redirect: &dyn Fn(&str) -> bool) -> Result<Reply, String> {
     if req.method.is_empty() || !req.method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') {
         return Err("请求方法不合法".into());
     }
@@ -48,7 +56,7 @@ pub fn send(req: &Req<'_>, ok_redirect: &dyn Fn(&str) -> bool) -> Result<Reply, 
     let (mut url, mut method, mut body, mut hops) = (req.url.to_string(), req.method, req.body, req.redirects);
     let (mut headers, mut origin) = (req.headers.to_vec(), origin0);
     loop {
-        let r = once_timed(&url, method, body, &headers, req.max, req.connect_ms, deadline)?;
+        let r = once_timed(&url, method, body, to, &headers, req.max, req.connect_ms, deadline)?;
         if matches!(r.0, 301 | 302 | 303 | 307 | 308) && req.redirects > 0 {
             if hops == 0 { return Err("跳转太多".into()); }
             let loc = r.2.as_deref().ok_or("跳转缺少地址")?;
@@ -137,17 +145,18 @@ fn crack(url: &str) -> Result<Parts, String> {
 }
 
 /// 单跳放进工作线程执行；系统 WinHTTP 的同步阻塞在某些系统上不受各阶段超时约束，这里用总剩余时间 recv_timeout 加关闭请求句柄硬截止
-fn once_timed(url: &str, method: &str, body: Option<&[u8]>, headers: &[(&str, &str)], max: usize, connect_ms: u32, deadline: Instant) -> Result<(u16, Vec<u8>, Option<String>), String> {
+fn once_timed(url: &str, method: &str, body: Option<Body>, to: Option<&std::path::Path>, headers: &[(&str, &str)], max: usize, connect_ms: u32, deadline: Instant) -> Result<(u16, Vec<u8>, Option<String>), String> {
     use std::sync::{mpsc, Arc};
     let left = left_ms(deadline)?;
     let (tx, rx) = mpsc::channel();
     let shared = Arc::new(SharedHandle::default());
     let (url, method) = (url.to_string(), method.to_string());
-    let body = body.map(|b| b.to_vec());
+    let body = body.map(|b| match b { Body::Bytes(b) => Own::Bytes(b.to_vec()), Body::File(p) => Own::File(p.into()) });
+    let to = to.map(|p| p.to_path_buf());
     let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let sh = shared.clone();
     std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-        let r = once(&url, &method, body.as_deref(), &headers, max, connect_ms, deadline, &sh);
+        let r = once(&url, &method, body, to, &headers, max, connect_ms, deadline, &sh);
         sh.close();
         let _ = tx.send(r);
     }).map_err(|e| e.to_string())?;
@@ -158,9 +167,16 @@ fn once_timed(url: &str, method: &str, body: Option<&[u8]>, headers: &[(&str, &s
     }
 }
 
-fn once(url: &str, method: &str, body: Option<&[u8]>, headers: &[(String, String)], max: usize, connect_ms: u32, deadline: Instant, shared: &SharedHandle) -> Result<(u16, Vec<u8>, Option<String>), String> {
+fn once(url: &str, method: &str, body: Option<Own>, to: Option<std::path::PathBuf>, headers: &[(String, String)], max: usize, connect_ms: u32, deadline: Instant, shared: &SharedHandle) -> Result<(u16, Vec<u8>, Option<String>), String> {
     let p = crack(url)?;
     let left = left_ms(deadline)?;
+    let ferr = |e: std::io::Error| e.to_string();
+    // 长度，和从哪里读
+    let mut body: Option<(u32, Box<dyn std::io::Read>)> = match body.filter(|_| method != "HEAD") {
+        Some(Own::Bytes(b)) => Some((b.len() as u32, Box::new(std::io::Cursor::new(b)) as Box<dyn std::io::Read>)),
+        Some(Own::File(p)) => { let f = std::fs::File::open(p).map_err(ferr)?; Some((u32::try_from(f.metadata().map_err(ferr)?.len()).map_err(|_| "文件太大")?, Box::new(f) as Box<dyn std::io::Read>)) }
+        None => None,
+    }.filter(|b| b.0 > 0);
     let local = p.host.eq_ignore_ascii_case("localhost") || p.host == "127.0.0.1" || p.host == "::1";
     let access = if local { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
     unsafe {
@@ -181,20 +197,26 @@ fn once(url: &str, method: &str, body: Option<&[u8]>, headers: &[(String, String
 
         let no_redir = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
         WinHttpSetOption(Some(shared.get()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&no_redir)).map_err(|e| werr_at("set redirect", e))?;
-        WinHttpSetTimeouts(shared.get(), stage_cap(5000, left), stage_cap(connect_ms, left), stage_cap(15000, left), stage_cap(if body.is_some_and(|b| b.len() > CHUNK) { 120_000 } else { 12000 }, left)).map_err(|e| werr_at("set timeout", e))?;
+        WinHttpSetTimeouts(shared.get(), stage_cap(5000, left), stage_cap(connect_ms, left), stage_cap(15000, left), stage_cap(if body.as_ref().is_some_and(|b| b.0 as usize > CHUNK) { 120_000 } else { 12000 }, left)).map_err(|e| werr_at("set timeout", e))?;
 
         let mut hstr = String::new();
         for (k, v) in headers {
             if !k.eq_ignore_ascii_case("Referer") { hstr.push_str(&format!("{k}: {v}\r\n")); }
         }
         let hw: Vec<u16> = hstr.encode_utf16().collect();
-        let body = if method == "HEAD" { None } else { body.filter(|b| !b.is_empty()) };
         // 大的内容分块发：发送超时按每次调用算，一次全交出去的话，网慢时传不完就被掐断
-        let (first, rest) = body.map_or((None, &[][..]), |b| if b.len() > CHUNK { (None, b) } else { (Some(b), &[][..]) });
-        let (optr, olen) = first.map_or((None, 0), |b| (Some(b.as_ptr() as *const core::ffi::c_void), b.len() as u32));
-        let total = body.map_or(0, |b| b.len() as u32);
+        let total = body.as_ref().map_or(0, |b| b.0);
+        let mut part = vec![0u8; (total as usize).min(CHUNK)];
+        let small = total > 0 && total as usize <= CHUNK;
+        if let Some((_, r)) = body.as_mut().filter(|_| small) { r.read_exact(&mut part).map_err(ferr)?; }
+        let (optr, olen) = if small { (Some(part.as_ptr() as *const core::ffi::c_void), total) } else { (None, 0) };
         WinHttpSendRequest(shared.get(), if hw.is_empty() { None } else { Some(&hw) }, optr, olen, total, 0).map_err(|e| werr_at("send", e))?;
-        for part in rest.chunks(CHUNK) {
+        let mut rest = if small { 0 } else { total as usize };
+        while rest > 0 {
+            part.truncate(rest);
+            // 说好了多长就要发多长，文件变短了只能算失败
+            if let Some((_, r)) = &mut body { r.read_exact(&mut part).map_err(ferr)?; }
+            rest -= part.len();
             let mut at = 0;
             while at < part.len() {
                 left_ms(deadline)?;
@@ -223,6 +245,8 @@ fn once(url: &str, method: &str, body: Option<&[u8]>, headers: &[(String, String
         }
 
         let mut out = Vec::new();
+        let mut file = match to.filter(|_| (200..300).contains(&code)) { Some(p) => Some(std::fs::File::create(p).map_err(ferr)?), None => None };
+        let mut got = 0usize;
         if method != "HEAD" && !matches!(code, 301 | 302 | 303 | 307 | 308) {
             let mut chunk = vec![0u8; 16384];
             loop {
@@ -230,8 +254,10 @@ fn once(url: &str, method: &str, body: Option<&[u8]>, headers: &[(String, String
                 let mut n = 0u32;
                 WinHttpReadData(shared.get(), chunk.as_mut_ptr() as *mut _, chunk.len() as u32, &mut n).map_err(|e| werr_at("read", e))?;
                 if n == 0 { break; }
-                if out.len().saturating_add(n as usize) > max { return Err("返回内容过大".into()); }
-                out.extend_from_slice(&chunk[..n as usize]);
+                got = got.saturating_add(n as usize);
+                if got > max { return Err("返回内容过大".into()); }
+                let b = &chunk[..n as usize];
+                match &mut file { Some(f) => std::io::Write::write_all(f, b).map_err(ferr)?, None => out.extend_from_slice(b) }
             }
         }
         Ok((code as u16, out, loc))

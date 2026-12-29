@@ -4,18 +4,21 @@
 //! 加一种语言：放一个 ini，在 LANGS 里加一行，config.rs 里 lang 的选项个数加一。
 use std::fmt::Display;
 use std::sync::atomic::{AtomicPtr, Ordering::*};
+use std::sync::Mutex;
 
 /// (代码, 名称, 内容)；第一个是源语言
 pub const LANGS: [(&str, &str, &str); 2] = [("zh", "简体中文", include_str!("../lang/zh.ini")), ("en", "English", include_str!("../lang/en.ini"))];
 
-struct Table { at: usize, own: String, v: Vec<(&'static str, &'static str)> }
+struct Table { at: usize, own: &'static str, v: Vec<(&'static str, &'static str)> }
 static CUR: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
+/// 建过的表，来回切换语言时接着用
+static MADE: Mutex<Vec<&'static Table>> = Mutex::new(Vec::new());
 
 fn lines(s: &str) -> impl Iterator<Item = (&str, &str)> {
     s.trim_start_matches('\u{feff}').lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v))
 }
 
-fn build(at: usize, own: String) -> Table {
+fn build(at: usize, own: &'static str) -> Table {
     let mut v: Vec<_> = lines(LANGS[0].2).collect();
     v.sort_unstable();
     let mut lay = |s: &'static str| for (k, t) in lines(s) { if let Ok(i) = v.binary_search_by(|x| x.0.cmp(k)) { if !t.is_empty() { v[i].1 = t; } } };
@@ -23,15 +26,20 @@ fn build(at: usize, own: String) -> Table {
         lay(LANGS[1].2);
         if at > 1 { lay(LANGS[at].2); }
     }
-    if !own.is_empty() { lay(String::leak(own.clone())); }
+    if !own.is_empty() { lay(own); }
     Table { at, own, v }
 }
 
-/// 表一旦启用就不释放：界面各处拿着其中的文字。内容没变时不重建
-fn put(at: usize, own: String) {
-    if cur().is_some_and(|t| t.at == at && t.own == own) { return; }
-    CUR.store(Box::into_raw(Box::new(build(at, own))), Release);
+/// 表一旦启用就不释放：界面各处拿着其中的文字。同一种语言、同样的内容只建一份；
+/// 只有用户改了自己的翻译文件再切换时才会多留一份，改几次留几份
+fn table(at: usize, own: String) -> &'static Table {
+    let mut v = MADE.lock().unwrap();
+    if let Some(t) = v.iter().find(|t| t.at == at && t.own == own) { return t; }
+    let t: &'static Table = Box::leak(Box::new(build(at, if own.is_empty() { "" } else { String::leak(own) })));
+    v.push(t);
+    t
 }
+fn put(at: usize, own: String) { CUR.store(table(at, own) as *const Table as *mut Table, Release); }
 fn cur() -> Option<&'static Table> { unsafe { CUR.load(Acquire).as_ref() } }
 
 /// 选语言：0 跟随系统，之后依次是 LANGS
@@ -149,9 +157,22 @@ mod tests {
         assert_eq!(crate::config::fmt_time("MMM|MM|M|d", &t), "12月|12|12|5");
     }
 
+    /// 来回切换语言不会越占越多
+    #[test]
+    fn tables_are_reused() {
+        let own = "tab.bar=只在这个测试里用";
+        let first = [table(0, String::new()), table(1, String::new()), table(1, own.into())];
+        for _ in 0..100 {
+            let again = [table(0, String::new()), table(1, String::new()), table(1, own.into())];
+            assert!(first.iter().zip(again).all(|(a, b)| std::ptr::eq(*a, b)));
+        }
+        // 翻译文件的内容变了要用新的
+        assert!(!std::ptr::eq(first[2], table(1, "tab.bar=这次又改了".into())));
+    }
+
     #[test]
     fn fallback() {
-        let t = build(1, "tab.bar=Panel\nnope=x\ntab.system=\n".into());
+        let t = build(1, "tab.bar=Panel\nnope=x\ntab.system=\n");
         let g = |k: &str| t.v.iter().find(|x| x.0 == k).map(|x| x.1);
         assert_eq!((g("tab.bar"), g("tab.system"), g("nope")), (Some("Panel"), Some("System"), None));
     }

@@ -128,6 +128,9 @@ impl StoreDoc {
     fn offers(&self, e: &Entry, p: &Pick) -> bool { self.bad(&e.id, &p.pack.sha).is_none() && self.plugins.iter().any(|x| x.id == e.id && x.releases.iter().any(|r| r.package.sha256 == p.pack.sha)) }
 }
 
+#[path = "olds.rs"]
+pub mod olds;
+
 // ---------- 收据 ----------
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -237,6 +240,8 @@ fn place(root: &Path, mut r: Receipt, files: &Files) -> Result<(), String> {
     put().map_err(clean)?;
     let had = dst.exists();
     r.backup = had.then(|| name.clone());
+    // 收据马上要换成新的，先把换下来那个的留一份
+    let was = receipt(root, &r.id);
     let job = jobs(root).join(format!("{}.json", r.id));
     dist::write(&job, &serde_json::to_vec(&Job { stage: name, receipt: r.clone() }).map_err(|e| e.to_string())?).map_err(clean)?;
     let done = (|| {
@@ -250,6 +255,7 @@ fn place(root: &Path, mut r: Receipt, files: &Files) -> Result<(), String> {
         let _ = std::fs::remove_file(&job);
         return Err(clean(x));
     }
+    if let Some(n) = &r.backup { olds::note(root, n, was); }
     // 收据没写成的也留着记录，下次启动时补上
     save(root, &r).map_err(io)?;
     let _ = std::fs::remove_file(&job);
@@ -281,6 +287,7 @@ fn back(root: &Path, id: &str) -> Result<(), String> {
     let aside = old.join(format!("{id}-back-{}", dist::now()));
     if dst.exists() { mv(&dst, &aside).map_err(io)?; }
     if let Some(f) = from { if let Err(x) = mv(&f, &dst) { let _ = mv(&aside, &dst); return Err(io(x)); } }
+    olds::note(root, &aside.file_name().unwrap_or_default().to_string_lossy(), Some(r.clone()));
     std::fs::remove_file(slip(root, id)).map_err(io)
 }
 /// --restore-plugin 插件：不联网，先列出会改动哪些文件，主人确认了才做

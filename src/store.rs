@@ -261,7 +261,7 @@ pub fn grab(v: &[String], _dir: &Path, max: usize, secs: u32, kind: &str, good: 
     Err(if bad { t!("store.err.sha") } else { t!("store.err.net") }.into())
 }
 
-fn tell(ui: isize, what: usize) { unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(what), LPARAM(0)); } }
+pub(crate) fn tell(ui: isize, what: usize) { unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(what), LPARAM(0)); } }
 fn go(ui: isize, f: impl FnOnce() + Send + 'static) -> bool { std::thread::Builder::new().stack_size(256 * 1024).spawn(move || { f(); tell(ui, crate::NOTE_STORE); }).is_ok() }
 
 /// 图片没下载到，隔多久再试：网络只是断了一下的，不用等到重新打开
@@ -307,7 +307,7 @@ fn pics(mut left: Vec<Want>) {
     let _ = std::fs::create_dir_all(&d);
     let mark = |v: &mut Vec<Want>| v.retain(|w| {
         let ok = std::fs::read(pic(&w.file)).is_ok_and(|b| sha(&b) == w.file.sha);
-        if ok { SHOP.lock().unwrap().pics.push(w.file.sha.clone()); }
+        if ok { touch(&pic(&w.file)); SHOP.lock().unwrap().pics.push(w.file.sha.clone()); }
         !ok
     });
     // 旧缓存里有同一张就不用下载
@@ -338,6 +338,47 @@ fn pics(mut left: Vec<Want>) {
 fn tidy(list: &[Entry]) {
     let keep: Vec<PathBuf> = list.iter().flat_map(|e| [&e.icon, &e.preview]).flatten().map(pic).collect();
     for f in std::fs::read_dir(pic_dir()).into_iter().flatten().flatten() { if f.file_name() != INDEX && !f.path().extension().is_some_and(|e| e == "part") && !keep.contains(&f.path()) { let _ = std::fs::remove_file(f.path()); } }
+    // 图片越来越多时只留最近看过的，再看到时重新下载
+    let gone = thin(&pic_dir(), PICS_MAX, is_sum);
+    SHOP.lock().unwrap().pics.retain(|s| !gone.iter().any(|g| g.starts_with(s.as_str())));
+    if pic_dir() != old_pics() { drop_old(&old_pics(), &pic_dir(), &keep.iter().filter_map(|p| p.file_name()?.to_str()).collect::<Vec<_>>()); }
+}
+/// 商店图片一共最多占多少
+const PICS_MAX: u64 = 64 << 20;
+/// 是不是按校验值命名的图片
+fn is_sum(n: &str) -> bool { n.len() == 68 && n.as_bytes()[64] == b'.' && n.bytes().take(64).all(|c| c.is_ascii_hexdigit()) }
+/// 旧版商店的图片缓存：现在的清单里没有的、新缓存里已经有了的都用不着了。清单和还没搬过来的留着
+fn drop_old(old: &Path, new: &Path, list: &[&str]) {
+    if linked(old) { return; }
+    for f in std::fs::read_dir(old).into_iter().flatten().flatten() {
+        let Ok(n) = f.file_name().into_string() else { continue };
+        if is_sum(&n) && f.file_type().is_ok_and(|t| t.is_file()) && (!list.contains(&n.as_str()) || new.join(&n).is_file()) { let _ = std::fs::remove_file(f.path()); }
+    }
+}
+/// 指向别处的文件夹、文件
+pub(crate) fn linked(p: &Path) -> bool { use std::os::windows::fs::MetadataExt; std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & 0x400 != 0) }
+/// 缓存又用到了：记下时间，淘汰时排在后面。一天记一次就够
+pub(crate) fn touch(p: &Path) {
+    let now = std::time::SystemTime::now();
+    if std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d.as_secs() > 86400)) { let _ = std::fs::File::options().write(true).open(p).and_then(|f| f.set_modified(now)); }
+}
+/// 自动下载的缓存超过 max 字节时，从最久没用的删起，删到四分之三；返回删掉的文件名。
+/// mine 认不出的、链接、整个文件夹是链接的都不动，也不算在内
+pub(crate) fn thin(d: &Path, max: u64, mine: impl Fn(&str) -> bool) -> Vec<String> {
+    if linked(d) { return vec![]; }
+    let mut v: Vec<_> = std::fs::read_dir(d).into_iter().flatten().flatten().filter_map(|f| {
+        let (n, m) = (f.file_name().into_string().ok()?, f.metadata().ok()?);
+        (mine(&n) && m.is_file() && !linked(&f.path())).then_some((m.modified().ok()?, n, m.len()))
+    }).collect();
+    let mut sum: u64 = v.iter().map(|x| x.2).sum();
+    if sum <= max { return vec![]; }
+    v.sort();
+    let mut gone = vec![];
+    for (_, n, b) in v {
+        if sum <= max / 4 * 3 { break; }
+        if std::fs::remove_file(d.join(&n)).is_ok() { sum -= b; gone.push(n); }
+    }
+    gone
 }
 
 const INDEX: &str = "index.txt";
@@ -529,6 +570,7 @@ fn aside(id: &str) -> std::io::Result<PathBuf> {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let to = old_dir().join(format!("{id}-{t}"));
     std::fs::rename(crate::plugin::user_dir().join(id), &to)?;
+    catalog::olds::note_id(&crate::config::dir(), id, &to.file_name().unwrap_or_default().to_string_lossy());
     Ok(to)
 }
 pub fn remove(id: &str) -> bool { !id.is_empty() && !id.contains(['/', '\\', ':']) && id != ".." && id != "." && aside(id).is_ok() && {
@@ -543,6 +585,30 @@ pub fn remove(id: &str) -> bool { !id.is_empty() && !id.contains(['/', '\\', ':'
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caches_are_bounded() {
+        let d = std::env::temp_dir().join(format!("deskglaze-thin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let day = |n: u64| std::time::SystemTime::now() - Duration::from_secs(n * 86400);
+        let put = |n: &str, old: u64| { std::fs::write(d.join(n), [0; 100]).unwrap(); std::fs::File::options().write(true).open(d.join(n)).unwrap().set_modified(day(old)).unwrap(); };
+        for (n, o) in [("a.lrc", 5), ("b.lrc", 9), ("c.lrc", 1), ("d.lrc", 7), ("主人的.txt", 99)] { put(n, o); }
+        let mine = |n: &str| n.ends_with(".lrc");
+        assert!(thin(&d, 400, mine).is_empty(), "没超就不动");
+        // 又用到的排到后面
+        touch(&d.join("b.lrc"));
+        assert_eq!(thin(&d, 399, mine), ["d.lrc", "a.lrc"]);
+        assert!(["b.lrc", "c.lrc", "主人的.txt"].iter().all(|n| d.join(n).is_file()));
+        // 旧版商店的图片：清单里没有的、已经搬过来的删掉，其余的不动
+        let (old, new) = (d.join("old"), d.join("new"));
+        for p in [&old, &new] { std::fs::create_dir_all(p).unwrap(); }
+        let pic = |c: &str| format!("{}.png", c.repeat(64));
+        for n in [pic("a"), pic("b"), pic("c"), INDEX.into(), "x.png".into()] { std::fs::write(old.join(n), "x").unwrap(); }
+        std::fs::write(new.join(pic("b")), "x").unwrap();
+        drop_old(&old, &new, &[&pic("b"), &pic("c")]);
+        assert_eq!([pic("a"), pic("b"), pic("c"), INDEX.into(), "x.png".into()].map(|n| old.join(n).is_file()), [false, false, true, true, true]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
     #[test]
     fn order_and_times() {
         let one = |id: &str| format!("[{id}]\nfile=plugin.ini|{}|1\n", "a".repeat(64));

@@ -2,7 +2,8 @@
 //! 只在主人点按钮时进行，不自动同步。地址、账号、密码存在单独的 webdav.ini，不进 config.ini，也就不会被打进备份；
 //! 密码由 Windows 加密，换一台电脑或换一个用户都解不开。
 use crate::config::{dir, Config};
-use crate::net::{is_https, send, Reply, Req};
+use crate::net::{is_https, Body, Reply, Req};
+use std::path::Path;
 use std::sync::Mutex;
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::*;
@@ -15,8 +16,7 @@ pub const PASS: &str = "#dav-pass";
 const FOLDER: &str = "DeskGlaze/";
 const FILE: &str = "deskglaze-backup.zip";
 const PART: &str = "deskglaze-backup.part";
-/// 备份内容最多 512 MB，另留一点给 zip 的目录
-const MAX: usize = 528 << 20;
+const MAX: usize = crate::backup::ZIP;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Account { pub url: String, pub user: String, pub pass: String }
@@ -93,13 +93,15 @@ fn b64(b: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     b.chunks(3).flat_map(|c| { let n = c.iter().fold(0u32, |n, x| n << 8 | *x as u32) << (8 * (3 - c.len())); (0..4).map(move |i| if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' }) }).collect()
 }
-fn call(a: &Account, method: &str, url: &str, body: Option<&[u8]>, more: &[(&str, &str)]) -> Result<Reply, String> {
+/// body 是要传上去的文件，to 是下载到哪里
+fn call(a: &Account, method: &str, url: &str, body: Option<&Path>, to: Option<&Path>, more: &[(&str, &str)]) -> Result<Reply, String> {
     let auth = format!("Basic {}", b64(format!("{}:{}", a.user.trim(), a.pass).as_bytes()));
     let mut h = vec![("Authorization", auth.as_str())];
     h.extend_from_slice(more);
     // 传得慢也等得起；不跟跳转，免得把密码带到别处
-    let secs = if body.is_some() || method == "GET" { 900 } else { 30 };
-    send(&Req { method, url, headers: &h, body, max: if method == "GET" { MAX } else { 1 << 20 }, connect_ms: 8000, secs, redirects: 0 }, &|_| false)
+    let secs = if body.is_some() || to.is_some() { 900 } else { 30 };
+    let r = Req { method, url, headers: &h, body: body.map(Body::File), max: if to.is_some() { MAX } else { 1 << 20 }, connect_ms: 8000, secs, redirects: 0 };
+    match to { Some(f) => crate::net::save(&r, f, &|_| false), None => crate::net::send(&r, &|_| false) }
 }
 fn good(r: &Reply) -> bool { (200..300).contains(&r.status) }
 fn why(r: &Reply) -> String {
@@ -110,26 +112,26 @@ fn why(r: &Reply) -> String {
         n => t!("dav.err.code", n),
     }
 }
-fn upload(a: &Account, z: &[u8]) -> Result<(), String> {
+fn upload(a: &Account, z: &Path) -> Result<(), String> {
     let at = folder(&a.url)?;
     // 已经有这个文件夹时返回 405；别的结果先不管，传不上去时再说原因
-    let r = call(a, "MKCOL", &at, None, &[])?;
+    let r = call(a, "MKCOL", &at, None, None, &[])?;
     if matches!(r.status, 401 | 403 | 404 | 409) { return Err(why(&r)); }
     let (part, file) = (format!("{at}{PART}"), format!("{at}{FILE}"));
     let kind = [("Content-Type", "application/zip")];
-    let r = call(a, "PUT", &part, Some(z), &kind)?;
+    let r = call(a, "PUT", &part, Some(z), None, &kind)?;
     if !good(&r) { return Err(why(&r)); }
-    if call(a, "MOVE", &part, None, &[("Destination", &file), ("Overwrite", "T")]).is_ok_and(|r| good(&r)) { return Ok(()); }
+    if call(a, "MOVE", &part, None, None, &[("Destination", &file), ("Overwrite", "T")]).is_ok_and(|r| good(&r)) { return Ok(()); }
     // 有的服务器不支持改名：直接传
-    let r = call(a, "PUT", &file, Some(z), &kind)?;
+    let r = call(a, "PUT", &file, Some(z), None, &kind)?;
     if !good(&r) { return Err(why(&r)); }
-    let _ = call(a, "DELETE", &part, None, &[]);
+    let _ = call(a, "DELETE", &part, None, None, &[]);
     Ok(())
 }
-fn download(a: &Account) -> Result<Vec<u8>, String> {
-    let r = call(a, "GET", &format!("{}{FILE}", folder(&a.url)?), None, &[])?;
+fn download(a: &Account, to: &Path) -> Result<(), String> {
+    let r = call(a, "GET", &format!("{}{FILE}", folder(&a.url)?), None, Some(to), &[])?;
     if r.status == 404 { return Err(t!("dav.err.none").into()); }
-    if good(&r) { Ok(r.body) } else { Err(why(&r)) }
+    if good(&r) { Ok(()) } else { Err(why(&r)) }
 }
 
 /// 占住：已经在传时返回 None，免得连点两次
@@ -144,8 +146,8 @@ pub fn begin(up: bool) -> Option<Account> {
 pub fn run(a: Account, up: Option<Config>) -> bool {
     let load = up.is_none();
     let r = match up {
-        Some(c) => crate::backup::bytes(c).and_then(|z| upload(&a, &z)).map(|_| t!("dav.saved").to_string()),
-        None => download(&a).and_then(|z| crate::backup::put_back(&z)).map(|_| t!("backup.loaded").to_string()),
+        Some(c) => crate::backup::packed(c, |z| upload(&a, z)).map(|_| t!("dav.saved").to_string()),
+        None => crate::backup::put_back(|to| download(&a, to)).map(|_| t!("backup.loaded").to_string()),
     };
     with(|s| s.busy = "");
     crate::backup::told(r.map_err(|e| t!("backup.err", e))) && load
@@ -225,19 +227,27 @@ mod tests {
     fn there_and_back() {
         // 大过一次发送的块，确认分块上传一个字节不差
         let z: Vec<u8> = (0..3_000_001u32).map(|i| (i * 7 >> 3) as u8).collect();
+        let (up, down) = ["up", "down"].map(|n| std::env::temp_dir().join(format!("deskglaze-dav-{n}-{}", std::process::id()))).into();
         for mv in [true, false] {
+            // 另一轮用小的：和请求头一起发出去
+            let z = if mv { &z[..] } else { &z[..500] };
+            std::fs::write(&up, z).unwrap();
             let (base, h) = server(mv, if mv { 5 } else { 7 });
             let a = Account { url: format!("{base}/dav"), user: "u".into(), pass: "p".into() };
-            assert_eq!(download(&a), Err(t!("dav.err.none").to_string()));
-            upload(&a, &z).unwrap();
-            assert!(download(&a).unwrap() == z);
+            let _ = std::fs::remove_file(&down);
+            assert_eq!(download(&a, &down), Err(t!("dav.err.none").to_string()));
+            assert!(!down.exists(), "出错的回答不能当成备份");
+            upload(&a, &up).unwrap();
+            download(&a, &down).unwrap();
+            assert!(std::fs::read(&down).unwrap() == z);
             let (files, log) = h.join().unwrap();
             // 临时文件不留下
             assert_eq!(files.keys().collect::<Vec<_>>(), ["/dav/DeskGlaze/deskglaze-backup.zip"], "{log:?}");
         }
         let (base, h) = server(true, 1);
         let bad = Account { url: format!("{base}/dav"), user: "u".into(), pass: "x".into() };
-        assert_eq!(upload(&bad, &z), Err(t!("dav.err.auth").to_string()));
+        assert_eq!(upload(&bad, &up), Err(t!("dav.err.auth").to_string()));
         h.join().unwrap();
+        for f in [up, down] { std::fs::remove_file(f).unwrap(); }
     }
 }

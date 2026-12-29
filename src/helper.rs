@@ -156,15 +156,23 @@ fn end(mut c: Child) {
     let _ = c.wait();
 }
 
+/// 一直读到子进程结束或内容不对
+fn read(o: &mut impl Read, on_list: impl FnOnce(Vec<Item>), on_icon: impl Fn(String, Option<Pixels>)) {
+    let Ok(v) = get_list(o) else { return };
+    on_list(v);
+    while let Ok((k, p)) = get_icon(o) { on_icon(k, p); }
+}
+
 impl Helper {
-    pub fn start(tile: bool, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static) -> std::io::Result<Helper> {
+    /// on_end：没启动起来或者管道断了，不会再有新的。关闭（drop）后也会来一次
+    pub fn start(tile: bool, on_list: impl FnOnce(Vec<Item>) + Send + 'static, on_icon: impl Fn(String, Option<Pixels>) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Helper> {
         let (tx, rx) = channel::<String>();
         let slot = Slot::default();
         let s = slot.clone();
         // 启动进程要几十毫秒，写管道也可能阻塞，都不能放在界面线程
         std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
             let c = std::env::current_exe().and_then(|e| Command::new(e).args(["--apps", if tile { "1" } else { "0" }]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn());
-            let mut c = match c { Ok(c) => c, Err(e) => return crate::config::log(&format!("应用列表进程启动失败: {e}")) };
+            let mut c = match c { Ok(c) => c, Err(e) => { crate::config::log(&format!("应用列表进程启动失败: {e}")); return on_end(); } };
             let (i, o) = (c.stdin.take(), c.stdout.take());
             {
                 let mut s = s.lock().unwrap();
@@ -172,12 +180,11 @@ impl Helper {
                 if s.0 { drop(s); return end(c); }
                 s.1 = Some(c);
             }
-            let (Some(mut i), Some(o)) = (i, o) else { return };
+            let (Some(mut i), Some(o)) = (i, o) else { return on_end() };
             let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
                 let mut o = BufReader::new(o);
-                let Ok(v) = get_list(&mut o) else { return };
-                on_list(v);
-                while let Ok((k, p)) = get_icon(&mut o) { on_icon(k, p); }
+                read(&mut o, on_list, on_icon);
+                on_end();
             });
             for t in rx { if writeln!(i, "{t}").is_err() { return; } }
         })?;
@@ -209,5 +216,11 @@ mod tests {
         assert!(get_icon(&mut r).unwrap().1.is_none());
         assert!(get_icon(&mut r).unwrap().1.is_none());
         assert!(get_icon(&mut r).is_err());
+        // 断在哪里都会读完返回，好通知界面别再等
+        for n in [0, 3, b.len() / 2, b.len()] {
+            let (list, icons) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            read(&mut &b[..n], |v| list.set(v.len()), |_, _| icons.set(icons.get() + 1));
+            assert!(if n == b.len() { (list.get(), icons.get()) == (2, 3) } else if n < 4 { list.get() == 0 } else { icons.get() < 3 }, "{n}");
+        }
     }
 }

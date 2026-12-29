@@ -6,7 +6,7 @@
 use crate::config::log;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{s, Interface, Result};
 use windows::Foundation::TypedEventHandler;
@@ -33,7 +33,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 struct Free<T>(T);
 unsafe impl<T> Send for Free<T> {}
 
-struct Core { dev: Free<ID3D11Device>, wake: isize, gen: usize, ui: isize }
+/// 叫醒取景线程的信号。开关、取景线程、系统的捕获回调各拿一份，最后一个用完才关掉
+struct Bell(isize);
+impl Bell {
+    fn new() -> Result<Bell> { Ok(Bell(unsafe { CreateEventW(None, false, true, None)? }.0 as isize)) }
+    fn ring(&self) { unsafe { let _ = SetEvent(self.at()); } }
+    fn at(&self) -> HANDLE { HANDLE(self.0 as _) }
+}
+impl Drop for Bell { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.at()); } } }
+
+struct Core { dev: Free<ID3D11Device>, wake: Arc<Bell>, gen: usize, ui: isize }
 /// 一块玻璃：窗口位置（屏幕物理像素）、窗口内的圆角矩形、模糊强度
 #[derive(Clone)]
 struct Slot { id: usize, x: i32, y: i32, w: i32, h: i32, shapes: Vec<([f32; 4], f32)>, blur: f32, scale: f32, chain: Free<IDXGISwapChain1>, on: bool, dirty: bool, epoch: u64, first_frame: FirstFrame }
@@ -93,7 +102,7 @@ pub fn set_power(v: f32) {
     SLOTS.lock().unwrap().iter_mut().for_each(|s| s.dirty = true);
     wake();
 }
-fn wake() { if let Some(c) = &*CORE.lock().unwrap() { unsafe { let _ = SetEvent(HANDLE(c.wake as _)); } } }
+fn wake() { if let Some(c) = &*CORE.lock().unwrap() { c.wake.ring(); } }
 
 /// 开关；返回是否成功
 pub fn set(want: bool, ui: HWND) -> bool {
@@ -102,7 +111,7 @@ pub fn set(want: bool, ui: HWND) -> bool {
         // 先清掉再叫醒，而且一直拿着锁：反过来的话线程可能抢先醒来，见还开着又睡下去，
         // 从此没人叫它，线程和显卡设备就一直留着。拿着锁它也来不及先关掉信号
         let mut c = CORE.lock().unwrap();
-        if let Some(c) = c.take() { unsafe { let _ = SetEvent(HANDLE(c.wake as _)); } }
+        if let Some(c) = c.take() { c.wake.ring(); }
         return true;
     }
     let make = || -> Result<Core> {
@@ -110,12 +119,12 @@ pub fn set(want: bool, ui: HWND) -> bool {
         unsafe {
             D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None)?;
             let dev = dev.ok_or_else(windows::core::Error::empty)?;
-            Ok(Core { dev: Free(dev), wake: CreateEventW(None, false, true, None)?.0 as isize, gen: NEXT.fetch_add(1, Relaxed), ui: ui.0 as isize })
+            Ok(Core { dev: Free(dev), wake: Arc::new(Bell::new()?), gen: NEXT.fetch_add(1, Relaxed), ui: ui.0 as isize })
         }
     };
     match make() {
         Ok(c) => {
-            let (dev, ev, gen) = (c.dev.clone(), c.wake, c.gen);
+            let (dev, bell, gen) = (c.dev.clone(), c.wake.clone(), c.gen);
             *CORE.lock().unwrap() = Some(c);
             let ok = std::thread::Builder::new().name("lens".into()).spawn(move || {
                 let dev = dev;
@@ -124,7 +133,7 @@ pub fn set(want: bool, ui: HWND) -> bool {
                 let alive = || CORE.lock().unwrap().as_ref().is_some_and(|c| c.gen == gen);
                 let gone = || unsafe { dev.0.GetDeviceRemovedReason() }.is_err();
                 let nap = |d: Duration| { let t = Instant::now(); while alive() && t.elapsed() < d { std::thread::sleep(Duration::from_millis(50)); } };
-                if let Err(e) = keep(|| run(&dev.0, ev, gen), alive, gone, nap) {
+                if let Err(e) = keep(&bell, || run(&dev.0, &bell, gen), alive, gone, nap) {
                     log(&format!("液态玻璃停止: {e}"));
                     let mut c = CORE.lock().unwrap();
                     if c.as_ref().is_some_and(|c| c.gen == gen) {
@@ -133,7 +142,6 @@ pub fn set(want: bool, ui: HWND) -> bool {
                     }
                 }
                 spared();
-                unsafe { let _ = CloseHandle(HANDLE(ev as _)); }
             }).is_ok();
             if !ok { *CORE.lock().unwrap() = None; }
             ok
@@ -146,11 +154,14 @@ pub fn set(want: bool, ui: HWND) -> bool {
 const AGAIN: [Duration; 6] = [Duration::from_millis(300), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8), Duration::from_secs(15)];
 /// 好好跑了这么久才又出错的，算新的一次，重新数
 const STEADY: Duration = Duration::from_secs(60);
-/// 一直取景，出错就过会儿再来。关掉了返回 Ok；显卡设备没了、试够次数还不行返回最后的错误
-fn keep(mut run: impl FnMut() -> Result<()>, alive: impl Fn() -> bool, gone: impl Fn() -> bool, mut nap: impl FnMut(Duration)) -> Result<()> {
+/// 一直取景，出错就过会儿再来。关掉了返回 Ok；显卡设备没了、试够次数还不行返回最后的错误。
+/// 每次都先摇一下铃：上一次出错前已经把信号用掉了，重来时还没开始捕获，桌面和玻璃都不动的话
+/// 再没有别的事会叫醒它，玻璃就一直不回来
+fn keep(bell: &Bell, mut run: impl FnMut() -> Result<()>, alive: impl Fn() -> bool, gone: impl Fn() -> bool, mut nap: impl FnMut(Duration)) -> Result<()> {
     let mut n = 0;
     loop {
         let t = Instant::now();
+        bell.ring();
         let Err(e) = run() else { return Ok(()) };
         if !alive() { return Ok(()); }
         if t.elapsed() > STEADY { n = 0; }
@@ -324,9 +335,12 @@ struct Consts { rect: [f32; 4], off: [f32; 2], tex: [f32; 2], rad: f32, band: f3
 /// 比较画面是否变化用的层级：每格代表 16×16 像素
 const CELL: u32 = 4;
 
-struct Screen { tex: ID3D11Texture2D, srv: ID3D11ShaderResourceView, small: ID3D11Texture2D, w: u32, h: u32, last: Vec<u8>, pitch: usize }
+struct Screen { tex: ID3D11Texture2D, srv: ID3D11ShaderResourceView, small: ID3D11Texture2D, w: u32, h: u32, last: Vec<u8>, diff: Vec<bool>, pitch: usize }
 struct Cap { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession, size: SizeInt32 }
 impl Drop for Cap { fn drop(&mut self) { let _ = self.session.Close(); let _ = self.pool.Close(); } }
+/// 取到的一帧，用完就还给捕获池，中途出错也还。从它取出的纹理要先放手
+struct Frame(Direct3D11CaptureFrame);
+impl Drop for Frame { fn drop(&mut self) { let _ = self.0.Close(); } }
 
 fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<Vec<u8>> {
     let (mut b, mut err) = (None, None);
@@ -336,6 +350,27 @@ fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Result<
         r?;
         let b = b.ok_or_else(windows::core::Error::empty)?;
         Ok(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec())
+    }
+}
+
+/// 编译好的着色器（顶点、像素）。取景出错重来、关了再开都接着用
+fn code() -> Result<&'static [Vec<u8>; 2]> {
+    static CODE: std::sync::OnceLock<[Vec<u8>; 2]> = std::sync::OnceLock::new();
+    if let Some(c) = CODE.get() { return Ok(c); }
+    let c = [compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?];
+    Ok(CODE.get_or_init(|| c))
+}
+
+/// 新的缩略图（每行 cw 格，行距 pitch 字节）和留着的比，哪些格子变了写进 diff，再换成新的。
+/// 两块内存都一直用同一份：屏幕在动时每秒要比上百次
+fn compare(last: &mut Vec<u8>, diff: &mut Vec<bool>, now: &[u8], pitch: usize, cw: usize, ch: usize) {
+    let first = last.len() != cw * ch * 4;
+    last.resize(cw * ch * 4, 0);
+    diff.clear();
+    for (old, new) in last.chunks_exact_mut(cw * 4).zip(now.chunks(pitch)) {
+        let new = &new[..cw * 4];
+        diff.extend(old.chunks_exact(4).zip(new.chunks_exact(4)).map(|(a, b)| first || a[..3] != b[..3]));
+        old.copy_from_slice(new);
     }
 }
 
@@ -350,11 +385,11 @@ impl Screen {
             let tex = tex.ok_or_else(none)?;
             dev.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
             dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: (w >> CELL).max(1), Height: (h >> CELL).max(1), MipLevels: 1, Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0, ..d }, None, Some(&mut small))?;
-            Ok(Screen { tex, srv: srv.ok_or_else(none)?, small: small.ok_or_else(none)?, w, h, last: vec![], pitch: 0 })
+            Ok(Screen { tex, srv: srv.ok_or_else(none)?, small: small.ok_or_else(none)?, w, h, last: vec![], diff: vec![], pitch: 0 })
         }
     }
     /// 换上新画面（取 src 里从 (x, y) 起、和自己一样大的一块）；返回缩略图里每一格是否变化
-    fn load(&mut self, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, (x, y): (u32, u32)) -> Result<Vec<bool>> {
+    fn load(&mut self, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, (x, y): (u32, u32)) -> Result<&[bool]> {
         unsafe {
             ctx.CopySubresourceRegion(&self.tex, 0, 0, 0, 0, src, 0, Some(&D3D11_BOX { left: x, top: y, front: 0, right: x + self.w, bottom: y + self.h, back: 1 }));
             ctx.GenerateMips(&self.srv);
@@ -362,13 +397,12 @@ impl Screen {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(&self.small, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
             let (cw, ch) = ((self.w >> CELL).max(1) as usize, (self.h >> CELL).max(1) as usize);
-            let mut now = Vec::with_capacity(cw * ch * 4);
-            for y in 0..ch { now.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), cw * 4)); }
+            // 最后一行后面不一定有补齐的空位
+            let pitch = m.RowPitch as usize;
+            compare(&mut self.last, &mut self.diff, std::slice::from_raw_parts(m.pData as *const u8, pitch * (ch - 1) + cw * 4), pitch, cw, ch);
             ctx.Unmap(&self.small, 0);
-            let first = self.last.len() != now.len();
-            let diff = (0..cw * ch).map(|i| first || self.last[i * 4..i * 4 + 3] != now[i * 4..i * 4 + 3]).collect();
-            (self.last, self.pitch) = (now, cw);
-            Ok(diff)
+            self.pitch = cw;
+            Ok(&self.diff)
         }
     }
 }
@@ -406,21 +440,28 @@ fn area_of(m: isize) -> RECT {
     i.rcMonitor
 }
 
-fn capture(winrt: &IDirect3DDevice, ev: isize, mon: isize) -> Result<Cap> {
+fn capture(winrt: &IDirect3DDevice, bell: &Arc<Bell>, mon: isize) -> Result<Cap> {
     let f = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let item: GraphicsCaptureItem = unsafe { f.CreateForMonitor(HMONITOR(mon as _))? };
     let size = item.Size()?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
-    pool.FrameArrived(&TypedEventHandler::new(move |_, _| { unsafe { let _ = SetEvent(HANDLE(ev as _)); } Ok(()) }))?;
+    let bell = bell.clone();
+    pool.FrameArrived(&TypedEventHandler::new(move |_, _| { bell.ring(); Ok(()) }))?;
     let session = pool.CreateCaptureSession(&item)?;
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    session.SetIsBorderRequired(false)?;
-    session.StartCapture()?;
-    Ok(Cap { pool, session, size })
+    // 先交给 Cap：后面哪一步出错都会关掉
+    let c = Cap { pool, session, size };
+    let _ = c.session.SetIsCursorCaptureEnabled(false);
+    c.session.SetIsBorderRequired(false)?;
+    c.session.StartCapture()?;
+    Ok(c)
 }
 
 /// 取景器：取屏幕上一块的画面，不含 KIN 里的窗口。每次约等一个显示帧
-struct Finder { host: HWND, mag: HWND, kin: Vec<isize>, size: (i32, i32) }
+struct Finder { host: HWND, mag: HWND, kin: Vec<isize>, size: (i32, i32), _lib: Mag }
+/// 放大镜接口开着；窗口都关了以后才能收
+struct Mag;
+impl Mag { fn new() -> Result<Mag> { unsafe { MagInitialize().ok()?; } Ok(Mag) } }
+impl Drop for Mag { fn drop(&mut self) { unsafe { let _ = MagUninitialize(); } } }
 thread_local! { static VIEW: std::cell::RefCell<(i32, i32, Vec<u8>)> = const { std::cell::RefCell::new((0, 0, vec![])) }; }
 unsafe extern "system" fn view(_: HWND, src: *mut core::ffi::c_void, s: MAGIMAGEHEADER, _: *mut core::ffi::c_void, _: MAGIMAGEHEADER, _: RECT, _: RECT, _: windows::Win32::Graphics::Gdi::HRGN) -> windows::core::BOOL {
     if src.is_null() || s.stride < s.width * 4 { return false.into(); }
@@ -436,11 +477,11 @@ impl Finder {
     fn new() -> Result<Finder> {
         unsafe {
             let hi: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.into();
-            MagInitialize().ok()?;
+            let lib = Mag::new()?;
             // 从不显示的窗口，只用来承载放大镜控件
-            let mut f = Finder { host: HWND::default(), mag: HWND::default(), kin: vec![0], size: (8, 8) };
             let host = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, crate::GLASS_CLASS, None, WS_POPUP, 0, 0, 8, 8, None, None, Some(hi), None)?;
-            f.host = crate::zorder::park_new(host)?;
+            let host = crate::zorder::park_new(host)?;
+            let mut f = Finder { host, mag: HWND::default(), kin: vec![0], size: (8, 8), _lib: lib };
             f.mag = CreateWindowExW(Default::default(), WC_MAGNIFIERW, None, WS_CHILD | WS_VISIBLE, 0, 0, 8, 8, Some(host), None, Some(hi), None)?;
             #[allow(deprecated)]
             MagSetImageScalingCallback(f.mag, Some(view)).ok()?;
@@ -483,10 +524,7 @@ impl Finder {
         }
     }
 }
-impl Drop for Finder { fn drop(&mut self) { unsafe {
-    if !self.host.0.is_null() { let _ = DestroyWindow(self.host); }
-    let _ = MagUninitialize();
-} } }
+impl Drop for Finder { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.host); } } }
 
 /// 一块玻璃上次取到的景。后面一直没有真的变化（只是我们自己在动，比如音乐条）就逐渐放慢取景
 struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool, epoch: u64 }
@@ -522,23 +560,25 @@ fn reach(q: &Slot, b: &RECT) -> RECT {
 }
 fn within(a: &RECT, b: &RECT) -> bool { a.left >= b.left && a.top >= b.top && a.right <= b.right && a.bottom <= b.bottom }
 
-fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
+fn run(dev: &ID3D11Device, bell: &Arc<Bell>, gen: usize) -> Result<()> {
     let none = windows::core::Error::empty;
     let alive = || CORE.lock().unwrap().as_ref().is_some_and(|c| c.gen == gen);
     unsafe {
         let ctx = dev.GetImmediateContext()?;
         let winrt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dev.cast::<IDXGIDevice>()?)?.cast()?;
-        let (v, p) = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?);
-        let (mut vs, mut ps, mut sm, mut cb) = (None, None, None, None);
-        dev.CreateVertexShader(&v, None, Some(&mut vs))?;
-        dev.CreatePixelShader(&p, None, Some(&mut ps))?;
+        let [v, p] = code()?;
+        let (mut vs, mut ps, mut sm, mut cb, mut rs) = (None, None, None, None, None);
+        dev.CreateVertexShader(v, None, Some(&mut vs))?;
+        dev.CreatePixelShader(p, None, Some(&mut ps))?;
         dev.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sm))?;
         dev.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: size_of::<Consts>() as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut cb))?;
+        dev.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, ScissorEnable: true.into(), DepthClipEnable: true.into(), ..Default::default() }, Some(&mut rs))?;
         let cb = cb.ok_or_else(none)?;
         ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx.VSSetShader(vs.as_ref(), None);
         ctx.PSSetShader(ps.as_ref(), None);
         ctx.PSSetSamplers(0, Some(&[sm]));
+        ctx.RSSetState(rs.as_ref());
         ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
 
         let mut eyes: HashMap<isize, Eye> = HashMap::new();
@@ -548,6 +588,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
         // 正在怀疑取坏了的玻璃：从何时开始
         let mut doubt: HashMap<usize, Instant> = HashMap::new();
         let (mut idle, mut drawn) = (Instant::now(), Instant::now() - Duration::from_secs(1));
+        let mut resting = true;
         let mut retry_first_frame = false;
         // 连续多帧的变化都没碰到玻璃（别处在放视频、打字）时，整屏对比放慢到每秒 20 次；
         // 对比的是「上次看的那一帧」和最新一帧，放慢不会漏掉变化，一碰到玻璃就回到全速
@@ -555,7 +596,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
         let (mut calm, mut loaded, mut held) = (0u32, Instant::now(), false);
         loop {
             // 有推迟的取景就按时醒来；取景器是窗口，消息要及时处理，否则会拖住系统广播
-            let nap = seen.values().filter(|s| s.due).map(|s| s.wait.saturating_sub(s.at.elapsed()).as_millis() as u32 + 1).min().unwrap_or(if eyes.is_empty() { INFINITE } else { 1000 });
+            let nap = seen.values().filter(|s| s.due).map(|s| s.wait.saturating_sub(s.at.elapsed()).as_millis() as u32 + 1).min().unwrap_or(if resting { INFINITE } else { 1000 });
             let nap = if doubt.is_empty() { nap } else { nap.min(16) };
             // 首次取景失败时还没有 Seen 来安排重试。静止桌面可能一直没有新帧。
             let nap = if retry_first_frame { nap.min(120) } else { nap };
@@ -563,7 +604,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
             // 有一帧留着没看：到点醒来看
             let nap = if held { nap.min(LAZY.saturating_sub(loaded.elapsed()).as_millis() as u32 + 1) } else { nap };
             held = false;
-            MsgWaitForMultipleObjects(Some(&[HANDLE(ev as _)]), false, nap, QS_ALLINPUT);
+            MsgWaitForMultipleObjects(Some(&[bell.at()]), false, nap, QS_ALLINPUT);
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
             spared();
@@ -582,15 +623,18 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 out
             };
             if live.is_empty() {
-                // 两秒后释放捕获和大图。取景器缩小留在底部，免得下一次显示桌面又要插入新窗口。
-                if idle.elapsed() > Duration::from_secs(2) {
-                    eyes.clear();
-                    seen.clear();
+                // 只收一次。取景器缩小留在底部，免得下一次显示桌面又要插入新窗口。
+                if idle.elapsed() > Duration::from_secs(2) && !resting {
+                    (eyes, seen) = Default::default();
                     if let Some(f) = &mut find { f.idle()?; }
+                    ctx.Flush();
+                    crate::gfx::relax(dev);
+                    resting = true;
                 }
                 continue;
             }
             idle = Instant::now();
+            resting = false;
 
             // 只看有玻璃的屏
             let at: Vec<isize> = live.iter().map(eye_of).collect();
@@ -604,7 +648,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     let mut t = None;
                     dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: w as u32, Height: h as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() }, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as _, SysMemPitch: w as u32 * 4, SysMemSlicePitch: 0 }), Some(&mut t))?;
                     let mut sc = Screen::new(dev, w as u32, h as u32)?;
-                    e.diff = sc.load(&ctx, &t.ok_or_else(none)?, (0, 0))?;
+                    e.diff = sc.load(&ctx, &t.ok_or_else(none)?, (0, 0))?.to_vec();
                     e.pitch = sc.pitch;
                     e.screen = Some(sc);
                 }
@@ -613,24 +657,28 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
             let mut took = false;
             let quiet = hushed();
             for (m, e) in eyes.iter_mut().filter(|_| !fake) {
-                if e.cap.is_none() { e.cap = Some(capture(&winrt, ev, *m)?); }
+                if e.cap.is_none() { e.cap = Some(capture(&winrt, bell, *m)?); }
                 let c = e.cap.as_mut().unwrap();
                 if e.ready && (quiet || calm >= 10 && loaded.elapsed() < LAZY) { held = true; continue; }
                 // 只要最新的一帧
                 let mut newest = None;
-                while let Ok(f) = c.pool.TryGetNextFrame() { newest = Some(f); SEEN.fetch_add(1, Relaxed); }
+                while let Ok(f) = c.pool.TryGetNextFrame() { newest = Some(Frame(f)); SEEN.fetch_add(1, Relaxed); }
                 if let Some(f) = newest {
-                    let n = f.ContentSize()?;
-                    let src: ID3D11Texture2D = f.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
+                    let n = f.0.ContentSize()?;
+                    // 写在 f 后面，离开时先放手纹理再还这一帧
+                    let src: ID3D11Texture2D = f.0.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
                     if (n.Width, n.Height) != (c.size.Width, c.size.Height) && n.Width > 0 && n.Height > 0 {
                         c.size = n;
                         (e.ready, e.parts) = (false, HashMap::new());
-                        let _ = f.Close();
+                        drop(src);
+                        drop(f);
                         c.pool.Recreate(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, n)?;
                         continue;
                     }
                     let (cw, ch) = ((n.Width >> CELL).max(1), (n.Height >> CELL).max(1));
-                    (e.diff, e.pitch, e.ready) = (vec![false; (cw * ch) as usize], cw as usize, true);
+                    e.diff.clear();
+                    e.diff.resize((cw * ch) as usize, false);
+                    (e.pitch, e.ready) = (cw as usize, true);
                     let mine = || live.iter().zip(&at).filter(|x| x.1 == m).map(|x| x.0);
                     e.parts.retain(|k, _| mine().any(|q| q.id == *k));
                     for q in mine() {
@@ -643,7 +691,6 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                         let pw = (v[2] - v[0]) as usize;
                         for (i, _) in d.iter().enumerate().filter(|x| *x.1) { e.diff[(v[1] as usize + i / pw) * cw as usize + v[0] as usize + i % pw] = true; }
                     }
-                    let _ = f.Close();
                     (loaded, took) = (Instant::now(), true);
                 }
             }
@@ -737,9 +784,6 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 ctx.ClearRenderTargetView(&rtv, &[0.0; 4]);
                 ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
                 ctx.PSSetShaderResources(0, Some(&[Some(back.srv.clone())]));
-                let mut rs = None;
-                dev.CreateRasterizerState(&D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, ScissorEnable: true.into(), DepthClipEnable: true.into(), ..Default::default() }, Some(&mut rs))?;
-                ctx.RSSetState(rs.as_ref());
                 ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: size.0 as f32, Height: size.1 as f32, MaxDepth: 1.0, ..Default::default() }]));
                 for (r, rad) in &q.shapes {
                     if r[2] <= 1.0 || r[3] <= 1.0 { continue; }
@@ -877,7 +921,7 @@ mod tests {
         let bad = || Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070032u32 as i32)));
         let go = |fails: usize, live: usize, gone: bool| {
             let (runs, naps) = (std::cell::Cell::new(0), std::cell::RefCell::new(vec![]));
-            let r = keep(|| { runs.set(runs.get() + 1); if runs.get() > fails { Ok(()) } else { bad() } }, || naps.borrow().len() < live, || gone, |d| naps.borrow_mut().push(d));
+            let r = keep(&Bell::new().unwrap(), || { runs.set(runs.get() + 1); if runs.get() > fails { Ok(()) } else { bad() } }, || naps.borrow().len() < live, || gone, |d| naps.borrow_mut().push(d));
             (r.is_ok(), runs.get(), naps.into_inner())
         };
         // 临时出错：等一会儿再试就好了
@@ -888,6 +932,47 @@ mod tests {
         assert_eq!(go(99, 1, false), (true, 1, AGAIN[..1].to_vec()));
         // 显卡设备没了，再试也没用
         assert_eq!(go(99, 99, true), (false, 1, vec![]));
+    }
+    /// 出错前信号已经用掉，重来时没有别的事叫醒它，也要能马上再看一次
+    #[test]
+    fn wakes_up_after_a_retry() {
+        let bell = Bell::new().unwrap();
+        let rung = || unsafe { WaitForSingleObject(bell.at(), 0) } == WAIT_OBJECT_0;
+        let mut heard = vec![];
+        let r = keep(&bell, || {
+            heard.push((rung(), rung()));
+            if heard.len() < 3 { Err(windows::core::Error::from_hresult(E_FAIL)) } else { Ok(()) }
+        }, || true, || false, |_| {});
+        assert!(r.is_ok());
+        assert_eq!(heard, [(true, false); 3], "每次重来都恰好响一次");
+    }
+    /// 开关先放手、系统的回调还拿着时，信号不能关；都放手了才关
+    #[test]
+    fn bell_outlives_the_switch() {
+        let bell = Arc::new(Bell::new().unwrap());
+        let (late, weak) = (bell.clone(), Arc::downgrade(&bell));
+        drop(bell);
+        late.ring();
+        assert_eq!(unsafe { WaitForSingleObject(late.at(), 0) }, WAIT_OBJECT_0);
+        drop(late);
+        assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn shaders_compile_once() {
+        let (a, b) = (code().unwrap(), code().unwrap());
+        assert!(std::ptr::eq(a, b) && a.iter().all(|c| !c.is_empty()));
+    }
+    #[test]
+    fn compares_in_place() {
+        // 2×2 格，每行后面多 4 个补齐的字节，最后一行没有
+        let make = |v: [u8; 4], pad: u8| -> Vec<u8> { [&[v[0], 0, 0, 255, v[1], 0, 0, 255][..], &[pad; 4], &[v[2], 0, 0, 255, v[3], 0, 0, 255]].concat() };
+        let (mut last, mut diff) = (vec![], vec![]);
+        let mut go = |v, pad| { compare(&mut last, &mut diff, &make(v, pad), 12, 2, 2); (diff.clone(), last.as_ptr()) };
+        let (d, at) = go([1, 2, 3, 4], 0);
+        assert_eq!(d, [true; 4], "第一次整片都算变了");
+        assert_eq!(go([1, 2, 3, 4], 9), (vec![false; 4], at), "补齐的字节不算");
+        assert_eq!(go([1, 7, 3, 8], 0), (vec![false, true, false, true], at));
+        assert_eq!(go([1, 7, 3, 8], 0), (vec![false; 4], at), "要和上一次比，不是和第一次比");
     }
     #[test]
     fn keeps_up_with_the_screen() {

@@ -525,13 +525,13 @@ pub fn run() {
                 with(|a| say(format!("离开后 收起={:.2} 感应条显示={}", a.bar.hide, a.bar.sensor.shown.get())));
             }
             // 插件的图层都在哪、多大
-            "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, l.surf.w, l.surf.h, l.surf.shown.get())).collect::<Vec<_>>()))),
+            "layers" => with(|a| say(format!("图层 {:?}", a.layers.iter().map(|l| (l.name.clone(), l.at, (l.surf.x, l.surf.y), l.surf.w, l.surf.h, l.surf.scale, l.surf.shown.get())).collect::<Vec<_>>()))),
             // 拖桌面小组件：laydrag:插件/横,竖（逻辑像素）；laypick:插件,插件 选中；layalign:方式 对齐
             "laydrag" => {
                 let (id, d) = v.split_once('/').unwrap_or((v, "0,0"));
                 let (dx, dy) = d.split_once(',').map(|(x, y)| (x.parse().unwrap_or(0.0f32), y.parse().unwrap_or(0.0f32))).unwrap_or_default();
                 let mut at = None;
-                with(|a| at = a.layers.iter().find(|l| l.plug == id).map(|l| (l.surf.hwnd.0 as isize, l.surf.x + l.surf.w / 2, l.surf.y + l.surf.h / 2, a.scale)));
+                with(|a| at = a.layers.iter().find(|l| l.plug == id).map(|l| (l.surf.hwnd.0 as isize, l.surf.x + l.surf.w / 2, l.surf.y + l.surf.h / 2, l.surf.scale)));
                 let Some((h, x, y, k)) = at else { say(format!("没有图层 {id}")); continue };
                 for i in 0..=14 {
                     let t = (i as f32 / 12.0).min(1.0) * k;
@@ -1985,6 +1985,21 @@ pub fn run() {
                 with(|a| if let Some(p) = &mut a.prefs { p.grab.0 -= n[1]; p.grab.1 -= n[2]; });
                 emit(Ev::Move(h, x, y)); emit(Ev::Up(h, 0, x, y)); pump(100);
                 say(format!("拖 {v}: {was} → {}", state()));
+            }
+            // 鼠标移到应用面板的应用、搜索框、空白处和右键菜单上，看光标是不是小手
+            "hand" => {
+                with(|a| a.command(":apps:3", "")); pump(2500);
+                let see = |n: &str, f: &dyn Fn(&popup::Act) -> bool, sub: bool| {
+                    let mut q = None;
+                    with(|a| if let Some(p) = if sub { a.sub.as_ref() } else { a.pop.as_ref() } { q = p.hits.iter().rev().find(|x| f(&x.1)).map(|x| (p.surf.hwnd.0 as isize, ((x.0.x + x.0.w / 2.0) * a.scale) as i32, ((x.0.y + x.0.h / 2.0) * a.scale) as i32)); });
+                    let Some((h, x, y)) = q else { return say(format!("{n}: 没找到")) };
+                    emit(Ev::Move(h, x, y)); pump(150);
+                    say(format!("{n}: 小手 {}", settings::cursor(h) == windows::Win32::UI::WindowsAndMessaging::IDC_HAND));
+                    if n == "应用" { emit(Ev::Down(h, 1, x, y)); emit(Ev::Up(h, 1, x, y)); pump(400); }
+                };
+                see("搜索框", &|a| matches!(a, popup::Act::AppsFocus), false);
+                see("应用", &|a| matches!(a, popup::Act::App(_)), false);
+                see("右键菜单", &|_| true, true);
             }
             // 点开设置窗口里的第一个下拉菜单，看它出现在哪
             "setdrop" => {

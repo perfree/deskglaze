@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
+use crate::live::{Fed, Feed};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
@@ -67,6 +68,11 @@ const PEER_PUT: usize = 16 << 10;
 const PEERS: usize = 16;
 /// 插件互相跟着动时，多久通知一次位置
 const PEER_GAP: Duration = Duration::from_millis(16);
+/// 主程序发来还没处理的消息最多攒多少；满了先不读，由主程序那头攒着、合并
+const LINES: usize = 256;
+const BYTES: usize = 4 << 20;
+/// 存的数据变了以后多久写盘：连着改的合成一次
+const SAVE: Duration = Duration::from_millis(500);
 const KEYS: [&str; 6] = ["bar", "sub", "menu", "ui", "island", "control"];
 const UI: usize = 3;
 
@@ -474,7 +480,7 @@ fn fetch(r: &FetchReq) -> Answer {
     let pairs: Vec<(&str, &str)> = r.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let body = if r.method == "HEAD" { None } else { r.body.as_deref().map(str::as_bytes) };
     // 跳转后只能是 https：否则本机的服务可以把请求转到内网的 http 地址
-    let rep = crate::net::send(&crate::net::Req { method: &r.method, url: &r.url, headers: &pairs, body, max: NET as usize, connect_ms: 5000, secs: 15, redirects: 5 }, &|u| crate::net::is_https(u) && url_ok(u))
+    let rep = crate::net::send(&crate::net::Req { method: &r.method, url: &r.url, headers: &pairs, body: body.map(crate::net::Body::Bytes), max: NET as usize, connect_ms: 5000, secs: 15, redirects: 5 }, &|u| crate::net::is_https(u) && url_ok(u))
         .map_err(|e| if e == "返回内容过大" { tr("返回的内容超过 1 MB", "Response is larger than 1 MB") } else { e })?;
     Ok((rep.status, if r.method == "HEAD" { String::new() } else { String::from_utf8_lossy(&rep.body).into_owned() }))
 }
@@ -514,7 +520,7 @@ unsafe impl Allocator for Capped {
 
 struct Timer { id: u32, at: Instant, every: Option<Duration> }
 #[derive(Clone, Debug, PartialEq)]
-struct PeerLayer { name: String, x: f32, y: f32, w: f32, h: f32, hit: bool }
+struct PeerLayer { name: String, x: f32, y: f32, w: f32, h: f32, hit: bool, /** 在哪块屏，空的是主位 */ screen: String }
 type PeerMap = Rc<RefCell<HashMap<String, Vec<PeerLayer>>>>;
 type DirtyPeers = Rc<RefCell<Vec<String>>>;
 
@@ -525,7 +531,7 @@ fn peers_json(map: &HashMap<String, Vec<PeerLayer>>, self_id: &str, filter_id: &
     for pid in keys {
         if let Some(list) = map.get(pid) {
             for l in list.iter().filter(|l| l.w >= 1.0 && l.h >= 1.0) {
-                items.push(format!("{{\"id\":{},\"name\":{},\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"hit\":{}}}", quote(pid), quote(&l.name), l.x, l.y, l.w, l.h, l.hit));
+                items.push(format!("{{\"id\":{},\"name\":{},\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"hit\":{},\"screen\":{}}}", quote(pid), quote(&l.name), l.x, l.y, l.w, l.h, l.hit, quote(&l.screen)));
             }
         }
     }
@@ -540,7 +546,8 @@ struct Shared {
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
     says: Vec<String>, sets: Vec<(String, String)>, hints: Vec<(String, String)>, peers: Vec<(String, String)>,
     peer_layers: PeerMap, peers_dirty: DirtyPeers, want_peers: bool,
-    store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
+    /// 等着写盘的数据和最晚什么时候写；磁盘上现在那份的摘要
+    store: Option<String>, save_at: Option<Instant>, saved: Option<u64>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
     lost: Vec<String>,
 }
@@ -548,12 +555,28 @@ impl Shared {
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
     /// 这一轮说得太多时不收，返回收没收下
     fn say(&mut self, t: &str, rest: &str) -> bool { let ok = self.says.len() < SAYS; if ok { self.says.push(format!("{{\"t\":\"{t}\",\"id\":{}{rest}}}", quote(&self.id))); } ok }
+    /// 把存的数据写下去。和磁盘上的一样就不写；last 是插件正在退出，这时数据文件已被删掉（卸载了）就不再写回来
+    fn save(&mut self, last: bool) {
+        self.save_at = None;
+        let Some(t) = self.store.take() else { return };
+        let (tmp, dst, sum) = (self.data.join("storage.tmp"), self.data.join("storage.json"), digest(&t));
+        let there = std::fs::metadata(&dst).ok().map(|m| m.len());
+        if self.saved == Some(sum) && there == Some(t.len() as u64) || last && self.saved.is_some() && there.is_none() { return; }
+        match std::fs::create_dir_all(&self.data).and_then(|_| std::fs::write(&tmp, t)).and_then(|_| std::fs::rename(&tmp, &dst)) {
+            Ok(()) => self.saved = Some(sum),
+            Err(e) => self.fail(&format!("storage: {e}")),
+        }
+    }
     fn fail(&mut self, s: &str) { self.say("error", &format!(",\"text\":{}", quote(&cut(s, 500)))); }
 }
 type Share = Rc<RefCell<Shared>>;
+fn digest(s: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::hash::DefaultHasher::new(); s.hash(&mut h); h.finish() }
 
 /// 先放函数再放运行时：字段按顺序释放，运行时必须最后走
 struct Plug { event: Persistent<Function<'static>>, fire: Persistent<Function<'static>>, done: Persistent<Function<'static>>, ctx: Context, rt: Runtime, s: Share, end: Rc<Cell<Instant>>, hit: Rc<Cell<bool>>, /** 内存用满过 */ full: Rc<Cell<bool>>, strikes: u8, /** 上一轮没跑完的 Promise */ again: bool, gen: u32 }
+
+/// 停用、重新载入、超时停掉、子进程退出都会走到这里：没写完的数据写下去
+impl Drop for Plug { fn drop(&mut self) { if let Ok(mut s) = self.s.try_borrow_mut() { s.save(true); } } }
 
 fn no_room() -> String { tr("内存超过 32 MB，已中断", "Stopped: out of memory (32 MB limit)") }
 /// 出错的内容和位置：「TypeError: … at f (main.js:3:5)」
@@ -644,7 +667,7 @@ impl Plug {
         let (ok, code, text) = match r { Ok((n, t)) => (true, n, t), Err(e) => (false, 0, e) };
         self.turn(|c, p| p.done.clone().restore(c)?.call((call, ok, code, text)));
     }
-    fn due(&self) -> Option<Instant> { if self.again { return Some(Instant::now()); } self.s.borrow().timers.iter().map(|t| t.at).min() }
+    fn due(&self) -> Option<Instant> { if self.again { return Some(Instant::now()); } let s = self.s.borrow(); s.timers.iter().map(|t| t.at).chain(s.save_at).min() }
     fn tick(&mut self) {
         if std::mem::take(&mut self.again) { self.turn(|_, _| Ok(())); }
         let now = Instant::now();
@@ -686,11 +709,7 @@ impl Plug {
     /// 一轮结束：存数据，变了的内容合成一条发出去
     fn flush(&self, out: &mut Vec<String>) {
         let mut s = self.s.borrow_mut();
-        if let Some(t) = s.store.take() {
-            let (tmp, dst) = (s.data.join("storage.tmp"), s.data.join("storage.json"));
-            let r = std::fs::create_dir_all(&s.data).and_then(|_| std::fs::write(&tmp, t)).and_then(|_| std::fs::rename(&tmp, &dst));
-            if let Err(e) = r { s.fail(&format!("storage: {e}")); }
-        }
+        if s.save_at.is_some_and(|t| t <= Instant::now()) { s.save(false); }
         let mut o = String::new();
         for (k, v) in std::mem::take(&mut s.now) {
             if s.last[k].as_ref() == Some(&v) { continue; }
@@ -764,6 +783,8 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
                 let num = |s: Option<&str>, lo: f32, hi: f32| s.and_then(|t| t.parse::<f32>().ok()).filter(|n| n.is_finite()).map(|n| n.clamp(lo, hi));
                 let (nx, ny, nw, nh) = (num(it.next(), -20000.0, 20000.0), num(it.next(), -20000.0, 20000.0), num(it.next(), 0.0, 20000.0), num(it.next(), 0.0, 20000.0));
                 let nhit = it.next().and_then(|t| match t { "1" => Some(true), "0" => Some(false), _ => None });
+                // 前面带个 @ 才是写了
+                let on = it.next().and_then(|t| t.strip_prefix('@')).map(|t| cut(t, 40));
                 let list = map.entry(q.id.clone()).or_default();
                 if let Some(item) = list.iter_mut().find(|l| l.name == short) {
                     let prev = item.clone();
@@ -772,9 +793,10 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
                     if let Some(w) = nw { item.w = w; }
                     if let Some(h) = nh { item.h = h; }
                     if let Some(hit) = nhit { item.hit = hit; }
+                    if let Some(on) = on { item.screen = on; }
                     moved = *item != prev;
                 } else if list.len() < 16 {
-                    list.push(PeerLayer { name: short, x: nx.unwrap_or(0.0), y: ny.unwrap_or(0.0), w: nw.unwrap_or(0.0), h: nh.unwrap_or(0.0), hit: nhit.unwrap_or(true) });
+                    list.push(PeerLayer { name: short, x: nx.unwrap_or(0.0), y: ny.unwrap_or(0.0), w: nw.unwrap_or(0.0), h: nh.unwrap_or(0.0), hit: nhit.unwrap_or(true), screen: on.unwrap_or_default() });
                     moved = true;
                 }
             }
@@ -787,12 +809,13 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         Ok(())
     })?)?;
     let q = s.clone();
-    o.set("poke", Function::new(c.clone(), move |c: Ctx<'js>, id: f64, x: f64, y: f64| -> rquickjs::Result<()> {
+    o.set("poke", Function::new(c.clone(), move |c: Ctx<'js>, id: f64, x: f64, y: f64, on: String| -> rquickjs::Result<()> {
         let mut q = q.borrow_mut();
         if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
         if !(id >= 1.0 && id <= u32::MAX as f64) { return Ok(()); }
         let n = |v: f64| if v.is_finite() { format!("{:.1}", v.clamp(-1000.0, 1000.0)) } else { "null".into() };
-        q.say("poke", &format!(",\"n\":{},\"x\":{},\"y\":{}", id as u32, n(x), n(y)));
+        let on = if on.is_empty() { on } else { format!(",\"screen\":{}", quote(&cut(&on, 40))) };
+        q.say("poke", &format!(",\"n\":{},\"x\":{},\"y\":{}{on}", id as u32, n(x), n(y)));
         Ok(())
     })?)?;
     let q = s.clone();
@@ -842,12 +865,17 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     let q = s.clone();
     o.set("store", Function::new(c.clone(), move |c: Ctx<'js>, t: String| -> rquickjs::Result<()> {
         if t.len() > FILE { return Err(oops(&c, &tr("保存的数据超过 1 MB", "Stored data is larger than 1 MB"))); }
-        q.borrow_mut().store = Some(t);
+        let mut q = q.borrow_mut();
+        // 从第一次改动算起，一直在改也会按时写
+        q.save_at.get_or_insert_with(|| Instant::now() + SAVE);
+        q.store = Some(t);
         Ok(())
     })?)?;
     // 上次存的；没有或者太大就当作空的
     let old = s.borrow().data.join("storage.json");
-    o.set("saved", std::fs::metadata(&old).ok().filter(|m| m.len() <= FILE as u64).and_then(|_| std::fs::read_to_string(&old).ok()).unwrap_or_default())?;
+    let old = std::fs::metadata(&old).ok().filter(|m| m.len() <= FILE as u64).and_then(|_| std::fs::read_to_string(&old).ok());
+    s.borrow_mut().saved = old.as_deref().map(digest);
+    o.set("saved", old.unwrap_or_default())?;
     let q = s.clone();
     o.set("read", Function::new(c.clone(), move |c: Ctx<'js>, n: String| { let d = q.borrow().dir.clone(); read(&d, &n).map_err(|e| oops(&c, &e)) })?)?;
     let q = s.clone();
@@ -962,10 +990,10 @@ const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
   layer: (name, v) => {
-    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)}`;
+    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)},${v.screen === undefined ? '' : '@' + S(v.screen ?? '').replaceAll(',', '')}`;
     n.layer(S(name), stringify(v ?? null), m);
   },
-  dock: { poke: (id, v) => n.poke(Number(id), v == null ? NaN : Number(v.x) || 0, v == null ? NaN : Number(v.y) || 0) },
+  dock: { poke: (id, v) => { const no = v == null || v.x == null && v.y == null; n.poke(Number(id), no ? NaN : Number(v.x) || 0, no ? NaN : Number(v.y) || 0, S(v?.screen ?? '')); } },
   peers: (id = '') => parse(n.peers(text(id))),
   send: (to, v) => n.send(S(to), stringify(v === undefined ? null : v) ?? 'null'),
   hints: (k, v) => n.hints(S(k), stringify(Array.isArray(v) ? v : []) ?? '[]'),
@@ -1057,7 +1085,7 @@ return {
 
 // ---------- 循环 ----------
 
-enum Msg { Line(String), Done(String, u32, u32, Answer), End }
+enum Msg { /** 主程序来了一行，内容在 Host::feed 里 */ Line, Done(String, u32, u32, Answer), End }
 // 输入和后台任务可能比 Host 活得久，最后一个发送端退出后才能关掉唤醒事件。
 struct Wake(isize);
 impl Drop for Wake {
@@ -1073,7 +1101,7 @@ impl Door {
         Ok(())
     }
 }
-struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant> }
+struct Host { list: Vec<Plug>, /** 还没处理的行 */ feed: Arc<Feed>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant> }
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
@@ -1089,7 +1117,7 @@ impl Host {
         let ev = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
         // 仅在短定时 (< 40ms) 时启用高精度等待，平时不改系统全局时钟精度
         let hr = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map(|h| h.0 as isize).unwrap_or(0);
-        Some((Host { list: vec![], sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None }, rx))
+        Some((Host { list: vec![], feed: Arc::new(Feed::new(LINES, BYTES)), sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None }, rx))
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
     fn unload(&mut self, id: &str) {
@@ -1131,7 +1159,7 @@ impl Host {
     }
     fn take(&mut self, m: Msg) -> bool {
         match m {
-            Msg::Line(l) => self.line(&l),
+            Msg::Line => if let Some(l) = self.feed.next() { self.line(&l) },
             // 重新载入过的不要旧结果
             Msg::Done(id, gen, call, r) => if let Some(p) = self.at(&id).filter(|p| p.gen == gen) { p.answer(call, r) },
             Msg::End => return false,
@@ -1235,14 +1263,15 @@ pub fn main() {
     let _ = host_pid();
     crate::lang::set(crate::config::Config::pick_lang());
     let Some((mut h, rx)) = Host::new() else { return };
-    let tx = h.tx.clone();
+    let (tx, feed) = (h.tx.clone(), h.feed.clone());
     std::thread::spawn(move || {
         let mut i = std::io::stdin().lock();
         let mut b = vec![];
         loop {
             b.clear();
             if !i.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) { break; }
-            if tx.send(Msg::Line(String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').trim().into())).is_err() { return; }
+            // 盖掉旧的那条时，它的通知已经在路上了
+            if feed.wait(String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').trim()) == Fed::New && tx.send(Msg::Line).is_err() { return; }
         }
         let _ = tx.send(Msg::End);
     });
@@ -1262,7 +1291,7 @@ mod tests {
     use super::*;
     /// 每个测试自己的文件夹；用完删掉
     struct T { h: Host, rx: Receiver<Msg>, dir: PathBuf }
-    impl Drop for T { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
+    impl Drop for T { fn drop(&mut self) { self.h.list.clear(); let _ = std::fs::remove_dir_all(&self.dir); } }
     impl T {
         fn new(n: &str) -> T { let dir = std::env::temp_dir().join(format!("dg-jshost-{}-{n}", std::process::id())); std::fs::create_dir_all(&dir).unwrap(); let (h, rx) = Host::new().unwrap(); T { h, rx, dir } }
         fn load(&mut self, id: &str, src: &str, perms: &str) -> String {
@@ -1309,10 +1338,10 @@ mod tests {
     #[test]
     fn pokes() {
         let mut t = T::new("pokes");
-        let src = "desk.on('space', s => { const i = s.dock.items[0]; desk.dock.poke(i.id, { x: 6 }); desk.dock.poke(i.id); desk.dock.poke('x'); });";
+        let src = "desk.on('space', s => { const i = s.dock.items[0]; desk.dock.poke(i.id, { x: 6 }); desk.dock.poke(i.id); desk.dock.poke('x'); desk.dock.poke(i.id, { screen: 'ab' }); });";
         let go = |id: &str| format!("{{\"t\":\"event\",\"id\":\"{id}\",\"name\":\"space\",\"data\":{{\"dock\":{{\"items\":[{{\"id\":4}}]}}}}}}");
         t.load("a", src, "\"layer\"");
-        assert_eq!(t.send(&go("a")), "{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":6.0,\"y\":0.0}\n{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":null,\"y\":null}");
+        assert_eq!(t.send(&go("a")), "{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":6.0,\"y\":0.0}\n{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":null,\"y\":null}\n{\"t\":\"poke\",\"id\":\"a\",\"n\":4,\"x\":null,\"y\":null,\"screen\":\"ab\"}");
         t.load("b", src, "");
         assert!(t.send(&go("b")).contains("permissions=layer"));
     }
@@ -1390,6 +1419,57 @@ mod tests {
         // 坏文件当作空的
         std::fs::write(t.dir.join("data/storage.json"), "{坏").unwrap();
         assert!(t.load("a", "desk.sub(desk.storage.get('k', '空'))", "").contains("空"));
+    }
+    /// 连着改的合成一次写，没变的不写；停用和退出时马上写，卸载了的不写回来
+    #[test]
+    fn storage_is_written_together() {
+        let mut t = T::new("saving");
+        let f = t.dir.join("data/storage.json");
+        let read = || std::fs::read_to_string(&f).ok();
+        let src = "desk.on('act', ({ act }) => desk.storage.set('k', act));";
+        let s = Instant::now();
+        t.load("a", src, "");
+        for i in 0..5 { t.act("a", &i.to_string()); }
+        if s.elapsed() < SAVE { assert!(read().is_none()); }
+        while read().is_none() && s.elapsed() < Duration::from_secs(20) { t.h.step(&t.rx, Duration::from_secs(5)); }
+        assert_eq!(read().as_deref(), Some(r#"{"k":"4"}"#));
+        assert!(t.h.due().is_none());
+        // 一样的内容：文件没被动过
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+        t.act("a", "4");
+        t.send(r#"{"t":"unload","id":"a"}"#);
+        assert_eq!(std::fs::metadata(&f).unwrap().modified().unwrap(), old);
+        // 重新载入后也认得出没变；变了的在停用时写下去
+        t.load("a", src, "");
+        t.act("a", "4");
+        t.load("a", src, "");
+        assert_eq!(std::fs::metadata(&f).unwrap().modified().unwrap(), old);
+        t.act("a", "5");
+        t.send(r#"{"t":"unload","id":"a"}"#);
+        assert_eq!(read().as_deref(), Some(r#"{"k":"5"}"#));
+        // 整个进程退出
+        t.load("a", src, "");
+        t.act("a", "6");
+        t.h = Host::new().unwrap().0;
+        assert_eq!(read().as_deref(), Some(r#"{"k":"6"}"#));
+        t.load("a", src, "");
+        t.act("a", "7");
+        std::fs::remove_dir_all(t.dir.join("data")).unwrap();
+        t.send(r#"{"t":"unload","id":"a"}"#);
+        assert!(read().is_none());
+    }
+    /// 正忙时来的位置只处理最后一个，点击都在
+    #[test]
+    fn stale_lines_are_skipped() {
+        let mut t = T::new("feed");
+        t.load("a", "const l = []; desk.on('layer', e => { l.push(e.type + e.x); desk.sub(l.join()); });", "");
+        let ev = |k: &str, x: i32| format!(r#"{{"t":"event","id":"a","name":"layer","data":{{"name":"p","type":"{k}","x":{x}}}}}"#);
+        for l in [ev("move", 1), ev("move", 2), ev("down", 2), ev("move", 3), ev("move", 4), ev("up", 4)] {
+            if t.h.feed.wait(&l) == Fed::New { let _ = t.h.tx.send(Msg::Line); }
+        }
+        assert!(t.wait().contains(r#""sub":"move2,down2,move4,up4""#));
+        assert!(t.h.feed.next().is_none() && t.rx.try_recv().is_err());
     }
     #[test]
     fn paths() {
@@ -1519,7 +1599,7 @@ mod tests {
         assert!(o.contains("00:00") || o.contains("25:00"), "{o}");
         assert!(!o.contains("\"error\"") && t.act("a", "start").contains("\"act\":\"stop\"") && t.act("a", "note").contains("del:0"));
         let o = t.act("a", "del:0") + &t.act("a", "stop");
-        assert!(!o.contains("\"error\"") && o.contains("\"act\":\"start\"") && t.h.due().is_none(), "{o}");
+        assert!(!o.contains("\"error\"") && o.contains("\"act\":\"start\"") && t.h.list[0].s.borrow().timers.is_empty(), "{o}");
     }
     #[test]
     fn same_results_are_sent_again_after_input() {
@@ -1694,6 +1774,10 @@ mod tests {
         assert!(t.act("a", "mv").contains(r#""id":"b","sub":"p:a/pet0@145,200,80""#));
         assert!(t.act("b", "q").contains(r#""sub":"q:1""#));
         assert!(t.act("a", "del").contains(r#""id":"b","sub":"p:""#));
+        // 说了在哪块屏，之后只改位置时还记得
+        t.load("s", "desk.on('act', () => { desk.layer('p', { x: 1, w: 9, h: 9, screen: 'ab' }); desk.layer('p', { x: 2 }); });", "\"layer\"");
+        t.load("r", "desk.on('peers', l => { const p = l.find(p => p.id === 's'); if (p) desk.sub('on:' + p.screen + p.x); });", "\"layer\"");
+        assert!(t.act("s", "go").contains(r#""sub":"on:ab2""#));
     }
     #[test]
     fn peer_layers_follow() {

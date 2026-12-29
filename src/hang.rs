@@ -19,6 +19,9 @@ const FULL: CONTEXT_FLAGS = CONTEXT_FULL_ARM64;
 const MACHINE: u32 = 0x8664;
 #[cfg(target_arch = "aarch64")]
 const MACHINE: u32 = 0xAA64;
+/// 用户态地址只用到低 47 位
+#[cfg(target_arch = "aarch64")]
+const ADDR: u64 = 0x7FFF_FFFF_FFFF;
 
 /// 记下进程 pid 里拥有窗口 h 的那个线程停在哪。另开线程做，最多等 20 秒：守护进程自己不能被拖住
 pub fn note(pid: u32, h: HWND, who: &str) {
@@ -85,7 +88,17 @@ fn stack(pid: u32, tid: u32) -> Vec<String> {
                 #[cfg(target_arch = "aarch64")]
                 let (pc, fp, sp) = (c.0.Pc, c.0.Anonymous.Anonymous.Fp, c.0.Sp);
                 for (a, v) in [(&mut f.AddrPC, pc), (&mut f.AddrFrame, fp), (&mut f.AddrStack, sp)] { (a.Offset, a.Mode) = (v, AddrModeFlat); }
-                while at.len() < DEEP && walk(MACHINE, p.0, t.0, &mut f, &mut c.0 as *mut _ as _, std::ptr::null(), table, base, std::ptr::null()) != 0 && f.AddrPC.Offset != 0 { at.push(f.AddrPC.Offset); }
+                while at.len() < DEEP && walk(MACHINE, p.0, t.0, &mut f, &mut c.0 as *mut _ as _, std::ptr::null(), table, base, std::ptr::null()) != 0 && f.AddrPC.Offset != 0 {
+                    // 有的 ARM64 处理器会在返回地址的高位签名，不去掉就认不出是哪个模块，也走不到下一层
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        f.AddrPC.Offset &= ADDR;
+                        f.AddrReturn.Offset &= ADDR;
+                        c.0.Pc &= ADDR;
+                        c.0.Anonymous.Anonymous.Lr &= ADDR;
+                    }
+                    at.push(f.AddrPC.Offset);
+                }
             }
         }
         let v = at.into_iter().map(|a| {

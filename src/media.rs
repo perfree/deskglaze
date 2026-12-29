@@ -478,6 +478,14 @@ fn hash_bytes(b: &[u8]) -> u64 {
 // ---------- 歌词 ----------
 
 fn dir() -> PathBuf { crate::config::dir().join("lyrics") }
+/// 联网取到的歌词单独放，可以随时清；lyrics 里可能有主人自己放的，以前下载的也分不出来，都不动
+fn kept() -> PathBuf { crate::config::dir().join("lyrics-cache") }
+/// 一首几 KB，够放几千首
+const KEPT: u64 = 8 << 20;
+/// 先找主人放的，再找以前下载的
+fn local(own: &std::path::Path, kept: &std::path::Path, file: &str) -> Option<String> {
+    std::fs::read_to_string(own.join(file)).ok().or_else(|| { let f = kept.join(file); let s = std::fs::read_to_string(&f).ok()?; crate::store::touch(&f); Some(s) })
+}
 
 fn text(url: &str) -> Option<String> { crate::net::text(url, 4 << 20, 8, &[("Referer", "https://y.qq.com/")]) }
 /// 比较歌名用：去掉空格和括号里的说明，不分大小写
@@ -585,14 +593,14 @@ fn lyrics(app: &str, artist: &str, title: &str, dur: f64) -> Vec<(f64, String)> 
 fn find(app: &str, artist: &str, title: &str, dur: f64) -> Vec<(f64, String)> {
     if let Some(v) = native(app, artist, title, dur) { return v; }
     let name: String = format!("{artist} - {title}").chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).take(120).collect();
-    let f = dir().join(format!("{name}.lrc"));
-    if let Ok(s) = std::fs::read_to_string(&f) { return parse_lrc(&s); }
+    let f = format!("{name}.lrc");
+    if let Some(s) = local(&dir(), &kept(), &f) { return parse_lrc(&s); }
     if !ONLINE.load(Relaxed) || artist.is_empty() { return vec![]; }
     // 参数全部百分号编码，歌名里的引号等字符不会改变 URL 结构
     let l = from_qq(artist, title, dur).or_else(|| from_kugou(artist, title, dur)).or_else(|| json_str(&text(&format!("https://lrclib.net/api/get?artist_name={}&track_name={}", enc(artist), enc(title)))?, "syncedLyrics"));
     let Some(l) = l else { return vec![] };
-    let _ = std::fs::create_dir_all(dir());
-    let _ = std::fs::write(f, &l);
+    let _ = crate::dist::write(&kept().join(f), l.as_bytes());
+    crate::store::thin(&kept(), KEPT, |n| n.ends_with(".lrc"));
     parse_lrc(&l)
 }
 
@@ -636,6 +644,18 @@ pub fn parse_lrc(s: &str) -> Vec<(f64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn own_lyrics_first() {
+        let d = std::env::temp_dir().join(format!("deskglaze-lrc-{}", std::process::id()));
+        let (own, kept) = (d.join("lyrics"), d.join("lyrics-cache"));
+        for p in [&own, &kept] { std::fs::create_dir_all(p).unwrap(); }
+        assert!(local(&own, &kept, "a.lrc").is_none());
+        std::fs::write(kept.join("a.lrc"), "下载的").unwrap();
+        assert_eq!(local(&own, &kept, "a.lrc").as_deref(), Some("下载的"));
+        std::fs::write(own.join("a.lrc"), "自己的").unwrap();
+        assert_eq!(local(&own, &kept, "a.lrc").as_deref(), Some("自己的"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
     #[test]
     fn lrc() {
         let v = parse_lrc("[ar:x]\n[00:01.50]一\n[00:10.00][01:00.0]二\n[00:05]\n乱七八糟");

@@ -92,6 +92,7 @@ fn watch_key(ui: HWND, key: PCWSTR) {
             let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_STATUS), LPARAM(0));
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
+        let _ = RegCloseKey(k);
     });
 }
 
