@@ -320,6 +320,7 @@ fn stop_and_restore(cross_session: bool, include_update_old: bool) -> bool {
     }
 
     crate::taskbar::restore(true);
+    crate::desk::restore_visibility(None);
     crate::fx::rescue();
     crate::notify::quit();
     // 只有上次没来得及还原桌面图标时才等 Explorer 排完再放回

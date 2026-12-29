@@ -41,7 +41,7 @@ fn sort(l: &str) -> (&str, Option<String>) {
         let (name, data) = quoted(rest.strip_prefix(",\"name\":")?)?;
         // 名字里的引号都转义过，不会和后面的字段混起来
         let which = match name.trim_matches('"') {
-            "space" | "theme" | "media" | "window" | "set" | "search" => "",
+            "volume" | "power" | "notifications" | "desktop" | "network" | "outputs" | "islandState" | "space" | "theme" | "media" | "window" | "set" | "search" => "",
             "input" => data.split_once(",\"text\":")?.0,
             "layer" => {
                 let (layer, what) = data.split_once(",\"type\":")?;
@@ -120,9 +120,9 @@ impl Drop for Wire { fn drop(&mut self) { self.feed.shut(false); } }
 
 /// 只有写了的部分才变
 #[derive(Debug, Default, PartialEq)]
-pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
+pub struct Out { pub revision: Option<u32>, pub patch:std::collections::BTreeMap<usize,El>, pub extra: Option<serde_json::Value>, pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
 #[derive(Debug, PartialEq)]
-pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 拨一下 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ Poke(u32, Option<(f32, f32)>, String), /** 子进程没了 */ Dead }
+pub enum What { Rpc(u32,serde_json::Value), Stats(String), Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 拨一下 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ Poke(u32, Option<(f32, f32)>, String), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
 /// 同一个子进程中也会重载、重置单个插件。版本和待收消息在同一把锁下更新。
@@ -135,6 +135,7 @@ struct Inbox {
 impl Inbox {
     fn register(&mut self, id: &str, fields: &[crate::plugin::Field]) -> u32 {
         self.forget(id);
+        self.queue.retain(|(_,m)|m.id!=id || !matches!(m.what,What::Out(..)));
         self.rev = self.rev.wrapping_add(1);
         self.fields.insert(id.into(), (self.rev, fields.to_vec()));
         self.rev
@@ -151,10 +152,12 @@ impl Inbox {
     }
     fn forget(&mut self, id: &str) {
         self.fields.remove(id);
-        self.queue.retain(|(_, m)| m.id != id || !matches!(m.what, What::Set(..) | What::Hints(..)));
+        self.queue.retain(|(_, m)| m.id != id || !matches!(m.what, What::Set(..) | What::Hints(..) | What::Rpc(..)));
     }
     fn receive(&mut self, gen: u32, m: Msg) -> bool {
         match &m.what {
+            What::Out(o) if o.revision.is_some() => if self.fields.get(&m.id).map(|x|x.0)!=o.revision {return false;},
+            What::Rpc(rev,_) => if !self.fields.get(&m.id).is_some_and(|x| x.0==*rev) {return false;},
             What::Set(rev, k, v) => {
                 let Some((current, fields)) = self.fields.get(&m.id) else { return false };
                 // 先校验再合并，否则一个坏值会挤掉前一个合法值。
@@ -248,7 +251,22 @@ fn layer(m: &JsonObject) -> crate::layer::Put {
     let name = word(m, "name").chars().take(40).collect();
     let Some(o) = get(m, "v").and_then(|v| v.GetObject().ok()) else { return crate::layer::Put { name, gone: true, ..Default::default() } };
     let n = |k: &str| word(&o, k).parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-20000.0, 20000.0));
-    crate::layer::Put { name, x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), screen: get(&o, "screen").map(|_| screen(&o)), gone: false }
+    // 外层 None 是没写，Some(None) 是撤销覆盖，重新跟随主程序。
+    let material = get(&o, "material").and_then(|v| {
+        use crate::config::{FROST, LIQUID, CLEAR, SOLID};
+        if v.ValueType().ok()? == JsonValueType::Null { return Some(None); }
+        Some(match v.GetString().ok()?.to_string().as_str() {
+            "follow" => None, "frost" => Some(FROST), "liquid" => Some(LIQUID),
+            "clear" => Some(CLEAR), "solid" => Some(SOLID), _ => return None,
+        })
+    });
+    let unit = |key: &str| {
+        let v = get(&o, key)?;
+        if v.ValueType().ok()? == JsonValueType::Null { return Some(None); }
+        let n = v.GetNumber().ok()?;
+        n.is_finite().then(|| Some(n.clamp(0.0, 1.0) as f32))
+    };
+    crate::layer::Put { name, material, alpha: unit("alpha"), blur: unit("blur"), x: n("x"), y: n("y"), w: n("w"), h: n("h"), draw: get(&o, "draw").and_then(|v| ops(&v)).map(|s| crate::canvas::parse(&s)), hit: get(&o, "hit").and_then(|v| text(&v)).map(|t| t == "1"), deep: get(&o, "level").and_then(|v| text(&v)).map(|t| t == "desktop"), glass: get(&o, "glass").map(|_| n("glass").unwrap_or(-1.0)), near: get(&o, "near").map(|_| n("near").unwrap_or(0.0)), screen: get(&o, "screen").map(|_| screen(&o)), gone: false }
 }
 /// 一条搜索结果；没有文字的不要
 fn found(o: &JsonObject) -> Option<crate::seek::Found> {
@@ -274,6 +292,14 @@ pub fn parse(s: &str) -> Option<Msg> {
     let short = |k: &str, n: usize| word(&o, k).chars().take(n).collect::<String>();
     let what = match word(&o, "t").as_str() {
         "out" => What::Out(Box::new(Out {
+            revision: word(&o,"rev").parse().ok(),
+            patch: get(&o,"patch").into_iter().flat_map(|v|list(&v,panel::MAX)).filter_map(|item| {
+                let idx=word(&item,"index").parse::<usize>().ok().filter(|i| *i<panel::MAX)?;
+                let row=get(&item,"row")?.GetObject().ok()?;
+                let tag=panel::tag(&word(&row,"tag"))?;
+                Some((idx,el(&row,tag)))
+            }).collect(),
+            extra: get(&o, "extra").and_then(|v| serde_json::from_str(&v.Stringify().ok()?.to_string()).ok()),
             // null 是清空
             bar: get(&o, "bar").map(|v| v.GetObject().map(|o| line(&o)).unwrap_or_default()),
             sub: get(&o, "sub").map(|_| short("sub", 80)),
@@ -282,6 +308,12 @@ pub fn parse(s: &str) -> Option<Msg> {
             isle: get(&o, "island").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
             ctl: get(&o, "control").map(|v| v.GetObject().ok().map(|o| el(&o, panel::Tag::Isle))),
         })),
+        "stats" => What::Stats(short("text",180)),
+        "rpc" => {
+            let body=word(&o,"body");
+            if body.len()>16384 {return None;}
+            What::Rpc(word(&o,"rev").parse().ok()?,serde_json::from_str(&body).ok()?)
+        },
         "notify" => What::Note(short("title", 80), short("sub", 300), crate::plugin::hex(&word(&o, "icon")).unwrap_or(0)),
         "open" => What::Open(short("target", 2000), short("args", 2000)),
         "set" => {
@@ -341,7 +373,9 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
             let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Out(o) if x.0 == gen && x.1.id == id => Some(o), _ => None });
             if let Some(o) = old {
                 macro_rules! over { ($($k:ident)*) => { $(if n.$k.is_some() { o.$k = n.$k; })* } }
-                over!(bar sub menu ui isle ctl);
+                if n.ui.is_some() {o.patch.clear();}
+                o.patch.extend(n.patch);
+                over!(bar sub menu ui isle ctl extra revision);
                 return false;
             }
             What::Out(n)
@@ -371,7 +405,7 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
 
 /// 和子进程的连接
 #[derive(Default)]
-pub struct Link { tx: Option<Wire>, gen: u32, inbox: Arc<Mutex<Inbox>>, /** 已经载入的插件 */ on: Vec<String>, born: Vec<Instant>, pub dark: bool }
+pub struct Link { private: std::collections::HashMap<String, Box<Link>>, tx: Option<Wire>, gen: u32, inbox: Arc<Mutex<Inbox>>, /** 已经载入的插件 */ on: Vec<String>, born: Vec<Instant>, pub dark: bool }
 impl Link {
     /// 子进程久久不收、攒满了：和它自己退出一样处理，结束掉，读的那边会报 Dead，再重新载入
     fn send(&mut self, s: String) {
@@ -421,6 +455,20 @@ impl Link {
         Ok(())
     }
     /// 载入或重新载入一个插件；rest 是 load 消息里除了 t、id、dark 以外的部分
+    pub fn launch(&mut self, isolated:bool, ui:isize, id:&str, rest:&str, fields:&[crate::plugin::Field]) -> Result<(),String> {
+        if isolated {
+            if self.on.iter().any(|x| x==id) {
+                self.send(format!("{{\"t\":\"unload\",\"id\":{}}}",quote(id)));
+                self.on.retain(|x|x!=id);
+            }
+            let link=self.private.entry(id.into()).or_default();
+            link.dark=self.dark;
+            link.load(ui,id,rest,fields)
+        } else {
+            self.private.remove(id);
+            self.load(ui,id,rest,fields)
+        }
+    }
     pub fn load(&mut self, ui: isize, id: &str, rest: &str, fields: &[crate::plugin::Field]) -> Result<(), String> {
         self.start(ui)?;
         let rev = self.inbox.lock().unwrap().register(id, fields);
@@ -428,27 +476,31 @@ impl Link {
         if !self.has(id) { self.on.push(id.into()); }
         Ok(())
     }
-    pub fn reset(&mut self, id: &str, fields: &[crate::plugin::Field]) {
+    pub fn reset(&mut self, id: &str, fields: &[crate::plugin::Field]) { if let Some(child)=self.private.get_mut(id) {return child.reset(id,fields);}
         if !self.has(id) { return; }
         let rev = self.inbox.lock().unwrap().register(id, fields);
         self.send(format!("{{\"t\":\"reset\",\"id\":{},\"rev\":{rev}}}", quote(id)));
     }
-    pub fn set_fields(&mut self, id: &str, fields: &[crate::plugin::Field]) { self.inbox.lock().unwrap().set_fields(id, fields); }
-    pub fn forget_sets(&mut self, id: &str) { self.inbox.lock().unwrap().forget(id); }
+    pub fn set_fields(&mut self, id: &str, fields: &[crate::plugin::Field]) { if let Some(child)=self.private.get_mut(id) {return child.set_fields(id,fields);} self.inbox.lock().unwrap().set_fields(id, fields); }
+    pub fn forget_sets(&mut self, id: &str) { if let Some(child)=self.private.get_mut(id) {return child.forget_sets(id);} self.inbox.lock().unwrap().forget(id); }
     /// 只留下 keep 里的；一个都不剩就结束子进程
     pub fn keep(&mut self, keep: &[&str]) {
+        self.private.retain(|id,child|{
+            if keep.contains(&id.as_str()){true}else{child.keep(&[]);false}
+        });
         let gone: Vec<String> = self.on.iter().filter(|x| !keep.contains(&x.as_str())).cloned().collect();
         for id in gone { self.forget_sets(&id); self.send(format!("{{\"t\":\"unload\",\"id\":{}}}", quote(&id))); self.on.retain(|x| *x != id); }
         if self.on.is_empty() { self.tx = None; }
     }
     /// data 是 JSON 对象
-    pub fn event(&mut self, id: &str, name: &str, data: &str) {
+    pub fn event(&mut self, id: &str, name: &str, data: &str) { if let Some(child)=self.private.get_mut(id) {return child.event(id,name,data);}
         if self.has(id) { self.send(format!("{{\"t\":\"event\",\"id\":{},\"name\":{},\"data\":{data}}}", quote(id), quote(name))); }
     }
-    pub fn has(&self, id: &str) -> bool { self.on.iter().any(|x| x == id) }
+    pub fn has(&self, id: &str) -> bool { if let Some(child)=self.private.get(id) {return child.has(id);} self.on.iter().any(|x| x == id) }
     /// 收到的消息。子进程没了时，Dead 换成每个受影响的插件各一条
     pub fn take(&mut self) -> Vec<Msg> {
         let mut o = vec![];
+        for link in self.private.values_mut() {o.extend(link.take());}
         let messages = std::mem::take(&mut self.inbox.lock().unwrap().queue);
         for (gen, m) in messages {
             if gen != self.gen || self.tx.is_none() { continue; }
@@ -457,7 +509,7 @@ impl Link {
                 (self.tx, _) = (None, self.born.push(Instant::now()));
                 self.inbox.lock().unwrap().fields.clear();
                 o.extend(std::mem::take(&mut self.on).into_iter().map(|id| Msg { id, what: What::Dead }));
-            } else if self.has(&m.id) { o.push(m); }
+            } else if self.on.contains(&m.id) { o.push(m); }
         }
         o
     }
@@ -504,6 +556,17 @@ mod tests {
             assert_eq!(l(bad).near, Some(0.0));
         }
         assert_eq!((g.deep, g.glass, l(r#"{"level":"top","glass":null}"#).glass, a.deep, a.glass), (Some(true), Some(18.0), Some(-1.0), None, None));
+        let mut p = l(r#"{"material":"liquid","alpha":0.25,"blur":1.5}"#);
+        assert_eq!((p.material, p.alpha, p.blur), (Some(Some(crate::config::LIQUID)), Some(Some(0.25)), Some(Some(1.0))));
+        assert!(p.join(&mut l(r#"{"x":4,"material":"bad","alpha":"NaN","blur":false}"#)));
+        assert_eq!((p.material, p.alpha, p.blur), (Some(Some(crate::config::LIQUID)), Some(Some(0.25)), Some(Some(1.0))));
+        assert!(p.join(&mut l(r#"{"material":"follow","alpha":null,"blur":null}"#)));
+        assert_eq!((p.material, p.alpha, p.blur), (Some(None), Some(None), Some(None)));
+        assert_eq!(l(r#"{"material":null}"#).material, Some(None));
+        assert_eq!(l(r#"{"alpha":-1}"#).alpha, Some(Some(0.0)));
+        for (name, style) in [("frost", 0), ("liquid", 1), ("clear", 2), ("solid", 3)] {
+            assert_eq!(l(&format!(r#"{{"material":"{name}"}}"#)).material, Some(Some(style)));
+        }
         // 没来得及处理的合并成一条；拿掉之后又放上来的不合并
         let mut v = vec![];
         let m = |x: crate::layer::Put| Msg { id: "a".into(), what: What::Layer(x) };
@@ -604,6 +667,21 @@ mod tests {
         for _ in 0..100 { l.event("a", "act", "{}"); }
         assert!(!child.lock().unwrap().wait().unwrap().success());
         assert!(feed.next().is_none() && feed.send("x") == Fed::Shut);
+    }
+    #[test]
+    fn incremental_ui_is_merged_by_row_and_scoped_to_load() {
+        let mut inbox=Inbox::default();
+        let rev=inbox.register("a",&[]);
+        let full=parse(r#"{"t":"out","id":"a","ui":[{"tag":"text","text":"old"}]}"#).unwrap();
+        assert!(inbox.receive(1,full));
+        let patch=|text:&str|parse(&serde_json::json!({"t":"out","id":"a","rev":rev,"patch":[{"index":0,"row":{"tag":"text","text":text}}]}).to_string()).unwrap();
+        assert!(!inbox.receive(1,patch("first")));
+        assert!(!inbox.receive(1,patch("second")));
+        let What::Out(o)=&inbox.queue[0].1.what else {panic!()};
+        assert_eq!(o.patch[&0].text,"second");
+        inbox.register("a",&[]);
+        assert!(!inbox.receive(1,patch("late")));
+        assert!(inbox.queue.is_empty());
     }
     #[test]
     fn merging() {

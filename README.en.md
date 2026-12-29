@@ -30,19 +30,22 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 
 ## Getting started
 
-1. On **Windows 11 or Windows 10 22H2**, download the archive from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). Choose the file ending in `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
-2. **Extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable. By default, DeskGlaze hides the Windows taskbar and shows the top bar and Dock.
-3. Windows may ask to install the admin helper on first launch. This lets DeskGlaze control elevated windows. You can decline and enable it later under **Settings → System → General**.
+1. On **Windows 11 or Windows 10 22H2**, download DeskGlaze from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). We recommend the `setup.exe` installer, which covers both x64 and ARM. Once it is installed, skip to step 3. For a portable copy, choose `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
+2. For the portable copy, **extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable.
+3. On first launch, the Dock appears above the Windows taskbar. Quick start lets you preview layouts and styles, explore the desktop and review your choices before applying them. Admin Helper and notification access are optional. Skipping or closing discards pending choices. Language changes and edits made in full Settings take effect immediately.
+
+Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the left and right arrow keys to move between steps or press `Esc` to skip. Select **Resume** after visiting Settings or the plugin store. In Settings, a curved arrow beside a changed option restores its default value.
 
 | Task | How |
 | --- | --- |
 | Keep the Windows taskbar | Choose **Appearance → Layout → Windows taskbar** to place the Dock above it. If that preset is missing, turn off **Hide the Windows taskbar** under **System → General** |
 | Find a setting | Press `Ctrl+F` in Settings. Switch between English and Simplified Chinese under **System → General** |
 | Launch at login | Enable **Start when I sign in** under **System → General** |
+| Animate elevated windows like Task Manager | Select **Admin Helper** during setup and launch DeskGlaze from the finish page. You can also select **Start Admin Helper** under **System → Animations → Genie effect**, approve the Windows prompt and try again |
 | Quit and restore the taskbar | Right-click an empty part of the Dock or top bar and select **Quit and restore the taskbar** |
 | **Recover a missing taskbar** | Double-click `恢复系统任务栏.cmd` or run `.\deskglaze.exe --restore` in PowerShell from the program folder |
 
-> This guide and the previews follow `main`. [v0.2.5](https://github.com/perfree/deskglaze/releases/tag/v0.2.5) has 12 layouts. The 13th layout (Windows taskbar), the window switcher and WebDAV backups were added after that release.
+> This guide and the previews follow `main`. The Windows taskbar layout, the window switcher and WebDAV backups need [v0.2.6](https://github.com/perfree/deskglaze/releases/tag/v0.2.6) or later.
 
 ## Settings
 
@@ -51,9 +54,12 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | Dock | Drag in apps, folders or web shortcuts to pin them. Hold one icon over another to make a group. Hover for window previews and playback controls for apps that support Windows media controls |
 | Dock → Behavior | Adjust magnification, use the wheel to switch between an app’s windows, or hide the Dock when a window covers it, is maximized or goes full screen |
 | Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
+| Top bar → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
+| Plugins → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running, and you can still start timers from the right-click menu |
+| System → General | Enable double-clicking empty desktop space to show or hide icons. Turning this off or quitting restores the original state. The watchdog restores it after a crash |
 | App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
 | Window switcher | Enable the experimental `Alt+Tab` preview cards and adjust their size, rows and columns. It’s off by default. You can keep the Windows switcher for full-screen apps |
-| Appearance → Material & edges | Adjust glass, opacity, shadow direction and distance. **Real liquid glass** is off by default. Live refraction needs Windows 11, a supported GPU and transparency effects. Windows 10 uses regular blur |
+| Appearance → Material & edges | Adjust glass, opacity, shadow direction and distance. Liquid glass uses system blur, highlights and wallpaper refraction along the Dock edges. |
 | System → Animations | Adjust animation speed, toggle the Genie effect for minimizing and restoring windows, or make windows wobble as you drag them |
 | System → Displays | With multiple monitors connected, toggle the Dock and top bar per display and choose where the tray, island and alerts appear |
 
@@ -86,6 +92,7 @@ DeskGlaze ships without plugins. Browse **Settings → Plugins → Plugin store*
 
 - **Dynamic island** shows music, lyrics, timers and downloads. Enable **Show several activities at once** to see them side by side even when the island is collapsed.
 - **Desktop widgets** snap to one another as you drag. Hold `Alt` to skip snapping. Hold `Ctrl` and click multiple widgets, then right-click to align or space them evenly.
+- **Widget appearance** — In Desktop widgets 1.1.0, right-click a widget and choose **Manage widgets** to change its material, background opacity and blur, or choose Paper or No background. Desktop liquid glass uses background blur and highlights so windows moving in front stay out of the reflection.
 
 <details>
 <summary>Build a top bar plugin that shows CPU and memory usage</summary>
@@ -100,11 +107,15 @@ every=2
 menu=Task Manager | open=taskmgr.exe
 ```
 
-Explore the [desktop clock](examples/plugins/desk-clock), [app search](examples/plugins/js-search), [Dock icon interaction](examples/plugins/dock-paw), [theme](examples/plugins/theme-paper) and [icon pack](examples/plugins/icon-pack) examples. The [plugin guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md), [JavaScript guide](https://github.com/perfree/deskglaze-plugins/blob/main/docs/js.md) and [tray integration guide](docs/slot-plugin-guide.md) are in Chinese.
+Explore the [desktop clock](examples/plugins/desk-clock), [app search](examples/plugins/js-search), [Dock icon interaction](examples/plugins/dock-paw), [theme](examples/plugins/theme-paper) and [icon pack](examples/plugins/icon-pack) examples.
 
 </details>
 
 Share your work in the [plugin repository](https://github.com/perfree/deskglaze-plugins).
+
+**[Plugin developer handbook](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.en.md)** · [简体中文](https://github.com/perfree/deskglaze-plugins/blob/main/docs/writing.md)
+
+Build your first plugin, publish island activities and explore native APIs, desktop layers, tray integration, testing and publishing.
 
 ## Updates and backups
 

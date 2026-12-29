@@ -1,4 +1,4 @@
-//! JS 插件的宿主进程（deskglaze.exe --plugin-host）：所有 JS 插件在这一个子进程里，脚本出问题不影响主程序。
+//! JS 插件的宿主进程（deskglaze.exe --plugin-host）：默认共享子进程，isolate=1 可按实例单独启动，脚本出问题不影响主程序。
 //! 每个插件一个独立的 QuickJS 运行时，内存、栈、每次回调的时间都有上限；脚本只能碰到这里给它的接口。
 //! 与主程序一行一个 JSON：标准输入收 load / unload / event，标准输出发 ready / out / notify / open / log / error。
 //! 联网和运行命令在临时线程里做，结果送回同一个循环，脚本始终是单线程的。
@@ -73,7 +73,7 @@ const LINES: usize = 256;
 const BYTES: usize = 4 << 20;
 /// 存的数据变了以后多久写盘：连着改的合成一次
 const SAVE: Duration = Duration::from_millis(500);
-const KEYS: [&str; 6] = ["bar", "sub", "menu", "ui", "island", "control"];
+const KEYS: [&str; 7] = ["bar", "sub", "menu", "ui", "island", "control", "extra"];
 const UI: usize = 3;
 
 fn tr(zh: &str, en: &str) -> String { if crate::lang::zh() { zh } else { en }.into() }
@@ -108,6 +108,9 @@ fn read(dir: &Path, name: &str) -> Result<String, String> {
 
 struct FetchReq { url: String, method: String, headers: Vec<(String, String)>, body: Option<String> }
 enum Work {
+    Directory { grant:crate::plugin::folder::Grant, op:String, name:String },
+    Native { method:String, arg:String },
+    File { name:String, value:Option<String> },
     Run { cmd: String, secs: u32 },
     Fetch { req: FetchReq },
     CopyData { class: String, title: Option<String>, dw_data: u64, data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, want_bytes: bool, expect_reply: bool },
@@ -541,6 +544,9 @@ fn peers_json(map: &HashMap<String, Vec<PeerLayer>>, self_id: &str, filter_id: &
 /// 脚本和宿主共用的部分；只在各接口里短暂借用
 #[derive(Default)]
 struct Shared {
+    grant:Option<crate::plugin::folder::Grant>, last_pick:Option<Instant>,
+    web: Option<std::process::Child>,
+    slow: u8, elapsed: u64,
     id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
     /// 这一轮写的、上次发出去的
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
@@ -552,6 +558,24 @@ struct Shared {
     lost: Vec<String>,
 }
 impl Shared {
+    fn close_web(&mut self) {
+        if let Some(mut c)=self.web.take(){ let _=c.kill(); let _=c.wait(); }
+    }
+    fn web(&mut self,name:&str,w:u32,h:u32)->Result<(),String>{
+        use std::os::windows::process::CommandExt;
+        if !self.may("run"){return Err("permissions=run".into());}
+        if name.is_empty() {self.close_web();return Ok(());}
+        if !plain(name) || !name.ends_with(".html") || !self.dir.join(name).is_file() {return Err("expected a local HTML file".into());}
+        let exe=std::env::current_exe().map_err(|e|e.to_string())?.with_file_name("webview").join("DeskGlaze.Web.exe");
+        if !exe.is_file(){return Err("optional DeskGlaze.Web component is not installed".into());}
+        self.close_web();
+        self.web=Some(std::process::Command::new(exe).arg(std::process::id().to_string()).arg(self.dir.join(name))
+            .arg(self.data.join("web")).arg(w.clamp(240,2000).to_string()).arg(h.clamp(160,1600).to_string())
+            .creation_flags(0x0800_0000).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).spawn().map_err(|e|e.to_string())?);
+        Ok(())
+    }
+
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
     /// 这一轮说得太多时不收，返回收没收下
     fn say(&mut self, t: &str, rest: &str) -> bool { let ok = self.says.len() < SAYS; if ok { self.says.push(format!("{{\"t\":\"{t}\",\"id\":{}{rest}}}", quote(&self.id))); } ok }
@@ -576,7 +600,7 @@ fn digest(s: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::hash
 struct Plug { event: Persistent<Function<'static>>, fire: Persistent<Function<'static>>, done: Persistent<Function<'static>>, ctx: Context, rt: Runtime, s: Share, end: Rc<Cell<Instant>>, hit: Rc<Cell<bool>>, /** 内存用满过 */ full: Rc<Cell<bool>>, strikes: u8, /** 上一轮没跑完的 Promise */ again: bool, gen: u32 }
 
 /// 停用、重新载入、超时停掉、子进程退出都会走到这里：没写完的数据写下去
-impl Drop for Plug { fn drop(&mut self) { if let Ok(mut s) = self.s.try_borrow_mut() { s.save(true); } } }
+impl Drop for Plug { fn drop(&mut self) { if let Ok(mut s) = self.s.try_borrow_mut() { s.close_web(); s.save(true); } } }
 
 fn no_room() -> String { tr("内存超过 32 MB，已中断", "Stopped: out of memory (32 MB limit)") }
 /// 出错的内容和位置：「TypeError: … at f (main.js:3:5)」
@@ -630,7 +654,8 @@ impl Plug {
     }
     /// 进一次脚本，再把引出的 Promise 跑完；都算在同一个时限里
     fn turn(&mut self, f: impl for<'js> FnOnce(&Ctx<'js>, &Plug) -> rquickjs::Result<()>) {
-        self.end.set(Instant::now() + TURN);
+        let start=Instant::now();
+        self.end.set(start + TURN);
         self.hit.set(false);
         self.full.set(false);
         let mut errs: Vec<String> = vec![];
@@ -649,6 +674,8 @@ impl Plug {
         self.strikes = if late { self.strikes + 1 } else { 0 };
         let mut s = self.s.borrow_mut();
         errs.extend(std::mem::take(&mut s.lost));
+        s.elapsed=start.elapsed().as_micros() as u64;
+        s.slow=if s.elapsed>32000 {s.slow.saturating_add(1)} else {s.slow.saturating_sub(1)};
         if late { errs.push(tr("脚本运行超过 2 秒，已中断", "The script ran for more than 2 seconds and was stopped")); }
         if self.full.get() && !errs.contains(&no_room()) { errs.push(no_room()); }
         for e in &errs { s.fail(e); }
@@ -657,6 +684,13 @@ impl Plug {
         if !errs.is_empty() { self.rt.run_gc(); }
     }
     fn event(&mut self, name: &str, data: &str) {
+        if name=="metrics" {
+            let mut s=self.s.borrow_mut();
+            let msg=format!("JS  {:.1} MiB  ·  {:.2} ms  ·  {} timers  ·  {} jobs  ·  {} queued  ·  {} slow",
+                self.rt.memory_usage().memory_used_size as f64/1048576.,s.elapsed as f64/1000.,s.timers.len(),s.busy,s.jobs.len(),s.slow);
+            s.say("stats",&format!(",\"text\":{}",quote(&msg)));
+            return;
+        }
         if name == "window" && !self.s.borrow().may("window") { return; }
         // 换了搜索词，结果碰巧一样也要再发一次：主程序靠它知道列表已经是新的
         if name == "input" { self.s.borrow_mut().last[UI] = None; }
@@ -675,7 +709,8 @@ impl Plug {
             let mut s = self.s.borrow_mut();
             let mut v: Vec<(Instant, u32)> = s.timers.iter().filter(|t| t.at <= now).map(|t| (t.at, t.id)).collect();
             v.sort();
-            for t in &mut s.timers { if let Some(e) = t.every.filter(|_| t.at <= now) { t.at = now + e; } }
+            let min=if s.slow>=3 {Duration::from_millis(250)} else {Duration::ZERO};
+            for t in &mut s.timers { if let Some(e) = t.every.filter(|_| t.at <= now) { t.at = now + e.max(min); } }
             s.timers.retain(|t| t.at > now);
             v.into_iter().map(|t| t.1).collect()
         };
@@ -689,9 +724,13 @@ impl Plug {
             s.busy += 1;
             let (id, gen, dir, t) = (s.id.clone(), self.gen, s.dir.clone(), tx.clone());
             let call = j.call;
+            let data = s.data.clone();
             let ok = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &j.work {
                     Work::Run { cmd, secs } => crate::plugin::exec(cmd, &dir, *secs, 256).map(|o| (0, o)),
+                    Work::Directory {grant,op,name}=>grant.run(&id,op,name).map(|body|(0,body)),
+                    Work::Native {method,arg} => native_job(&dir,method,arg).map(|v|(0,v.to_string())),
+                    Work::File {name,value} => plugin_file(&data,name,value.as_deref()).map(|body|(0,body)),
                     Work::Fetch { req } => fetch(req),
                     Work::CopyData { class, title, dw_data, data, reply_at, reply_dw, timeout_ms, want_bytes, expect_reply } => {
                         copy_data(class, title.as_deref(), *dw_data, data.clone(), *reply_at, *reply_dw, *timeout_ms, *want_bytes, *expect_reply)
@@ -713,14 +752,38 @@ impl Plug {
         let mut o = String::new();
         for (k, v) in std::mem::take(&mut s.now) {
             if s.last[k].as_ref() == Some(&v) { continue; }
-            o += &format!(",\"{}\":{v}", KEYS[k]);
+            if let Some(patch)=(k==UI && v.len()>1024 && s.rev!=0).then(||s.last[k].as_deref().and_then(|old|ui_patch(old,&v))).flatten() {
+                o+=&format!(",\"patch\":{patch}");
+            } else {
+                o += &format!(",\"{}\":{v}", KEYS[k]);
+            }
             s.last[k] = Some(v);
         }
-        if !o.is_empty() { out.push(format!("{{\"t\":\"out\",\"id\":{}{o}}}", quote(&s.id))); }
+        if !o.is_empty() {
+            if s.rev!=0 {o+=&format!(",\"rev\":{}",s.rev);}
+            out.push(format!("{{\"t\":\"out\",\"id\":{}{o}}}", quote(&s.id)));
+        }
         out.extend(s.sets.drain(..).map(|(_, line)| line));
         out.extend(s.hints.drain(..).map(|(_, line)| line));
         out.append(&mut s.says);
     }
+}
+
+/// Reduce IPC and main-process validation for large flat lists. Layout changes,
+/// unknown tags and column trees always send a full snapshot.
+fn ui_patch(old:&str,new:&str)->Option<String>{
+    use serde_json::Value;
+    let before:Vec<Value>=serde_json::from_str(old).ok()?;
+    let after:Vec<Value>=serde_json::from_str(new).ok()?;
+    if before.len()!=after.len() || after.len()>crate::panel::MAX {return None;}
+    let mut patch=vec![];
+    for (index,(a,b)) in before.iter().zip(&after).enumerate(){
+        let tag=b.get("tag")?.as_str()?;
+        if a["tag"]!=b["tag"] || crate::panel::tag(tag).is_none() || matches!(tag,"columns"|"col"|"end") {return None;}
+        if a!=b {patch.push(serde_json::json!({"index":index,"row":b}));}
+    }
+    let data=serde_json::to_string(&patch).ok()?;
+    (data.len()<new.len()/2).then_some(data)
 }
 
 /// 给 PRELUDE 的底层接口；插件自己的代码拿不到这个对象
@@ -737,6 +800,12 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         Ok(())
     })?)?;
     let q = s.clone();
+    o.set("request", Function::new(c.clone(),move |v:String| -> bool {
+        let mut q=q.borrow_mut();
+        let rev=q.rev;
+        v.len()<=PEER_PUT && q.say("rpc",&format!(",\"rev\":{rev},\"body\":{}",quote(&v)))
+    })?)?;
+    let q=s.clone();
     o.set("notify", Function::new(c.clone(), move |t: String, sub: String, icon: String| q.borrow_mut().say("notify", &format!(",\"title\":{},\"sub\":{},\"icon\":{}", quote(&cut(&t, 80)), quote(&cut(&sub, 200)), quote(&cut(&icon, 16)))))?)?;
     let q = s.clone();
     o.set("open", Function::new(c.clone(), move |t: String, a: String| q.borrow_mut().say("open", &format!(",\"target\":{},\"args\":{}", quote(&cut(&t, 2000)), quote(&cut(&a, 2000)))))?)?;
@@ -879,6 +948,42 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     let q = s.clone();
     o.set("read", Function::new(c.clone(), move |c: Ctx<'js>, n: String| { let d = q.borrow().dir.clone(); read(&d, &n).map_err(|e| oops(&c, &e)) })?)?;
     let q = s.clone();
+    o.set("directory",Function::new(c.clone(),move |c:Ctx<'js>,call:u32,op:String,name:String|->rquickjs::Result<()> {
+        let grant={
+            let mut state=q.borrow_mut();
+            if !state.may("files") {return Err(oops(&c,"permissions=files"));}
+            if op=="choose" {
+                if state.last_pick.is_some_and(|t|t.elapsed().as_secs()<5){return Err(oops(&c,"picker throttled"));}
+                state.last_pick=Some(Instant::now());
+            }
+            if name.len()>1024 {return Err(oops(&c,"file name too long"));}
+            state.grant.get_or_insert_default().clone()
+        };
+        add(&q,"files",call,||Ok(Work::Directory{grant,op,name})).map_err(|e|oops(&c,&e))
+    })?)?;
+    let q=s.clone();
+    o.set("web",Function::new(c.clone(),move |c:Ctx<'js>,name:String,w:u32,h:u32|->rquickjs::Result<()> {
+        q.borrow_mut().web(&name,w,h).map_err(|e|oops(&c,&e))
+    })?)?;
+    let q=s.clone();
+    o.set("native",Function::new(c.clone(),move |c:Ctx<'js>,call:u32,method:String,arg:String|->rquickjs::Result<()> {
+        let permission=match method.as_str() {
+            "clipRead"|"clipWrite"=>"clipboard","screens"=>"layout","wallSet"=>"wallpaper","radio"|"mic"=>"devices",
+            "power"|"disk"=>"",_=>return Err(oops(&c,"unknown system request"))
+        };
+        add(&q,permission,call,||{
+            if arg.len()>FILE {return Err("size".into());}
+            Ok(Work::Native{method,arg})
+        }).map_err(|e|oops(&c,&e))
+    })?)?;
+    let q=s.clone();
+    o.set("file",Function::new(c.clone(),move |c:Ctx<'js>, call:u32, name:String, value:Option<String>| -> rquickjs::Result<()> {
+        add(&q,"files",call, || {
+            if !plain(&name) || name.len()>120 || value.as_ref().is_some_and(|v|v.len()>FILE) {return Err("invalid file or size".into());}
+            Ok(Work::File{name,value})
+        }).map_err(|e|oops(&c,&e))
+    })?)?;
+    let q=s.clone();
     o.set("run", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, cmd: String, secs: f64| -> rquickjs::Result<()> { add(&q, "run", call, || Ok(Work::Run { cmd, secs: secs.clamp(1.0, 60.0) as u32 })).map_err(|e| oops(&c, &e)) })?)?;
     let q = s.clone();
     o.set("fetch", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, url: String, method: String, h: Array<'js>, body: Option<String>| -> rquickjs::Result<()> {
@@ -939,149 +1044,78 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
     })?)?;
     Ok(o)
 }
+// Blocking Windows APIs run on the existing bounded asynchronous worker queue.
+fn native_job(dir:&Path,method:&str,arg:&str) -> Result<serde_json::Value,String> {
+    use serde_json::json;
+    use crate::{tasks,sys};
+    match method {
+        "clipRead"=>Ok(json!(tasks::clip_all().chars().take(32000).collect::<String>())),
+        "clipWrite"=>Ok(json!(tasks::copy_text(arg))),
+        "screens"=>Ok(json!(crate::view::displays().into_iter().map(|s|json!({
+            "id":crate::view::tag(&s.id),"primary":s.primary,"hz":s.hz,"dpi":s.dpi,
+            "x":s.rect.left,"y":s.rect.top,"w":s.rect.right-s.rect.left,"h":s.rect.bottom-s.rect.top
+        })).collect::<Vec<_>>())),
+        "power"=>Ok(json!({"saver":sys::saver(),"battery":sys::battery_info().map(|b|json!({"percent":b.pct,"ac":b.ac,"charging":b.charging,"seconds":b.left,"watts":b.watt}))})),
+        "disk" if arg.len()==1 && arg.as_bytes()[0].is_ascii_alphabetic()=>{
+            let path=windows::core::HSTRING::from(format!("{arg}:\\"));
+            let(mut free,mut total)=(0,0);
+            unsafe {windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&path,Some(&mut free),Some(&mut total),None).map_err(|e|e.to_string())?;}
+            Ok(json!({"free":free,"total":total}))
+        }
+        "wallSet" if plain(arg) && ["jpg","bmp","png","jpeg"].contains(&arg.rsplit('.').next().unwrap_or("").to_lowercase().as_str()) => {
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let f=dir.join(arg);
+            if !f.is_file() {return Err("image unavailable".into());}
+            let path=windows::core::HSTRING::from(f.as_os_str());
+            unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER,0,Some(path.as_ptr() as *mut _),SPIF_SENDCHANGE|SPIF_UPDATEINIFILE).map_err(|e|e.to_string())?; }
+            Ok(json!(true))
+        }
+        "radio" if matches!(arg,"wifi:on"|"wifi:off"|"bluetooth:on"|"bluetooth:off")=>{
+            sys::set_radio(arg.starts_with("wifi"),arg.ends_with(":on"));Ok(json!(true))
+        }
+        "mic"=>{
+            use windows::Win32::System::Com::*;
+            let init=unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.is_ok();
+            let result=sys::mic_mute(arg.parse().ok());
+            if init {unsafe{CoUninitialize()};}
+            Ok(json!(result))
+        }
+        _=>Err("invalid argument".into())
+    }
+}
+
+// Plugin-owned files, kept separate from storage and host metadata.
+fn plugin_file(root: &Path, name:&str, value:Option<&str>) -> Result<String,String> {
+    use std::os::windows::fs::MetadataExt;
+    use std::io::Read;
+    if !plain(name) || root.as_os_str().is_empty() {return Err("invalid path".into());}
+    let dir=root.join("files");
+    std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+    let file=dir.join(name);
+    for path in [root,dir.as_path(),file.as_path()] {
+        if std::fs::symlink_metadata(path).is_ok_and(|m|m.file_attributes() & 0x400 !=0) {return Err("reparse point".into());}
+    }
+    if let Some(body)=value {
+        if body.len()>FILE {return Err("size".into());}
+        std::fs::write(file,body).map_err(|e|e.to_string())?;
+        Ok(String::new())
+    } else {
+        let mut data=String::new();
+        std::fs::File::open(file).map_err(|e|e.to_string())?.take(FILE as u64+1).read_to_string(&mut data).map_err(|e|e.to_string())?;
+        if data.len()>FILE {return Err("size".into());}
+        Ok(data)
+    }
+}
 fn add(s: &Share, perm: &str, call: u32, f: impl FnOnce() -> Result<Work, String>) -> Result<(), String> {
     let mut s = s.borrow_mut();
-    if !s.may(perm) { return Err(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + perm); }
+    if !perm.is_empty() && !s.may(perm) { return Err(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + perm); }
     if s.jobs.len() >= WAIT { return Err(tr("排队的请求太多", "Too many pending requests")); }
     s.jobs.push_back(Job { call, work: f()? });
     Ok(())
 }
 
 /// 先留好 JSON 等原来的函数：插件改了全局对象也只影响它自己。内容一律由这里转成 JSON 再交出去，伪造不了别的消息
-const PRELUDE: &str = r#"(function (n, info) {
-'use strict';
-const { parse, stringify } = JSON, S = String;
-const i = parse(info), on = new Map(), timers = new Map(), calls = new Map();
-let seq = 0;
-const data = Object.create(null);
-try { Object.assign(data, parse(n.saved)); } catch {}
-const has = k => Object.prototype.hasOwnProperty.call(data, k);
-const put = (k, v) => n.put(k, stringify(v === undefined ? null : v) ?? 'null');
-const list = (k, v) => { if (!Array.isArray(v)) throw new TypeError('array expected'); put(k, v); };
-const text = v => v == null ? '' : S(v);
-const save = () => n.store(stringify(data));
-const call = f => new Promise((ok, no) => { const id = ++seq; f(id); calls.set(id, { ok, no }); });
-const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const b64enc = bytes => {
-  let o = '';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const a = bytes[i], b = i + 1 < bytes.length ? bytes[i + 1] : 0, c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-    const v = (a << 16) | (b << 8) | c;
-    o += B64[(v >> 18) & 63] + B64[(v >> 12) & 63] + (i + 1 < bytes.length ? B64[(v >> 6) & 63] : '=') + (i + 2 < bytes.length ? B64[v & 63] : '=');
-  }
-  return o;
-};
-const b64dec = s => {
-  const c = new Int8Array(128).fill(-1);
-  for (let i = 0; i < 64; i++) c[B64.charCodeAt(i)] = i;
-  const len = s.length, pad = s.endsWith('==') ? 2 : s.endsWith('=') ? 1 : 0;
-  const out = new Uint8Array((len >> 2) * 3 - pad);
-  let p = 0;
-  for (let i = 0; i < len; i += 4) {
-    const v = (c[s.charCodeAt(i)] << 18) | (c[s.charCodeAt(i + 1)] << 12) | ((Math.max(0, c[s.charCodeAt(i + 2)])) << 6) | Math.max(0, c[s.charCodeAt(i + 3)]);
-    out[p++] = (v >> 16) & 255;
-    if (p < out.length) out[p++] = (v >> 8) & 255;
-    if (p < out.length) out[p++] = v & 255;
-  }
-  return out;
-};
-const toBytes = x => x instanceof Uint8Array ? x : ArrayBuffer.isView(x) ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : new Uint8Array(x);
-const desk = {
-  lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
-  bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
-  layer: (name, v) => {
-    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)},${v.screen === undefined ? '' : '@' + S(v.screen ?? '').replaceAll(',', '')}`;
-    n.layer(S(name), stringify(v ?? null), m);
-  },
-  dock: { poke: (id, v) => { const no = v == null || v.x == null && v.y == null; n.poke(Number(id), no ? NaN : Number(v.x) || 0, no ? NaN : Number(v.y) || 0, S(v?.screen ?? '')); } },
-  peers: (id = '') => parse(n.peers(text(id))),
-  send: (to, v) => n.send(S(to), stringify(v === undefined ? null : v) ?? 'null'),
-  hints: (k, v) => n.hints(S(k), stringify(Array.isArray(v) ? v : []) ?? '[]'),
-  notify: v => { if (typeof v !== 'object' || !v) v = { title: v }; n.notify(text(v.title), text(v.sub), text(v.icon)); },
-  open: (t, a) => n.open(text(t), text(a)),
-  set: (k, v) => n.set(S(k), v == null ? '' : typeof v === 'boolean' ? (v ? '1' : '0') : S(v)),
-  on(name, fn) {
-    if (typeof fn !== 'function') throw new TypeError('function expected');
-    if (name === 'peers') n.wantPeers(true);
-    if (!on.has(name)) on.set(name, []);
-    on.get(name).push(fn);
-    return () => {
-      on.set(name, on.get(name).filter(f => f !== fn));
-      if (name === 'peers' && !on.get(name).length) n.wantPeers(false);
-    };
-  },
-  storage: {
-    get: (k, d) => has(k) ? data[k] : d,
-    set(k, v) { const had = has(k), old = data[k]; data[k] = v; try { save(); } catch (e) { if (had) data[k] = old; else delete data[k]; throw e; } },
-    remove(k) { delete data[k]; save(); },
-  },
-  readText: f => n.read(S(f)),
-  run: (cmd, o) => call(id => n.run(id, S(cmd), Number(o?.timeout ?? 10) || 10)).then(r => r.body),
-  ipc: {
-    copyData(o = {}) {
-      const wantBytes = o.encoding === 'bytes';
-      const hasRaw = o.data != null;
-      let reqText = null, reqB64 = null;
-      if (hasRaw) reqB64 = b64enc(toBytes(o.data));
-      else reqText = o.text == null ? '' : S(o.text);
-      const replyAt = o.replyAt == null ? -1 : Number(o.replyAt);
-      const replyDw = o.replyDwData == null ? -1 : Number(o.replyDwData);
-      const timeout = o.timeout == null ? 1500 : Number(o.timeout);
-      const expectReply = o.expectReply !== false;
-      return call(id => n.copyData(id, { class: S(o.class ?? ''), title: o.title == null ? null : S(o.title), dwData: Number(o.dwData ?? 0), text: reqText, b64: reqB64, replyAt: replyAt, replyDwData: replyDw, timeout: timeout, wantBytes: wantBytes, expectReply: expectReply })).then(r => {
-        const p = parse(r.body);
-        return { found: p.found, sent: p.sent, replied: p.replied, result: p.result, error: p.error, dwData: p.dwData, text: p.text, bytes: wantBytes && p.replied ? b64dec(p.b64) : null, truncated: p.truncated };
-      });
-    },
-    pipe(o = {}) {
-      const wantBytes = o.encoding === 'bytes';
-      const writeOnly = !!o.writeOnly;
-      let reqText = null, reqB64 = null;
-      if (o.data != null) reqB64 = b64enc(toBytes(o.data));
-      else reqText = o.text == null ? '' : S(o.text);
-      return call(id => n.pipe(id, { name: S(o.name ?? ''), text: reqText, b64: reqB64, messageMode: o.messageMode !== false, writeOnly, timeout: o.timeout == null ? 1500 : Number(o.timeout), wantBytes: wantBytes })).then(r => {
-        const p = parse(r.body);
-        return { found: p.found, ok: p.ok, error: p.error, text: p.text, bytes: wantBytes && p.ok && !writeOnly ? b64dec(p.b64) : null, truncated: p.truncated };
-      });
-    },
-    listPipes: prefix => call(id => n.listPipes(id, S(prefix ?? ''))).then(r => parse(r.body)),
-  },
-};
-const wait = (fn, ms, args, again) => {
-  if (typeof fn !== 'function') throw new TypeError('function expected');
-  const id = ++seq;
-  n.timer(id, Number(ms) || 0, again);
-  timers.set(id, { fn, args, again });
-  return id;
-};
-const stop = id => { if (timers.delete(id)) n.untimer(id); };
-const show = v => { if (typeof v === 'string') return v; if (v instanceof Error) return `${v.name}: ${v.message}\n${v.stack}`; try { return stringify(v) ?? S(v); } catch { return S(v); } };
-const log = l => (...a) => n.log(l, a.map(show).join(' '));
-Object.assign(globalThis, {
-  desk,
-  console: { log: log('info'), info: log('info'), debug: log('info'), warn: log('warn'), error: log('error') },
-  setTimeout: (f, ms, ...a) => wait(f, ms, a, false), setInterval: (f, ms, ...a) => wait(f, ms, a, true), clearTimeout: stop, clearInterval: stop,
-  fetch: (url, o = {}) => call(id => {
-    const h = [];
-    for (const [k, v] of Object.entries(o.headers ?? {})) h.push(S(k), S(v));
-    n.fetch(id, S(url), S(o.method ?? 'GET').toUpperCase(), h, o.body == null ? null : typeof o.body === 'string' ? o.body : stringify(o.body));
-  }).then(r => ({ ok: r.code >= 200 && r.code < 300, status: r.code, text: async () => r.body, json: async () => parse(r.body) })),
-});
-return {
-  event(name, json) {
-    const d = parse(json);
-    if (name === 'set') Object.assign(desk.settings, d);
-    if (name === 'theme') desk.dark = !!d.dark;
-    // 一个处理函数出错，其余的照常；超时的中断不会被 catch 拦下
-    const back = [];
-    for (const f of on.get(name) ?? []) try { back.push(f(d)); } catch (e) { n.fail(e); }
-    // 搜索的返回值就是结果，可以是 Promise；什么都没返回算没有结果
-    if (name === 'search') Promise.all(back).then(v => n.found(d.n, stringify(v.flatMap(x => x ?? []).slice(0, 6))));
-  },
-  fire(id) { const t = timers.get(id); if (!t) return; if (!t.again) timers.delete(id); t.fn(...t.args); },
-  done(id, ok, code, body) { const c = calls.get(id); calls.delete(id); if (ok) c?.ok({ code, body }); else c?.no(new Error(body)); },
-};
-})"#;
+const PRELUDE: &str = include_str!("plugin/runtime.js");
 
 // ---------- 循环 ----------
 
@@ -1121,6 +1155,7 @@ impl Host {
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
     fn unload(&mut self, id: &str) {
+        if let Some(p)=self.at(id).filter(|p|p.strikes<STRIKES) {p.event("unload","{}");}
         self.list.retain(|p| p.s.borrow().id != id);
         if self.peer_layers.borrow_mut().remove(id).is_some() {
             let mut d = self.peers_dirty.borrow_mut();
@@ -1311,6 +1346,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn island_provider_js() {
+        let mut t=T::new("orbit");
+        assert!(t.load("orbit",include_str!("../examples/plugins/island-orbit/main.js"),"\"island\"").is_empty());
+        let s=t.send(r#"{"t":"event","id":"orbit","name":"islandState","data":{"rev":6,"width":180,"height":32,"focus":"timer","activities":[{"id":"timer","text":"time","level":"active"}]}}"#);
+        let Some(crate::live::Msg{what:crate::live::What::Out(out),..})=crate::live::parse(&s) else {panic!("{s}")};
+        let mut p=crate::plugin::test_plugin("orbit","api=10\nprovides=island-host");
+        p.ext.apply(out.extra);
+        let frame=p.ext.frame().unwrap();
+        assert_eq!(frame.rev,6);
+        assert_eq!(frame.compact.len(),3);
+        assert_eq!(frame.draw.len(),2);
+        let s=t.send(r#"{"t":"event","id":"orbit","name":"islandState","data":{"rev":7,"width":480,"height":240,"expanded":true,"focus":"timer","activities":[{"id":"timer","text":"time","level":"active"},{"id":"music","text":"radio","level":"passive"}]}}"#);
+        let Some(crate::live::Msg{what:crate::live::What::Out(out),..})=crate::live::parse(&s) else {panic!("{s}")};
+        p.ext.apply(out.extra);
+        let frame=p.ext.frame().unwrap();
+        assert_eq!(frame.rev,7);
+        assert!(frame.compact.is_empty());
+        assert_eq!(frame.header.len(),4);
+        assert_eq!(frame.buttons.len(),2);
+        let o=t.act("orbit","focus.1");
+        assert!(o.contains("islandFocus") && o.contains("music"),"{o}");
+    }
+    #[test]
+    fn workbench_commands_and_host_response() {
+        let mut t=T::new("workbench");
+        let o=t.load("workbench",include_str!("../examples/plugins/workbench/main.js"),"\"bus\"");
+        assert!(o.contains("refresh")&&o.contains("stats"),"{o}");
+        let o=t.send(r#"{"t":"event","id":"workbench","name":"response","data":{"seq":1,"value":{"cpu":13,"mem":42}}}"#);
+        assert!(o.contains("CPU 13%") && o.contains("RAM 42%") && o.contains("columns") && o.contains("memory"),"{o}");
+        assert!(t.act("workbench","refresh").contains("stats"));
+        assert!(t.send(r#"{"t":"event","id":"workbench","name":"metrics","data":{}}"#).contains("MiB"));
+    }
+    #[test]
+    fn services_require_an_explicit_caller() {
+        let mut t=T::new("service");
+        t.load("a","desk.plugins.expose('read',['b'],()=>12345)","\"bus\"");
+        let ask=r#"{"t":"event","id":"a","name":"bus","data":{"kind":"call","name":"read","from":"other","token":"1"}}"#;
+        let o=t.send(ask);
+        assert!(o.contains("unavailable")&&!o.contains("12345"),"{o}");
+        assert!(t.send(&ask.replace("other","b")).contains("12345"));
+    }
+    #[test]
+    fn files_scope_and_native_permissions() {
+        let mut t=T::new("native-scope");
+        let o=t.load("a","try{await desk.clipboard.readText()}catch(e){desk.bar({text:String(e)})}","");
+        assert!(o.contains("clipboard"),"{o}");
+        assert!(plugin_file(&t.dir,"../escape",Some("abc")).is_err());
+        plugin_file(&t.dir,"abc.txt",Some("ok")).unwrap();
+        assert_eq!(plugin_file(&t.dir,"abc.txt",None).unwrap(),"ok");
+    }
+    #[test]
+    fn structured_ui_and_actions() {
+        let mut t=T::new("tree");
+        let s=t.load("a",r#"desk.panel({type:"column",children:[{id:"label",text:"first"},{type:"button",text:"ok",onClick:()=>desk.ui.update("label",{text:"second"})}]});"#,"");
+        assert!(s.contains("first"),"{s}");
+        assert!(t.act("a","@ui/0").contains("second"));
+    }
     #[test]
     fn output() {
         let mut t = T::new("output");
@@ -1546,7 +1639,7 @@ mod tests {
         t.load("a", src, "");
         t.send(r#"{"t":"reset","id":"a","rev":7}"#);
         assert_eq!(t.act("a", ""), r#"{"t":"set","id":"a","rev":7,"k":"a","v":"2"}"#);
-        assert_eq!(t.send(r#"{"t":"event","id":"a","name":"set","data":{"a":"2"}}"#), r#"{"t":"out","id":"a","bar":{"text":"2"}}"#);
+        assert_eq!(t.send(r#"{"t":"event","id":"a","name":"set","data":{"a":"2"}}"#), r#"{"t":"out","id":"a","bar":{"text":"2"},"rev":7}"#);
         // 大量日志不能挤掉同轮里的 desk.set，带换行文本也不能在剥离控制字符前被截短。
         t.load("c", "desk.on('act', () => { for (let i = 0; i < 120; i++) console.log(i); desk.set('txt', 'a\\n'.repeat(200)); });", "");
         let flood = t.act("c", "");

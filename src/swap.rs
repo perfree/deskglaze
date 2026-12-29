@@ -1,7 +1,8 @@
 //! 直接上屏：画好的内容留在显卡里交给系统合成器，不读回内存。
 //! 分层窗口每帧要等显卡画完、读回、再整块交出去，高刷新率屏幕上这一趟就用掉大半帧；重画多、面积大的设置窗口走这里。
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -16,7 +17,7 @@ pub struct Swap {
     face: Option<Face>,
 }
 /// 画面。keep 是完整的一份：交换链的几张缓冲轮流用，只画一块时别处要靠它补齐
-struct Face { dev: ID3D11Device, chain: IDXGISwapChain1, keep: ID3D11Texture2D, w: u32, h: u32 }
+struct Face { dev: ID3D11Device, chain: IDXGISwapChain1, keep: ID3D11Texture2D, target: ID2D1Bitmap1, w: u32, h: u32 }
 
 fn none() -> windows::core::Error { windows::core::Error::empty() }
 
@@ -35,12 +36,14 @@ impl Swap {
     }
     /// 手里有没有这么大的完整画面；没有就不能只画一块
     pub fn ready(&self, dev: &ID3D11Device, w: i32, h: i32) -> bool { self.face.as_ref().is_some_and(|f| f.dev == *dev && (f.w, f.h) == (w as u32, h as u32)) }
-    fn face(&mut self, dev: &ID3D11Device, w: u32, h: u32) -> Result<&Face> {
-        if !self.ready(dev, w as i32, h as i32) {
+    pub fn bind(&mut self, dev: &ID3D11Device, dc: &ID2D1DeviceContext, w: i32, h: i32) -> Result<()> {
+        if !self.ready(dev, w, h) {
+            let (w, h) = (w as u32, h as u32);
             unsafe {
                 let mut keep = None;
                 dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, CPUAccessFlags: 0, MiscFlags: 0 }, None, Some(&mut keep))?;
                 let keep = keep.ok_or_else(none)?;
+                let target = crate::gfx::target_bitmap(dc, &keep)?;
                 let chain = match self.face.take() {
                     Some(f) if f.dev == *dev => { f.chain.ResizeBuffers(0, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?; f.chain }
                     _ => {
@@ -51,16 +54,16 @@ impl Swap {
                         c
                     }
                 };
-                self.face = Some(Face { dev: dev.clone(), chain, keep, w, h });
+                self.face = Some(Face { dev: dev.clone(), chain, keep, target, w, h });
             }
         }
-        self.face.as_ref().ok_or_else(none)
+        unsafe { dc.SetTarget(&self.face.as_ref().ok_or_else(none)?.target); }
+        Ok(())
     }
-    /// 把 tex 左上角那一块放到 at 处，显示出来
-    pub fn present(&mut self, dev: &ID3D11Device, ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, at: RECT, w: i32, h: i32) -> Result<()> {
-        let f = self.face(dev, w as u32, h as u32)?;
+    /// 保留完整画面供下一次局部重画，交换链只负责上屏。
+    pub fn present(&self, ctx: &ID3D11DeviceContext) -> Result<()> {
+        let f = self.face.as_ref().ok_or_else(none)?;
         unsafe {
-            ctx.CopySubresourceRegion(&f.keep, 0, at.left as u32, at.top as u32, 0, tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: (at.right - at.left) as u32, bottom: (at.bottom - at.top) as u32, back: 1 }));
             ctx.CopyResource(&f.chain.GetBuffer::<ID3D11Texture2D>(0)?, &f.keep);
             f.chain.Present(0, DXGI_PRESENT(0)).ok()
         }
@@ -81,7 +84,7 @@ impl Swap {
         Ok(())
     }
     /// 自检用：读回完整画面
-    #[cfg(feature = "shot")]
+    #[cfg(any(test, feature = "shot"))]
     pub fn read(&self, to: &mut [u8]) {
         let Some(f) = &self.face else { return };
         unsafe {

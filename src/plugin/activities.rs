@@ -1,0 +1,151 @@
+//! Public island v1. Providers receive a read-only projection. Native actions,
+//! per-plugin canvases, overflow pages, focus and urgent alerts stay with the host.
+use super::{Host, Level, ISLE_MUSIC};
+use serde_json::{Value,json};
+
+impl Host {
+    pub fn activities(&self) -> Vec<Value> {
+        self.isle_line().into_iter().filter(|id| *id != ISLE_MUSIC).filter_map(|id| {
+            let p = self.list.iter().find(|p|p.id==id && !p.too_new())?;
+            let level = match p.on_isle()? {
+                Level::Passive=>"passive",Level::Active=>"active",Level::Urgent=>"urgent"
+            };
+            let line = p.isle_bar();
+            Some(json!({"id":id,"level":level,"text":line.text,"sub":p.isle.as_ref().map(|s|&s.sub),
+                "icon":format!("{:X}",line.icon),"color":line.color.map(|c|format!("#{c:06X}")),
+                "value":line.value,"canvas":!p.isle_draw().is_empty()}))
+        }).collect()
+    }
+    pub fn publish_island(&mut self, focus: &str, open: bool, size: (f32,f32)) {
+        let Some(p) = self.isle().filter(|p|p.may("island") && !p.js.is_empty() && self.live.has(&p.id)) else {
+            self.island_snapshot.clear();
+            return;
+        };
+        let id = p.id.clone();
+        let state = json!({"version":1,"provider":id,"activities":self.activities(),"focus":focus,
+            "expanded":open,"width":size.0.round(),"height":size.1.round()});
+        let mut payload = state.to_string();
+        if self.island_snapshot == payload {return;}
+        self.island_snapshot = payload.clone();
+        self.island_rev = self.island_rev.wrapping_add(1);
+        payload.pop();
+        payload.push_str(&format!(",\"rev\":{}}}",self.island_rev));
+        self.live.event(&id,"islandState",&payload);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::{test_plugin as plug,LEGACY_ISLE as ISLE,ISLE_PREFS,ISLE_ORDER,PROVIDER,Place};
+    #[test]
+    fn island_options_and_preferences_are_independent() {
+        let ini = "api=10\nopt_shape=1\nprovides=island-host\nflash_idle=1";
+        for id in ["island", "custom"] {
+            let p = plug(id, ini);
+            let opts = p.ext.island.as_ref().unwrap();
+            assert_eq!(opts.option("shape"), Some("1"));
+            assert!(opts.enabled("idle") && !opts.enabled("hist"));
+            assert!(!p.joins());
+        }
+        let c = crate::config::Config::parse("set=island|:order|timer,old\nset=island|shape|1\nset=island|:provider|custom");
+        assert_eq!(c.val(ISLE_PREFS,ISLE_ORDER), Some("timer,old"));
+        assert_eq!(c.val(ISLE_PREFS,PROVIDER), Some("custom"));
+        assert_eq!(c.val(ISLE,"shape"), Some("1"));
+        assert!(plug("other","text=clock\nflash_hist=1").ext.island.is_none());
+    }
+
+    #[test]
+    fn only_selected_provider_receives_media_and_animation_updates() {
+        let mut h = Host::default();
+        h.list = vec![plug("a", "api=10\nprovides=island-host\nlyrics=online"), plug("b","api=10\nprovides=island-host")];
+        h.sets.push((ISLE_PREFS.into(), PROVIDER.into(), "b".into()));
+        h.tick(Default::default(),false,false,false);
+        assert_eq!(h.media_needs(), (true,true,false));
+        assert_eq!(h.at(Place::Island).count(), 1);
+        h.media_changed();
+        assert!(h.list[0].next.is_none() && h.list[1].next.is_some());
+        h.list[1].on = false;
+        h.tick(Default::default(),false,false,false);
+        assert_eq!(h.media_needs(), (true,true,true));
+    }
+
+    #[test]
+    fn changing_provider_preserves_activity_state_and_order() {
+        let mut h=Host::default();
+        h.list=vec![plug(ISLE,"place=island"),plug("other",include_str!("../../examples/plugins/island-orbit/plugin.ini")),
+            plug("old","place=island"),plug("tool","api=10\ncontribute=island:focus"),plug("off","island=1")];
+        h.list[2].bar.text="old entry".into();
+        h.list[3].put_isle(crate::panel::isle("focus | level=urgent value=70"),true,0);
+        h.list[4].put_isle(crate::panel::isle("private"),true,0);
+        h.list[4].isle_ok=false;
+        h.sets.push((ISLE_PREFS.into(),ISLE_ORDER.into(),"tool,:music,old".into()));
+        assert_eq!(h.isle().unwrap().id,ISLE);
+        let before=h.activities();
+        assert_eq!(before.len(),2);
+        assert_eq!(before[0]["level"],"urgent");
+        assert_eq!(before[0]["value"],70);
+        assert_eq!(before[1]["level"],"passive");
+        h.sets.push((ISLE_PREFS.into(),PROVIDER.into(),"other".into()));
+        assert_eq!(h.isle().unwrap().id,"other");
+        assert_eq!(h.activities(),before);
+        h.list[1].api=999;
+        assert_eq!(h.isle().unwrap().id,ISLE);
+        h.list[0].on=false;
+        assert!(h.isle().is_none());
+        h.list[1].api=10;
+        assert_eq!(h.activities(),before);
+        h.list[3].put_isle(None,true,0);
+        assert_eq!(h.activities().len(),1);
+    }
+
+    #[test]
+    fn one_runtime_multiple_surfaces() {
+        let mut p=plug("monitor",include_str!("../../examples/plugins/workbench/plugin.ini"));
+        assert!(p.has_dock() && p.joins() && p.shape.is_some() && p.place==Place::Bar);
+        let Some(crate::live::Msg{what:crate::live::What::Out(out),..})=crate::live::parse(
+            r#"{"t":"out","id":"monitor","bar":{"text":"CPU"},"extra":{"dock":{"memory":{"text":"RAM","value":122}}},"island":{"text":"task","draw":["circle 8 8 4 accent"]}}"#
+        ) else {panic!()};
+        p.put(*out,true);
+        assert_eq!(p.bar.text,"CPU");
+        let dock=p.ext.dock_line.as_ref().unwrap();
+        assert_eq!(dock.text,"RAM");
+        assert_eq!(dock.value,Some(100));
+        assert!(!p.isle_draw().is_empty());
+        assert_eq!(p.ext.commands().count(),1);
+    }
+
+    #[test]
+    fn two_surfaces_have_independent_order_and_visibility() {
+        let mut h=Host::default();
+        let m="api=10\ncontribute=dock:d\ncontribute=bar:b";
+        h.list=vec![plug("alpha",m),plug("beta",m)];
+        let enabled=["alpha".to_string(),"beta".to_string()];
+        h.set(&[(":dock".into(),":order".into(),"beta,alpha".into())]);
+        assert_eq!(h.dock_order(&enabled),[1,0]);
+        assert_eq!(h.lineup(&enabled,Place::Bar),[0,1]);
+        h.set(&[("beta".into(),":dock".into(),"0".into())]);
+        assert_eq!(h.dock_order(&enabled),[0]);
+        assert_eq!(h.lineup(&enabled,Place::Bar),[0,1]);
+    }
+    #[test]
+    fn newer_runs_invalidate_old_tasks() {
+        let mut p=plug("generation-test","run=sample");
+        p.reset();
+        let old=p.task("refresh","");
+        p.reset();
+        assert_ne!(p.generation,old.generation);
+        assert!(!p.busy);
+    }
+    #[test]
+    fn replacement_uses_user_order_and_falls_back() {
+        let mut h=Host::default();
+        h.list=vec![plug("a","replaces=clock"),plug("z","replaces=clock")];
+        for p in &mut h.list {p.bar.text="clock".into();}
+        let mut c=crate::config::Config::default();
+        c.plugins=vec!["z".into(),"a".into()];
+        assert_eq!(h.replacement(&c,"clock"),Some(1));
+        h.list[1].bar.text.clear();
+        assert_eq!(h.replacement(&c,"clock"),Some(0));
+    }
+}

@@ -80,14 +80,16 @@ fn pack<W: Write>(mut c: Config, home: &Path, to: W, max: usize, count: usize) -
     v.add("config.ini".into(), c.text().as_bytes())?;
     v.zip.end()
 }
+fn write_zip(c: Config, home: &Path, file: std::fs::File) -> Io<()> {
+    let mut f = pack(c, home, std::io::BufWriter::with_capacity(256 * 1024, file), MAX, COUNT)?;
+    f.flush()?;
+    f.get_ref().sync_all()
+}
 /// 打包成文件。写完才换掉同名的旧备份，中途出错旧的还在
 fn write(c: Config, home: &Path, to: &Path) -> Io<()> {
     let tmp = to.with_file_name(format!("{PART}{}.part", std::process::id()));
     let put = || {
-        let mut f = pack(c, home, std::io::BufWriter::with_capacity(256 * 1024, std::fs::File::create(&tmp)?), MAX, COUNT)?;
-        f.flush()?;
-        f.get_ref().sync_all()?;
-        drop(f);
+        write_zip(c, home, std::fs::File::create(&tmp)?)?;
         std::fs::rename(&tmp, to)
     };
     let r = put();
@@ -267,8 +269,14 @@ pub fn told(r: Result<String, String>) -> bool {
 }
 /// 全部设置打包成临时文件，交给 f 上传，完了就删
 pub fn packed(c: Config, f: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
-    let p = dir().join(UPLOAD);
-    let r = write(c, &dir(), &p).map_err(|e| e.to_string()).and_then(|_| f(&p));
+    pack_upload(c, &dir(), f)
+}
+fn pack_upload(c: Config, home: &Path, f: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    // 这里只供上传，不会覆盖用户导出的文件。使用启动时 recover 能识别的固定名字，
+    // 打包中断也不会按进程号留下大份 .part。不要打开或删除别的任务已经建好的文件。
+    let p = home.join(UPLOAD);
+    let file = std::fs::File::create_new(&p).map_err(|e| e.to_string())?;
+    let r = write_zip(c, home, file).map_err(|e| e.to_string()).and_then(|_| f(&p));
     let _ = std::fs::remove_file(&p);
     r
 }
@@ -390,6 +398,27 @@ mod tests {
         }
         fn load(&self, z: &[u8]) -> Io<()> { let f = self.root.join("in.zip"); std::fs::write(&f, z).unwrap(); import(&self.home, |_| Ok(f)) }
         fn zip(&self, v: &[(&str, &[u8])]) -> Io<()> { self.load(&crate::update::stored(v)) }
+    }
+
+    #[test]
+    fn upload_uses_one_recoverable_file() {
+        let t = T::new("upload");
+        let before = t.all();
+        for result in [Ok(()), Err("offline".to_string())] {
+            let r = pack_upload(Config::default(), &t.home, |p| {
+                assert_eq!(p, t.home.join(UPLOAD));
+                assert!(std::fs::read(p).unwrap().starts_with(b"PK"));
+                assert_eq!(t.all().len(), before.len() + 1);
+                result.clone()
+            });
+            assert_eq!(r, result);
+            assert_eq!(t.all(), before);
+        }
+        t.set(UPLOAD, "unfinished");
+        assert!(pack_upload(Config::default(), &t.home, |_| panic!()).is_err());
+        assert_eq!(t.get(UPLOAD).as_deref(), Some("unfinished"));
+        recover(&t.home);
+        assert_eq!(t.all(), before);
     }
 
     #[test]

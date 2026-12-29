@@ -32,6 +32,7 @@ static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::n
 
 thread_local! {
     /// 耗时探针（毫秒）：0 排版 1 绘制 2 取像素 3 提交 4 画了几次 5 只挪位置的提交 6 其中底板 7 绑定画布 8 收尾
+    pub static APP_LAP: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     pub static LAP: std::cell::Cell<[f32; 9]> = const { std::cell::Cell::new([0.0; 9]) };
 }
 pub fn lap(i: usize, t: Instant) -> Instant { let mut v = LAP.get(); v[i] += t.elapsed().as_secs_f32() * 1000.0; LAP.set(v); Instant::now() }
@@ -110,6 +111,35 @@ pub fn run() {
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
         match k {
+            "guide" => {
+                use settings::onboarding::Action;
+                let mut old = None;
+                with(|a| {
+                    old = Some(a.cfg.clone());
+                    settings::onboarding::prepare(&mut a.cfg);
+                    a.open_guide();
+                });
+                for i in 0..=7 {
+                    with(|a| a.in_prefs(|a| a.setting(popup::Act::Guide(if i == 7 { Action::News } else { Action::Step(i) }))));
+                    pump(650);
+                    save(&format!("guide-{i}"));
+                }
+                with(|a| {
+                    // 走实际的设置事件分发，不向系统申请权限或修改登录项。
+                    let safe = a.cfg.clone();
+                    a.in_prefs(|a| {
+                        for action in [Action::Skip, Action::Start, Action::Step(1), Action::Layout(1),
+                            Action::Step(3), Action::Spot(4), Action::Settings(settings::APPS),
+                            Action::Resume, Action::Step(4), Action::Toggle("admin"), Action::Skip] {
+                            a.run(popup::Act::Guide(action));
+                        }
+                    });
+                    assert_eq!(a.cfg, safe);
+                    assert!(a.prefs.as_ref().is_some_and(|p| p.guide.is_none() && p.tab == settings::APPS));
+                    a.cfg = old.take().unwrap();
+                    a.draw_prefs();
+                });
+            }
             // 开始菜单固定的应用，和用快捷键打开指定样式
             "startpins" => {
                 let was = { let mut n = 0; with(|a| n = a.cfg.apps_view); n };
@@ -844,6 +874,41 @@ pub fn run() {
                     say("菜单边缘重入、相邻切换、再次点击通过".into());
                 });
             }
+            // DESKGLAZE_SCREENS=1：只向测试实例注入桌面焦点和 Dock 空白点击，不动真实鼠标。
+            "screenfocus" => {
+                let desktop = unsafe { GetShellWindow() };
+                let list = |phase: &str| with(|a| a.each(|a| say(format!(
+                    "{phase} 屏={:?} {:?} x{} 全屏={} 顶栏={} Dock={}", a.at, a.screen, a.scale, a.full,
+                    a.bar.surf.shown.get() && !a.bar.hidden(), a.dock.visible_plate().is_some()))));
+                with(|a| a.check_full_for(desktop));
+                pump(400);
+                list("桌面焦点");
+                with(|a| for i in 0..a.rest.len() {
+                    a.at_view(Some(i), |a| {
+                        let Some(r) = a.dock.visible_plate() else { return say("副屏 Dock 不可见".into()) };
+                        let bounds = a.dock.surf.bounds();
+                        let y = (r.top + r.bottom) / 2 - bounds.top;
+                        let blank = (r.left + 1..r.right - 1).map(|x| x - bounds.left).find(|x| {
+                            let (u, v) = a.dock.pt(*x, y);
+                            a.dock.plate.has(u, v) && a.dock.at(u, v).is_none()
+                        });
+                        let Some(x) = blank else { return say("没有找到 Dock 空白处".into()) };
+                        a.dock_down(0, x, y);
+                        a.dock_up(0, x, y);
+                        say(format!("副屏 {i} 点击 Dock 空白处 ({x}, {y})"));
+                    });
+                });
+                with(|a| a.check_full_for(desktop));
+                pump(400);
+                list("点击后");
+                FULL.store(true, std::sync::atomic::Ordering::Relaxed);
+                with(|a| a.check_full_for(desktop));
+                list("模拟全屏");
+                FULL.store(false, std::sync::atomic::Ordering::Relaxed);
+                with(|a| a.check_full_for(desktop));
+                pump(900);
+                list("返回桌面");
+            }
             // 多显示器（先设 DESKGLAZE_SCREENS=1）：各屏的位置和内容、面板开在哪、开关、换主位
             "screens" => {
                 let inside = |s: RECT, f: &gfx::Surface| f.x >= s.left - 40 && f.y >= s.top - 40 && f.x + f.w <= s.right + 40 && f.y + f.h <= s.bottom + 40;
@@ -882,7 +947,7 @@ pub fn run() {
                 a.next_toast();
                 let at = |a: &app::App| a.toast.as_ref().map(|p| (p.surf.x, p.surf.y));
                 let was = at(a);
-                a.note(NOTE_GLASS);
+                a.draw_toast();
                 say(format!("横幅 {was:?} 重画后 {:?} 不变={}", at(a), was.is_some() && was == at(a)));
                 a.toast = None;
                 unsafe {
@@ -907,7 +972,7 @@ pub fn run() {
                 for i in all.iter().filter(|i| i.tier == 0) { match a.icons.app(&a.g, &i.target) { app::AppIcon::Ready(_) => n[0] += 1, app::AppIcon::Wait => n[1] += 1, app::AppIcon::Missing => { n[2] += 1; miss.push(i.name.clone()); } } }
                 say(format!("应用图标: 有 {} 等待 {} 无 {} {miss:?}", n[0], n[1], n[2]));
             }),
-            // 上屏约 1 秒：捕获里应该看不到我们自己（只比较像素差，不保存画面）
+            // 上屏约 1 秒：确认显示 Dock 后截图会变化（只比较像素差，不保存画面）
             "self" => {
                 let peek = || { let mut v = vec![]; with(|a| v = a.dock.surf.peek()); v };
                 let diff = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 12)).count() * 100 / (a.len() / 4).max(1);
@@ -920,7 +985,7 @@ pub fn run() {
                 let b = peek();
                 with(|a| a.dock.surf.show(false));
                 SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
-                say(format!("真玻璃={} 自然变化 {}% 显示 Dock 后截图变化 {}%", lens::on(), diff(&a0, &a1), diff(&a1, &b)));
+                say(format!("自然变化 {}% 显示 Dock 后截图变化 {}%", diff(&a0, &a1), diff(&a1, &b)));
             }
             "state" => with(|a| say(format!("面板={:?} 子菜单={} 设置={:?} 样式={} 可撤销={}", a.pop.as_ref().map(|p| p.kind.id()), a.sub.is_some(), a.prefs.as_ref().map(|p| p.tab), a.cfg.apps_view, a.undo.is_some()))),
             // 拖顶栏模块：mod:第几个/横,竖（逻辑像素，都是 0 就是点一下）
@@ -949,6 +1014,27 @@ pub fn run() {
                 with(|a| say(format!("拖模块 {m}: {seen:?} 已存盘={} 菜单={} 还在画={}", config::Config::load().zones == a.cfg.zones, matches!(a.pop, Some(popup::Popup { kind: popup::Kind::Menu(_), .. })), a.animating())));
             }
             "place" => { let (m, z) = v.split_once(',').unwrap_or((v, "0")); with(|a| a.run(popup::Act::Place(m.parse().unwrap_or(0), z.parse().unwrap_or(0)))); pump(300); with(|a| say(format!("选位置后 {:?} 面板={}", a.cfg.zones, a.pop.is_some()))); }
+            // 走设置页的鼠标捕获和按键事件，跨行选中前两行，再验证替换、撤销和重做。
+            "bugselect" => {
+                let mut field = None;
+                with(|a| if let Some(w) = &a.prefs {
+                    if let Some(r) = w.find(&|act| matches!(act, popup::Act::PlugFocus(k) if k == feedback::FOCUS)) {
+                        let pt = |x: f32, y: f32| (((r.x + x) * a.scale) as i32, ((r.y + y) * a.scale) as i32);
+                        field = Some((w.surf.hwnd.0 as isize, pt(12.0, 19.0), pt(r.w - 12.0, 38.0)));
+                    }
+                });
+                let Some((h, (x, y), (x2, y2))) = field else { say("找不到反馈框".into()); continue };
+                emit(Ev::Down(h, 0, x, y));
+                emit(Ev::Move(h, x2, y2));
+                emit(Ev::Up(h, 0, x2, y2));
+                pump(150);
+                save("selection");
+                for c in [b'X' as u16, 26, 25, 1, b'Y' as u16, 26] {
+                    emit(Ev::Char(h, c));
+                    pump(60);
+                    say(format!("反馈编辑 {c} {:?}", feedback::DRAFT.lock().unwrap().text));
+                }
+            }
             // 往反馈的描述框里打字，| 是回车
             "bug" => {
                 let mut h = 0;
@@ -1210,6 +1296,7 @@ pub fn run() {
                 let run = |name: &str, ms: u128, act: &mut dyn FnMut()| {
                     if !v.is_empty() && !name.contains(v) { act(); pump(ms as u64); return; }
                     LAP.set([0.0; 9]);
+                    APP_LAP.set([0.0; 4]);
                     let t0 = Instant::now();
                     act();
                     let (first, l0) = (t0.elapsed().as_secs_f32() * 1000.0, LAP.get());
@@ -1217,7 +1304,7 @@ pub fn run() {
                     while t0.elapsed().as_millis() < ms {
                         let mut m = MSG::default();
                         let t = Instant::now();
-                        unsafe { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } }
+                        unsafe { let _ = crate::pump_frame(&mut m); }
                         let ms_msg = t.elapsed().as_secs_f32() * 1000.0;
                         let (mut busy, t) = (false, Instant::now());
                         with(|a| if a.animating() { busy = true; a.tick(); });
@@ -1227,6 +1314,8 @@ pub fn run() {
                         if busy { cost.push(c); gap.push(last.elapsed().as_secs_f32() * 1000.0); msg.push(ms_msg); wait.push(t.elapsed().as_secs_f32() * 1000.0); }
                         last = Instant::now();
                     }
+                    let [scan, usage, window, paint] = APP_LAP.get().map(|x| x * 1000.0);
+                    if paint > 0.0 { say(format!("应用打开分段 扫描启动 {scan:.1} 使用记录 {usage:.1} 建窗及准备 {window:.1} 首绘 {paint:.1} ms")); }
                     let (l, n) = (LAP.get(), cost.len());
                     let late = gap.iter().filter(|g| **g > 20.0).count();
                     for v in [&mut cost, &mut gap, &mut msg, &mut wait] { v.sort_by(f32::total_cmp); }
@@ -1591,14 +1680,6 @@ pub fn run() {
             "isleaudit" => with(|a| { let b = island::audit(a); say(format!("岛的核对: {}", if b.is_empty() { "全部通过".into() } else { format!("没通过 {b:?}") })); }),
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
             "plug" => { with(|a| a.setting(popup::Act::Plug(v.into()))); pump(500); }
-            // 玻璃实际重画频率：真实捕获屏幕，但不保存任何画面
-            "lens" => {
-                let n = |x: &std::sync::atomic::AtomicU32| x.load(std::sync::atomic::Ordering::Relaxed);
-                pump(1500);
-                let (a, b, c) = (n(&lens::SEEN), n(&lens::DREW), cpu());
-                pump(5000);
-                say(format!("液态玻璃: 开={} 5 秒内捕获 {} 帧, 重画 {} 次, CPU {:?}, 私有内存 {:.1} MB", lens::on(), n(&lens::SEEN) - a, n(&lens::DREW) - b, cpu() - c, private() as f64 / 1048576.0));
-            }
             // 灵动岛：点插件页里第几个按钮；右键菜单；现在有哪些活动
             "isleel" => { with(|a| a.isle_do(island::Do::El(v.parse().unwrap_or(0)))); pump(2500); }
             // 按坐标点插件页里第几个按钮；-1 是标题
@@ -1689,7 +1770,7 @@ pub fn run() {
                 let idle = || { let t = Instant::now(); while !dav::state().busy.is_empty() && t.elapsed().as_secs() < 30 { pump(50); } pump(300); };
                 with(|a| { a.open_prefs(); a.in_prefs(|a| a.setting(popup::Act::Tab(10))); });
                 for (k, t) in [(dav::URL, v), (dav::USER, "u"), (dav::PASS, "p")] {
-                    with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(k.into())); a.edit(|s| *s = t.into()); a.commit(); }));
+                    with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(k.into())); a.edit(input::Edit::Replace(t)); a.commit(); }));
                 }
                 say(format!("存下来的: {}", std::fs::read_to_string(out.join("webdav.ini")).unwrap_or_default().replace("\r", "").replace('\n', " ")));
                 with(|a| { a.cfg.icon = 61.0; a.run(popup::Act::Dav(0)); });
@@ -1748,6 +1829,7 @@ pub fn run() {
                 let at = (( f.r - 46.0 * 2.5 * k) as i32, (f.t + 14.0 * k) as i32);
                 crate::fx::probe::EVERY.store(std::env::var("DG_SAVE").ok().and_then(|x| x.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
                 *crate::fx::probe::NAME.lock().unwrap() = format!("click-{}", v.replace(',', "-"));
+                *crate::fx::probe::SOURCE.lock().unwrap() = (0, 0);
                 crate::fx::probe::TIMES.lock().unwrap().clear();
                 let run = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
                 let r2 = run.clone();
@@ -1775,6 +1857,104 @@ pub fn run() {
                 pump(1300);
             }
             // 照 Dock 点击的真实步骤反复收起、还原一个指定的窗口（环境变量 DG_REAL = 窗口句柄），看大小变不变
+            // 构造内容变化，核对可见高度、位图分配次数和末帧。只用于独立自检。
+            "motion" => with(|a| {
+                let sample = |a: &mut app::App, name: &str| {
+                    let mut heights = vec![];
+                    let mut sizes = vec![];
+                    let start = Instant::now();
+                    let mut clipped = 0;
+                    loop {
+                        a.draw_pop();
+                        let Some(p) = a.pop.as_ref() else { break };
+                        heights.push(p.visible_h);
+                        sizes.push(p.surf.h);
+                        if p.hits.iter().any(|(r, _)| (r.y+r.h+popup::M)*a.scale > p.visible_h as f32+1.0) { clipped += 1; }
+                        if !p.go.moving() || start.elapsed().as_secs_f32() > 1.5 { break; }
+                        std::thread::sleep(Duration::from_millis(7));
+                    }
+                    let frames = heights.len();
+                    heights.dedup();
+                    sizes.dedup();
+                    say(format!("过渡 {name} {frames} 帧 高度 {heights:?} 画布 {sizes:?} 越界 {clipped} 停稳 {}", a.pop.as_ref().is_some_and(|p| !p.go.moving())));
+                };
+                a.open_by_code(5);
+                for _ in 0..4 {
+                    a.run(popup::Act::TrayEdit);
+                    say(format!("托盘换页 {}", a.pop.as_ref().is_some_and(|p| p.go.turning())));
+                    sample(a, "托盘");
+                }
+                a.close_pop();
+                a.open(popup::Kind::Control, popup::At::Mid(400.0));
+                let old = app::INFO.lock().unwrap().take();
+                for on in [false, true, false] {
+                    let mut info = app::Info::default();
+                    if on {
+                        info.media = Some(sys::Media { title: "Title".into(), artist: "Artist".into(), playing: false });
+                        info.gear.push(gear::Gear { name: "Device".into(), pct: 80 });
+                    }
+                    *app::INFO.lock().unwrap() = Some(info);
+                    sample(a, "控制");
+                }
+                *app::INFO.lock().unwrap() = old;
+                a.close_pop();
+                if let Some(idx) = a.plugins.list.iter().position(|p| p.id == "js-demo") {
+                    let base = "title Demo\nswitch Test | check=0 act=toggle\nselect Units | options=A,B value=A act=unit";
+                    let old = a.plugins.list[idx].clone();
+                    a.plugins.list[idx].motion_fixture(base);
+                    a.open(popup::Kind::Panel("js-demo".into()), popup::At::Mid(400.0));
+                    let changed = base.replace("check=0","check=1").replace("value=A","value=B");
+                    a.plugins.list[idx].motion_fixture(&changed);
+                    sample(a, "插件开关");
+                    a.plugins.list[idx].motion_fixture(&format!("{changed}\nrow A | act=a\nrow B | act=b\nrow C | act=c"));
+                    sample(a, "插件增加");
+                    a.plugins.list[idx].motion_fixture(base);
+                    sample(a, "插件减少");
+                    a.close_pop();
+                    a.plugins.list[idx] = old;
+                }
+                let prev = a.cfg.apps_view;
+                a.cfg.apps_view = 6;
+                a.open_by_code(3);
+                let old = std::mem::replace(&mut *app::APPS.lock().unwrap(), (0..300).map(|k| launcher::Item::new(&format!("Test {k}"), &format!("demo{k}.exe"), "", "")).collect());
+                for query in ["", "test", "no-such-result"] {
+                    if let Some(p) = &mut a.pop { p.query = query.into(); }
+                    sample(a, "聚焦");
+                }
+                *app::APPS.lock().unwrap() = old;
+                a.close_pop();
+                a.cfg.apps_view = prev;
+            }),
+            "linecheck" => with(|a| {
+                let bounds = |i: &island::Island| {
+                    let w = i.surf.w.max(1) as usize;
+                    let (mut x, mut y, mut r, mut b, mut alpha) = (w, usize::MAX, 0, 0, 0);
+                    for (n, px) in i.surf.pixels()?.chunks_exact(4).enumerate() {
+                        if px[3] < 16 { continue; }
+                        x = x.min(n%w); y = y.min(n/w);
+                        r = r.max(n%w+1); b = b.max(n/w+1);
+                        alpha = alpha.max(px[3]);
+                    }
+                    Some((r.saturating_sub(x), b.saturating_sub(y), alpha))
+                };
+                for open in [true, false] {
+                    let Some(i) = &mut a.island else { return };
+                    let mut seq = vec![bounds(i)];
+                    i.open = open;
+                    a.island_update();
+                    while a.island.as_ref().is_some_and(|i| i.moving()) && seq.len() < 160 {
+                        std::thread::sleep(Duration::from_millis(7));
+                        a.island_tick();
+                        seq.push(a.island.as_ref().and_then(bounds));
+                    }
+                    let n = seq.len().min(3);
+                    say(format!("岛边界 open={open} {:?}", if open { &seq[..n] } else { &seq[seq.len()-n..] }));
+                }
+            }),
+            "gpuinit" => {
+                let result = std::thread::spawn(crate::fx::probe_init).join().expect("GPU 自检线程");
+                say(result);
+            }
             "real" => {
                 let Some(id) = real() else { say("没有指定窗口".into()); continue };
                 let h = tasks::hw(id);
@@ -1818,6 +1998,7 @@ pub fn run() {
                 pump(300);
                 let zero = Instant::now();
                 crate::fx::probe::EVERY.store(0, std::sync::atomic::Ordering::Relaxed);
+                *crate::fx::probe::SOURCE.lock().unwrap() = (0, 0);
                 crate::fx::probe::TIMES.lock().unwrap().clear();
                 let at = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
                 let run = at.clone();
@@ -1852,6 +2033,7 @@ pub fn run() {
                 let s = crate::fx::Spot { x: 1280.0, y: 1500.0, w: 80.0, side: 0, off: 0.0 };
                 let v = if let Some(x) = v.strip_suffix('!') { crate::fx::probe::EVERY.store(4, std::sync::atomic::Ordering::Relaxed); x } else { crate::fx::probe::EVERY.store(0, std::sync::atomic::Ordering::Relaxed); v };
                 *crate::fx::probe::NAME.lock().unwrap() = v.into();
+                *crate::fx::probe::SOURCE.lock().unwrap() = (0, 0);
                 crate::fx::probe::TIMES.lock().unwrap().clear();
                 let t0 = Instant::now();
                 let test = windows::core::w!("DeskGlaze.Test");
@@ -1876,6 +2058,8 @@ pub fn run() {
                 if let (Some(a), Some(b)) = (t.first(), t.last()) {
                     let gaps: Vec<f32> = t.windows(2).map(|w| (w[1] - w[0]).as_secs_f32() * 1000.0).collect();
                     say(format!("{v}: 首帧 {:.0}ms, {} 帧 {:.0}ms, 平均间隔 {:.1}ms, 最长 {:.1}ms", (*a - t0).as_secs_f32() * 1000.0, t.len(), (*b - *a).as_secs_f32() * 1000.0, gaps.iter().sum::<f32>() / gaps.len().max(1) as f32, gaps.iter().fold(0.0f32, |a, b| a.max(*b))));
+                    let (w, h) = *crate::fx::probe::SOURCE.lock().unwrap();
+                    say(format!("{v} 纹理 {w}x{h} 间隔(ms) {gaps:.2?}"));
                 }
                 unsafe { say(format!("{v} 后: 存在={} 最小化={} 仍透明={}", IsWindow(Some(h)).as_bool(), IsIconic(h).as_bool(), !GetPropW(h, windows::core::w!("DeskGlaze.Fade")).0.is_null())); }
             }
@@ -1908,6 +2092,22 @@ pub fn run() {
                 pump(500);
             }
             "tray" => for i in tray::ICONS.lock().unwrap().iter() { say(format!("托盘 {} 隐藏={} 始终显示={} 有图={}", i.exe.rsplit('\\').next().unwrap_or(""), i.hidden, i.promoted, i.px.is_some())); },
+            // 在隔离配置里点资源监视的任务管理器按钮。只启动显式配置的测试程序。
+            "manager" => {
+                let mut button = None;
+                with(|a| {
+                    let Some(p) = a.pop.as_ref().filter(|p| matches!(p.kind, popup::Kind::Monitor)) else { return };
+                    if a.cfg.task_manager_target() == "taskmgr.exe" { return; }
+                    if let Some(r) = p.find(&|act| matches!(act, popup::Act::Launch(t, _) if t == ":taskmgr")) {
+                        button = Some((p.surf.hwnd.0 as isize, ((r.x + r.w / 2.) * a.scale) as i32, ((r.y + r.h / 2.) * a.scale) as i32));
+                    }
+                });
+                let Some((h, x, y)) = button else { say("未配置测试程序或找不到任务管理器按钮".into()); continue };
+                emit(Ev::Move(h, x, y));
+                emit(Ev::Down(h, 0, x, y));
+                emit(Ev::Up(h, 0, x, y));
+                pump(500);
+            }
             "wait" => { pump(v.parse().unwrap_or(1000)); }
             // 鼠标移到面板里的某处：popat:横,竖（逻辑像素）
             "popat" => {
@@ -1963,7 +2163,7 @@ pub fn run() {
                 let same = |n: &str| { shot("1"); with(|a| a.draw_prefs()); shot("2"); let f = |k: &str| std::fs::read(out.join(format!("hover-{k}.bmp"))).unwrap_or_default(); let (a, b) = (f("1"), f("2")); say(format!("{n}：与整个重画{}", if a == b { "一致".to_string() } else { format!("差 {} 字节", a.iter().zip(&b).filter(|(a, b)| a != b).count()) })); };
                 let run = |n: &str| {
                     let (mut ms, t) = (vec![], Instant::now());
-                    while t.elapsed().as_millis() < 900 { let t = Instant::now(); let mut go = false; with(|a| { go = a.prefs_moving(); if go { a.tick(); } }); if !go { break; } ms.push(t.elapsed().as_secs_f32() * 1000.0); std::thread::sleep(Duration::from_millis(6)); }
+                    while t.elapsed().as_millis() < 1500 { let t = Instant::now(); let mut go = false; with(|a| { go = a.prefs_moving() || a.prefs.as_ref().is_some_and(|p| p.stale); if go { a.tick(); } }); if !go { break; } ms.push(t.elapsed().as_secs_f32() * 1000.0); std::thread::sleep(Duration::from_millis(6)); }
                     say(format!("{n}：{} 帧，平均 {:.1} ms，最慢 {:.1} ms", ms.len(), ms.iter().sum::<f32>() / ms.len().max(1) as f32, ms.iter().copied().fold(0.0, f32::max)));
                 };
                 let to = |x: f32, y: f32| { let mut e = None; with(|a| e = a.prefs.as_ref().map(|p| (p.surf.hwnd.0 as isize, a.scale))); if let Some((h, s)) = e { emit(Ev::Move(h, (x * s) as i32, (y * s) as i32)); } };
@@ -1972,7 +2172,7 @@ pub fn run() {
                 to(300.0, 60.0); run("移开"); same("移开");
             }
             "tab" => { with(|a| if a.prefs.is_none() { a.open_prefs(); }); with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
-            "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(|s| *s = v.into()); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }
+            "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(input::Edit::Replace(v)); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }
             // 拖设置窗口：pull:边,横,竖（边 0 是标题栏）。鼠标不动，改起点来模拟
             "pull" => {
                 let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
@@ -2046,7 +2246,7 @@ pub fn run() {
                 if let Some((h, x, y)) = q { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(600); }
                 with(|a| say(format!("点顶栏插件 {v}：在={} 现在显示「{}」", q.is_some(), a.plugins.list.iter().find(|p| p.id == v).map_or("", |p| &p.bar.text))));
             }
-            "hover" => {
+            "dockhover" => {
                 let mut p = None;
                 with(|a| if let Some(i) = a.dock.items.iter().position(|i| !i.wins.is_empty()) { p = Some((a.dock.center(i), a.dock.surf.h as f32 / a.scale - 24.0, a.scale, a.dock.surf.hwnd.0 as isize)); });
                 let Some((x, y, s, h)) = p else { say("没有运行中的应用".into()); continue };
@@ -2073,7 +2273,7 @@ pub fn run() {
                 SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             // 真实鼠标悬停：等主人停手 5 秒后借用光标约 2 秒，随后放回原位
-            "real" => {
+            "realhover" => {
                 use windows::Win32::UI::Input::KeyboardAndMouse::*;
                 use windows::Win32::System::SystemInformation::GetTickCount;
                 let idle = || { let mut l = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 }; unsafe { let _ = GetLastInputInfo(&mut l); GetTickCount().wrapping_sub(l.dwTime) } };

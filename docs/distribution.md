@@ -15,7 +15,7 @@
 5. 填 `release.conf`，运行 `node tools/release/distribute.mjs --gate` 检查
 6. 先按插件仓库的手册发布商店目录
 7. 对**现有的** v0.2.3 手动运行 `distribute`：发布或补传，标签 `v0.2.3`，勾上「第一次发布」。不登录打开 CNB 上的 `app-v1.json` 确认能下载
-8. 改版本号，打标签发版。`release.yml` 会依次：检查配置 → 测试和构建 → 用五个旧版本的代码验包 → 发布到 GitHub → 镜像并签发
+8. 改版本号，打标签发版。`release.yml` 会依次：检查配置 → 测试和构建 → 用几个旧版本的代码验包 → 发布到 GitHub → 镜像并签发
 
 打不开 GitHub 的旧版用户收不到这次更新，要在公告里给出 CNB 的下载地址：退出程序，解压覆盖即可，`%APPDATA%\DeskGlaze` 里的配置不用动。
 

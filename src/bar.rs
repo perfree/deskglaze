@@ -84,6 +84,7 @@ pub struct BarFit {
 }
 
 pub struct Bar {
+    pub slot: crate::slots::Slot,
     pub surf: Surface,
     pub sensor: Surface,
     pub hits: Vec<(R, Hit)>,
@@ -108,6 +109,7 @@ pub struct Bar {
     pub go: crate::glide::Glide,
     /// 上次画的任务按钮有哪些；增减后正在让位
     tasks: Vec<String>, flow: bool,
+    departures: std::cell::RefCell<crate::gfx::Departures>,
     /// 鼠标正停在哪个托盘图标上
     pub on_tray: Option<(isize, u32)>,
     /// 顶栏有自己的底色，不是只有文字浮在壁纸上
@@ -133,7 +135,8 @@ impl Bar {
         let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, false); }
         Ok(Bar {
-            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
+            slot: Default::default(),
+            surf, sensor, hits: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -149,12 +152,10 @@ impl Bar {
         self.hide != self.hide_to(c, busy) || self.carry.as_ref().is_some_and(|c| c.moving()) || self.go.moving()
     }
     pub fn step(&mut self, c: &crate::config::Opts, busy: bool) {
-        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        let dt = self.last.elapsed().as_secs_f32();
         self.last = std::time::Instant::now();
         let to = self.hide_to(c, busy);
-        let t = 0.07 / c.speed;
-        let n = self.hide + (to - self.hide) * (1.0 - (-dt / t).exp());
-        self.hide = if !c.slide_fx || (n - to).abs() < 0.004 { to } else { n };
+        self.hide = if !c.slide_fx || self.go.still.get() { to } else { crate::glide::approach(self.hide, to, dt, 0.07 / c.speed) };
         self.dirty = false;
     }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
@@ -317,7 +318,7 @@ impl App {
             }
             "plugins" => {
                 let mut v: Vec<Piece> = self.plugins.lineup(&c.plugins, crate::plugin::Place::Bar).into_iter().filter(|i| !self.stands(&self.plugins.list[*i])).flat_map(|i| self.plug_piece(i)).collect();
-                if !self.away() && c.tray_host && self.plugins.has_slots() && self.slot_alone().is_none() {
+                if c.tray_host && self.plugins.has_slots() && self.slot_here() && self.slot_alone().is_none() {
                     let w = tray::slot_snap().total_w;
                     v.push(Piece { w, hit: Hit::Gap, d: D::Slot });
                 }
@@ -325,7 +326,7 @@ impl App {
             }
             m if m.starts_with('@') => {
                 let id = &m[1..];
-                if !self.away() && c.tray_host && self.plugins.has_slots() && self.slot_alone() == Some(id) {
+                if c.tray_host && self.plugins.has_slots() && self.slot_here() && self.slot_alone() == Some(id) {
                     vec![Piece { w: tray::slot_snap().total_w, hit: Hit::Gap, d: D::Slot }]
                 } else {
                     self.plugins.list.iter().position(|p| p.id == id).and_then(|i| self.plug_piece(i)).into_iter().collect()
@@ -406,7 +407,7 @@ impl App {
     }
     /// 代替内置模块 m 的插件；它没有内容时返回 None，照常显示内置的
     fn stand_in(&self, m: &str) -> Option<Piece> {
-        let i = self.plugins.list.iter().position(|p| p.on && !self.cfg.alone(&p.id) && p.visible() && p.replaces.iter().find(|r| self.cfg.in_zones(r)).is_some_and(|r| r == m))?;
+        let i = self.plugins.replacement(&self.cfg, m)?;
         self.plug_piece(i)
     }
     /// 有没有插件要在顶栏上显示
@@ -446,7 +447,7 @@ impl App {
         if self.full || !self.cfg.bar_on() || self.bar.hidden() { self.bar.carry = None; self.bar.sweep.set(vec![], (0, 0), 1.0); }
         if self.full {
             if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
-            if !self.away() { tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() })); }
+            self.place_slot(None);
             return;
         }
         if !self.cfg.bar_on() {
@@ -454,8 +455,8 @@ impl App {
             if !self.away() {
                 *tray::BAR.lock().unwrap() = None;
                 *tray::MORE.lock().unwrap() = None;
-                tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() }));
             }
+            self.place_slot(None);
             self.bar.hits.clear();
             self.bar.eq = None;
             return;
@@ -466,7 +467,7 @@ impl App {
             self.bar.surf.glass(None, 0.0, 0.0);
             if self.bar.surf.shown.get() { self.bar.surf.show(false); }
             self.sync_bar_sensor();
-            if !self.away() { tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() })); }
+            self.place_slot(None);
             return;
         }
         let appearing = !self.bar.surf.shown.get();
@@ -503,7 +504,6 @@ impl App {
             (0, None) if see => crate::wall::get().map(|w| if (if c.low() { w.bot } else { w.top }) > 0.62 { 2 } else { 1 }).unwrap_or(0),
             (k, _) => k,
         };
-        self.bar.surf.liquid.set(look.0 == crate::config::LIQUID);
         self.bar.surf.glass((look.0 < crate::config::CLEAR && full < 1.0).then_some(plate), rad, c.blur);
 
         // 只在取快照时占锁：绘制可能被显示系统拖住（如睡眠唤醒），占着锁会堵死托盘线程，进而卡住所有应用
@@ -545,7 +545,14 @@ impl App {
         if now != self.bar.tasks {
             self.bar.flow = !fresh && self.bar.carry.is_none();
             // 关掉的忘掉：再打开时重新淡入
-            for k in self.bar.tasks.iter().filter(|k| !now.contains(k)) { self.bar.go.lose(&format!("x0{k}")); self.bar.go.lose(&format!("k0{k}")); }
+            for k in self.bar.tasks.iter().filter(|k| !now.contains(k)) {
+                if self.bar.flow {
+                    if let Some((r, _)) = self.bar.hits.iter().find(|(_, hit)| name(hit) == *k) {
+                        self.bar.departures.borrow_mut().take(&self.bar.surf, &self.g, &self.bar.go, format!("exit{k}"), *r);
+                    }
+                }
+                for prefix in ["x0", "k0", "h"] { self.bar.go.lose(&format!("{prefix}{k}")); }
+            }
             self.bar.tasks = now;
         }
         let (b, st, g, plugins) = (&self.bar, &self.st, &self.g, &self.plugins.list);
@@ -621,6 +628,7 @@ impl App {
                     }
                 }
             }
+            b.departures.borrow_mut().draw(g, &b.go);
             // 分两遍：拿着的最后画，压在别的上面
             for last in [false, true] {
                 for (at, &(p, _, x)) in row.iter().enumerate().filter(|r| (Some(r.0) == held) == last) {
@@ -711,7 +719,7 @@ impl App {
                         D::Tray(i) => {
                             let ic = &mut tray[*i];
                             let n = c.bar_icon + 1.0;
-                            let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { 1.0 };
+                            let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { self.tray_blink.opacity(ic) };
                             if let Some(bm) = self.tray_pic(ic) { g.image(&bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), op); }
                             let (l, t) = (self.screen.left, b.surf.y);
                             ic.rect = RECT { left: l + (x * s) as i32, top: t + (c.bar_gap * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + ((c.bar_gap + bh) * s) as i32 };
@@ -782,20 +790,17 @@ impl App {
             let (l, t) = (self.screen.left, self.bar.surf.y);
             *tray::MORE.lock().unwrap() = hits.iter().find(|h| h.1 == Hit::More).map(|(r, _)| RECT { left: l + (r.x * s) as i32, top: t + (r.y * s) as i32, right: l + ((r.x + r.w) * s) as i32, bottom: t + ((r.y + r.h) * s) as i32 });
             *tray::BAR.lock().unwrap() = Some((RECT { left: self.screen.left, top, right: self.screen.right, bottom: top + (h * s).round() as i32 }, if c.low() { 3 } else { 1 }));
-            let has_slots = c.tray_host && self.plugins.has_slots();
+        }
+        let slot_host = slot_right.map(|slot_right| {
             let bar_rc = RECT {
                 left: self.screen.left + (plate.x * s).round() as i32,
                 top: self.bar.surf.y + (plate.y * s).round() as i32,
                 right: self.screen.left + ((plate.x + plate.w) * s).round() as i32,
                 bottom: self.bar.surf.y + ((plate.y + plate.h) * s).round() as i32,
             };
-            let host = match (slot_right, has_slots) {
-                (Some(sr), true) => tray::SlotHost { bar: bar_rc, slot_right: sr, scale: s, visible: true },
-                _ => tray::SlotHost { visible: false, ..Default::default() },
-            };
-            tray::set_slot_host(Some(host));
-            if host.visible { tray::raise_bar(self.bar.surf.hwnd); }
-        }
+            tray::SlotHost { bar: bar_rc, slot_right, scale: s, visible: true }
+        });
+        self.place_slot(slot_host);
         // 完全收起时 surf 不可见。首次绘制的 show(true) 会提顶，随后再恢复插件和各屏弹层。
         if appearing && self.bar.surf.shown.get() { self.raise_view_chrome(&self.bar.surf); }
         self.bar.hits = hits;
@@ -925,6 +930,7 @@ impl App {
                     1 => { let f = self.front(); if f != 0 { tasks::zoom(f); } }
                     2 => { let w = (self.screen.right - self.screen.left) as f32 / self.scale; self.open(Kind::Apps, At::Mid(w / 2.0)); }
                     3 => tasks::system(":desktop"),
+                    4 => self.command(":taskmgr", ""),
                     _ => {}
                 }
                 return;
@@ -1030,7 +1036,7 @@ impl App {
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
         let Some(i) = i else { return };
-        if i.cbmsg != 0 && btn == 0 && !matches!(ph, tray::Phase::Up) && self.genie_ok() && !crate::fx::prep_hwnd(hw) {
+        if i.cbmsg != 0 && btn == 0 && !matches!(ph, tray::Phase::Up) && self.genie_ok() && !crate::fx::prep_hwnd(hw) && self.cfg.genie_tray {
             if let Some(w) = crate::fx::visible_main(hw) {
                 let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
                 if !self.no_fx.contains(&w) && crate::fx::allow_tray_press(w, now) {

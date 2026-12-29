@@ -438,6 +438,7 @@ impl App {
         let mut nav = self.panel_nav.borrow_mut();
         nav.clear();
         let mut typed = false;
+        let mut repeats = std::collections::HashMap::new();
         for (i, r) in &l.at {
             let (e, base_r) = (&v[*i], *r);
             let r = shift(base_r);
@@ -450,15 +451,31 @@ impl App {
                 })
             } else { None };
             if !seen(r) { continue; }
+            // 动作相同的控件按出现次序区分，滚动偏移不参与插值。
+            let mut seq = 0;
+            if !g.dry.get() && !e.act.is_empty() {
+                let count = repeats.entry((e.tag as u8, &e.act)).or_insert(0usize);
+                seq = *count;
+                *count += 1;
+            }
+            let anim = |name: &str, target: f32| {
+                if g.dry.get() { return target; }
+                let slot = if e.act.is_empty() { *i } else { seq };
+                p.go.at_len(&format!("@{name}:{:?}:{slot}:{}", e.tag, e.act), target, 0.145)
+            };
+            let r = if e.tag == Tag::Row && !e.act.is_empty() && !live_panel {
+                R { y: dy + anim("row", base_r.y), ..r }
+            } else { r };
             let kb = row_nav.is_some_and(|idx| p.sel == idx + 1 || !opt_sel && !pending && p.sel == 0 && idx == 0);
             let ink = e.color.map(|c| rgba(c, 1.0)).unwrap_or(if e.dim { fg2 } else { fg });
             let tone = e.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
             let icon = |q: R, size: f32, c: C| match e.wx { Some((code, day)) => crate::weather::icon(g, q, &crate::weather::Now { temp: 0, code, day }, if g.lit() { rgba(0xF2F4F8, 1.0) } else { rgba(0x8E98A8, 1.0) }), None if e.icon != 0 => g.glyph(e.icon, q, size, c), _ => {} };
             let has = e.icon != 0 || e.wx.is_some();
             let mut hit = r;
-            if e.live() && (over(r) || kb) && matches!(e.tag, Tag::Row | Tag::Big | Tag::Bar | Tag::Image) {
-                hit = R::new(r.x - 6.0, r.y, r.w + 12.0, r.h);
-                g.fill(hit, 7.0, g.hover());
+            if e.live() && matches!(e.tag, Tag::Row | Tag::Big | Tag::Bar | Tag::Image) {
+                let bg = R::new(r.x - 6.0, r.y, r.w + 12.0, r.h);
+                if over(r) || kb { hit = bg; }
+                if kb { g.fill(hit, 7.0, g.hover()); } else { p.hover(g, bg, 7.0, over(r)); }
                 if kb { g.stroke(hit.inset(0.8), 7.0, g.accent, 1.4); }
             }
             let mut aux_r: Option<R> = None;
@@ -467,7 +484,7 @@ impl App {
                     let k = if has { icon(R::new(r.x, r.y + 3.0, 18.0, 18.0), 14.0, tone); 24.0 } else { 0.0 };
                     let rw = if e.right.is_empty() { 0.0 } else { g.width(&e.right, 11.5, false).min(r.w * 0.6) + 10.0 };
                     g.text(&e.text, R::new(r.x + k, r.y, r.w - k - rw, r.h), 14.0, true, Al::L, ink);
-                    if e.live() && over(r) { g.fill(R::new(r.x + r.w - rw - 2.0, r.y + 1.0, rw + 6.0, 22.0), 11.0, g.hover()); }
+                    if e.live() { p.hover(g, R::new(r.x + r.w - rw - 2.0, r.y + 1.0, rw + 6.0, 22.0), 11.0, over(r)); }
                     g.text(&e.right, R::new(r.x + r.w - rw, r.y, rw, r.h), 11.5, false, Al::R, fg2);
                 }
                 Tag::Big => {
@@ -498,7 +515,7 @@ impl App {
                     g.text(&e.right, R::new(r.x + r.w - aw - rw, r.y, rw, r.h), 12.0, false, Al::R, fg2);
                     if aw > 0.0 {
                         let b = R::new(r.x + r.w - 26.0, r.y + r.h / 2.0 - 12.0, 24.0, 24.0);
-                        if over(b) { g.fill(b, 6.0, g.hover()); }
+                        p.hover(g, b, 6.0, over(b));
                         g.glyph(e.aux_icon, b, 12.5, if over(b) { fg } else { fg2 });
                         aux_r = Some(b);
                     }
@@ -509,6 +526,7 @@ impl App {
                     g.text(&if e.right.is_empty() { format!("{pc:.0}%") } else { e.right.clone() }, R::new(r.x + r.w * 0.4, r.y + 2.0, r.w * 0.6, 18.0), 11.5, false, Al::R, fg2);
                     let q = R::new(r.x, r.y + 22.0, r.w, 5.0);
                     g.fill(q, 2.5, g.track());
+                    let pc = anim("progress", pc);
                     if pc > 0.0 { g.fill(R { w: (q.w * pc / 100.0).max(5.0), ..q }, 2.5, tone); }
                 }
                 Tag::Chart => {
@@ -538,9 +556,10 @@ impl App {
                 }
                 Tag::Button => {
                     let main = e.on == Some(true);
-                    g.fill(r, 14.0, if main { tone } else { g.track() });
-                    if over(r) { g.fill(r, 14.0, g.hover()); }
-                    let c = if main { rgba(0xFFFFFF, 1.0) } else { ink };
+                    let t = anim("button", main as u8 as f32);
+                    g.fill(r, 14.0, crate::gfx::blend(g.track(), tone, t));
+                    p.hover(g, r, 14.0, over(r));
+                    let c = crate::gfx::blend(ink, rgba(0xFFFFFF, 1.0), t);
                     let tw = g.width(&e.text, 12.0, false).min(r.w - 12.0);
                     let k = if has { 20.0 } else { 0.0 };
                     let x = r.x + (r.w - tw - if e.text.is_empty() { k - 4.0 } else { k }) / 2.0;
@@ -550,13 +569,16 @@ impl App {
                 Tag::Cell => {
                     let on = e.on == Some(true);
                     let q = R::new(r.x + 2.0, r.y + 1.0, r.w - 4.0, r.h - 2.0);
-                    if on { g.fill(q, 9.0, tone); } else if e.live() && over(r) { g.fill(q, 9.0, g.hover()); }
-                    let (c, c2) = if on { (rgba(0xFFFFFF, 1.0), rgba(0xFFFFFF, 0.82)) } else { (ink, fg2) };
+                    let t = anim("cell", on as u8 as f32);
+                    if t > 0.0 { g.fill(q, 9.0, crate::gfx::opacity(tone, t)); }
+                    if e.live() { p.hover(g, q, 9.0, !on && over(r)); }
+                    let (c, c2) = (crate::gfx::blend(ink, rgba(0xFFFFFF, 1.0), t), crate::gfx::blend(fg2, rgba(0xFFFFFF, 0.82), t));
                     let mut y = r.y + 5.0;
                     let mut put = |t: &str, h: f32, n: f32, b: bool, c: C| { if !t.is_empty() { g.text(t, R::new(r.x, y, r.w, h), n, b, Al::C, c); y += h; } };
                     if let Some(v) = e.pct() {
                         g.ring(r.x + r.w / 2.0, r.y + 28.0, 20.0, 5.0, 1.0, g.track());
-                        if v > 0.0 { g.ring(r.x + r.w / 2.0, r.y + 28.0, 20.0, 5.0, v / 100.0, tone); }
+                        let pc = anim("progress", v);
+                        if pc > 0.0 { g.ring(r.x + r.w / 2.0, r.y + 28.0, 20.0, 5.0, pc / 100.0, tone); }
                         g.text(&format!("{v:.0}"), R::new(r.x, r.y + 18.0, r.w, 20.0), 12.5, true, Al::C, fg);
                         put(" ", 50.0, 10.0, false, c);
                     }
@@ -577,16 +599,10 @@ impl App {
                     g.fill(q, 9.0, g.track());
                     let lead = if e.icon != 0 { g.glyph(e.icon, R::new(q.x + 8.0, q.y, 18.0, q.h), 13.0, fg2); 22.0 } else { 0.0 };
                     let tx = q.x + 10.0 + lead;
-                    let tw = g.width(&p.query, 12.5, false);
-                    let room = (q.w - 22.0 - lead).max(20.0);
-                    // 太长时显示末尾
-                    let mut t = &p.query[..];
-                    if tw > room { for (k, _) in p.query.char_indices() { t = &p.query[k..]; if g.width(t, 12.5, false) <= room { break; } } }
-                    if p.sel_all && !t.is_empty() { g.fill(R::new(tx - 2.0, q.y + 5.0, tw.min(room) + 4.0, 20.0), 4.0, rgba(0x0A84FF, 0.28)); }
-                    if t.is_empty() { g.text(&e.text, R::new(tx + 2.0, q.y, room, q.h), 12.5, false, Al::L, fg2); }
-                    g.text(t, R::new(tx, q.y, room + 4.0, q.h), 12.5, false, Al::L, fg);
-                    let cx = tx + if t.is_empty() { 0.0 } else { tw.min(room) + 1.0 };
-                    g.fill(R::new(cx, q.y + 7.0, 1.5, 16.0), 0.0, g.accent);
+                    let area = R::new(tx, q.y, (q.w - 22.0 - lead).max(20.0), q.h);
+                    if p.query.is_empty() { g.text(&e.text, area, 12.5, false, Al::L, fg2); }
+                    let cx = p.cursor.draw(g, &p.query, area, 12.5, p.sel_all, true);
+                    inside(hits, q, Act::InputFocus);
                     self.caret.set((cx, q.y + 6.0));
                 }
                 Tag::Line => g.fill(R::new(r.x, r.y + 4.0, r.w, 1.0), 0.0, g.line()),
@@ -598,8 +614,9 @@ impl App {
                     g.text(&e.sub, R::new(r.x + k, r.y + 23.0, tw, 16.0), 11.0, false, Al::L, fg2);
                     let on = e.on == Some(true);
                     let b = R::new(r.x + r.w - 38.0, r.y + r.h / 2.0 - 10.0, 38.0, 20.0);
-                    g.fill(b, 10.0, if on { tone } else { g.track() });
-                    g.knob(R::new(b.x + if on { 14.0 } else { 2.0 }, b.y + 2.0, 22.0, 16.0));
+                    let t = anim("switch", on as u8 as f32);
+                    g.fill(b, 10.0, crate::gfx::blend(g.track(), tone, t));
+                    g.knob(R::new(b.x + 2.0 + 12.0 * t, b.y + 2.0, 22.0, 16.0));
                     if !e.act.is_empty() { inside(hits, r, Act::UiSet(e.act.clone(), if on { "0" } else { "1" }.into())); }
                 }
                 Tag::Slider => {
@@ -618,7 +635,7 @@ impl App {
                 }
                 Tag::Select if e.drop => {
                     g.fill(r, 14.0, g.track());
-                    if over(r) { g.fill(r, 14.0, g.hover()); }
+                    p.hover(g, r, 14.0, over(r));
                     let mut x = r.x + 10.0;
                     if has { icon(R::new(x, r.y + 6.0, 16.0, 16.0), 11.5, fg2); x += 20.0; }
                     let room = (r.x + r.w - 22.0 - x).max(0.0);
@@ -641,11 +658,16 @@ impl App {
                     let mut ws: Vec<f32> = e.labels.iter().map(|t| g.width(t, 12.0, false) + 14.0).collect();
                     let (n, sum) = (ws.len().max(1) as f32, ws.iter().sum::<f32>());
                     for w in &mut ws { *w = if sum > q.w { q.w / n } else { *w + (q.w - sum) / n }; }
+                    if let Some(idx) = e.labels.iter().position(|label| *label == e.value) {
+                        let left = anim("left", ws[..idx].iter().sum());
+                        let width = anim("width", ws[idx]);
+                        g.knob(R::new(q.x + left, q.y, width, q.h).inset(2.0));
+                    }
                     let mut x = q.x;
                     for (t, w) in e.labels.iter().zip(ws) {
                         let b = R::new(x, q.y, w, q.h);
                         let on = *t == e.value;
-                        if on { g.knob(b.inset(2.0)); } else if over(b) { g.fill(b.inset(2.0), 11.0, g.hover()); }
+                        p.hover(g, b.inset(2.0), 11.0, !on && over(b));
                         g.text(t, b.inset(3.0), 12.0, false, Al::C, if on { g.on_knob() } else { fg });
                         if !e.act.is_empty() { inside(hits, b, Act::UiSet(e.act.clone(), t.clone())); }
                         x += w;

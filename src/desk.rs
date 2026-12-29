@@ -1,18 +1,162 @@
-//! 桌面图标的位置。顶栏和 Dock 占位会改变屏幕的可用区域，Explorer 随之重排图标，退出后也不会还原，
+//! 桌面图标的显隐和位置。顶栏和 Dock 占位会改变屏幕的可用区域，Explorer 随之重排图标，退出后也不会还原，
 //! 多块屏时还可能把副屏的图标挪走。所以占位之前记下位置，占位之后把跑到别的屏的送回去，退出时放回原处。
 //! 主人自己挪过的不动；桌面设成「自动排列图标」时完全不管。
 use std::collections::HashMap;
 use std::sync::Mutex;
-use windows::core::Interface;
+use windows::core::{w, Interface};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_I4};
+use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Pos = (i32, i32);
 type Icons = HashMap<String, Pos>;
+
+#[derive(Clone, Copy)]
+struct Click { target: isize, pt: POINT, time: u32 }
+
+impl Click {
+    fn near(self, p: POINT, size: Pos) -> bool {
+        self.pt.x.abs_diff(p.x) <= (size.0.max(0) / 2) as u32 &&
+        self.pt.y.abs_diff(p.y) <= (size.1.max(0) / 2) as u32
+    }
+    fn pairs(self, next: Self, delay: u32, size: Pos) -> bool {
+        self.target != 0 && self.target == next.target && next.time.wrapping_sub(self.time) <= delay && self.near(next.pt, size)
+    }
+}
+
+static PENDING: Mutex<Option<(Click, Click)>> = Mutex::new(None);
+
+/// 鼠标线程只配对，不能在全局钩子里等待 Explorer。
+pub unsafe fn mouse(msg: u32, m: &MSLLHOOKSTRUCT) {
+    thread_local! { static FIRST: std::cell::Cell<Option<Click>> = const { std::cell::Cell::new(None) }; }
+    let first = FIRST.take();
+    if m.flags & LLMHF_INJECTED != 0 { return; }
+    if msg == WM_LBUTTONUP {
+        FIRST.set(first.filter(|c| c.near(m.pt, (GetSystemMetrics(SM_CXDRAG) * 2, GetSystemMetrics(SM_CYDRAG) * 2))));
+        return;
+    }
+    if msg != WM_LBUTTONDOWN { return; }
+    let hit = WindowFromPoint(m.pt);
+    let next = Click { target: hit.0 as isize, pt: m.pt, time: m.time };
+    let Some(first) = first.filter(|c| c.pairs(next, GetDoubleClickTime(), (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)))) else {
+        FIRST.set(Some(next));
+        return;
+    };
+    let Some(&ui) = crate::APP_CTL.get() else { return };
+    if crate::taskbar::pid_of(hit) != crate::taskbar::pid_of(GetShellWindow()) { return; }
+    if let Ok(mut pending) = PENDING.try_lock() {
+        *pending = Some((first, next));
+        let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_DESKTOP_CLICK), LPARAM(0));
+    }
+}
+
+/// 只有列表自身代表空白。子项、子对象以及无法识别的位置都不处理。
+fn background(hit: &VARIANT) -> bool {
+    unsafe {
+        let v = &hit.Anonymous.Anonymous;
+        v.vt == VT_I4 && v.Anonymous.lVal == CHILDID_SELF as i32
+    }
+}
+
+fn accessible_list(hit: HWND) -> windows::core::Result<IAccessible> {
+    unsafe {
+        let mut obj = std::ptr::null_mut();
+        AccessibleObjectFromWindow(hit, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut obj)?;
+        if obj.is_null() { return Err(E_POINTER.into()); }
+        Ok(IAccessible::from_raw(obj))
+    }
+}
+
+// 跨进程拿到的 IFolderView2 可能不提供 IOleWindow，沿桌面窗口层级找图标列表。
+fn desktop_view(root: HWND) -> Option<HWND> {
+    unsafe {
+        if !matches!(crate::tasks::class_of(root).as_str(), "Progman" | "WorkerW")
+            || crate::taskbar::pid_of(root) != crate::taskbar::pid_of(GetShellWindow()) { return None; }
+        FindWindowExW(Some(root), None, w!("SHELLDLL_DefView"), None).ok().filter(|h| !h.0.is_null())
+    }
+}
+
+pub fn double_click(enabled: bool) {
+    let Some((first, last)) = PENDING.lock().unwrap().take() else { return };
+    if !enabled { return; }
+    let hit = HWND(last.target as _);
+    note("切换桌面图标", (|| unsafe {
+        let root = GetAncestor(hit, GA_ROOT);
+        let view = desktop_view(root);
+        if view.is_none() && hit != GetShellWindow() { return Ok(()); }
+        // 每次向 Shell 取当前视图，兼容 Explorer 重启及用户通过桌面菜单改变显示状态。
+        let d = Desk::open()?;
+        let hidden = d.hidden()?;
+        let on_list = view.and_then(|v| FindWindowExW(Some(v), None, w!("SysListView32"), None).ok()) == Some(hit);
+        if hidden {
+            // 列表隐藏后鼠标可能直接落在桌面宿主上。
+            if !on_list && Some(hit) != view && hit != root { return Ok(()); }
+        } else {
+            if !on_list { return Ok(()); }
+            let list = accessible_list(hit)?;
+            for p in [first.pt, last.pt] {
+                if !background(&list.accHitTest(p.x, p.y)?) { return Ok(()); }
+            }
+        }
+        if WindowFromPoint(last.pt) != hit { return Ok(()); }
+        change_visibility(&visibility_file(), hidden, crate::taskbar::guard_alive(), |to| d.set_hidden(to))
+    })());
+}
+
+// 显隐与桌面布局无关。自动排列、屏幕变化和位置快照清理都不能丢掉恢复记录。
+fn visibility_file() -> std::path::PathBuf { crate::config::dir().join("desktop-icons.state") }
+
+fn original(path: &std::path::Path) -> std::io::Result<Option<(u32, bool)>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let (owner, hidden) = text.split_once('|').ok_or_else(bad)?;
+    Ok(Some((owner.parse().map_err(|_| bad())?, hidden.parse().map_err(|_| bad())?)))
+}
+
+/// 先持久化第一次双击前的状态，确认恢复后才删除。没有守护进程时只允许还原。
+fn change_visibility(path: &std::path::Path, hidden: bool, guarded: bool, set: impl FnOnce(bool) -> windows::core::Result<()>) -> windows::core::Result<()> {
+    use std::io::Write;
+    let saved = original(path)?;
+    let before = saved.map_or(hidden, |s| s.1);
+    if before == hidden {
+        if !guarded { return Err(windows::core::Error::new(E_FAIL, "守护进程不可用，保留桌面图标原状")); }
+        let tmp = path.with_extension("tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        write!(f, "{}|{before}", std::process::id())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(tmp, path)?;
+    }
+    set(!hidden)?;
+    if before != hidden { std::fs::remove_file(path)?; }
+    Ok(())
+}
+
+fn recover_visibility(path: &std::path::Path, owner: Option<u32>, set: impl FnOnce(bool) -> windows::core::Result<()>) -> windows::core::Result<()> {
+    let Some((pid, hidden)) = original(path)? else { return Ok(()) };
+    // 旧守护进程不能干扰刚启动的新实例。
+    if owner.is_some_and(|p| p != pid) { return Ok(()); }
+    set(hidden)?;
+    if original(path)? == Some((pid, hidden)) { std::fs::remove_file(path)?; }
+    Ok(())
+}
+
+pub fn restore_visibility(owner: Option<u32>) -> bool {
+    if cfg!(feature = "shot") { return true; }
+    let result = recover_visibility(&visibility_file(), owner, |hidden| Desk::open()?.set_hidden(hidden));
+    let ok = result.is_ok();
+    note("还原桌面图标显隐", result);
+    ok
+}
 
 /// 自动隐藏只是临时改变工作区。重启三秒整理会把期间的手动移动误当作 Explorer 重排。
 pub enum Change { Layout, AutoHide }
@@ -89,6 +233,16 @@ impl Drop for Pidl { fn drop(&mut self) { unsafe { CoTaskMemFree(Some(self.0 as 
 /// 桌面的图标视图；坐标原点是所有屏拼起来的左上角
 struct Desk { view: IFolderView2, org: Pos }
 impl Desk {
+    fn hidden(&self) -> windows::core::Result<bool> {
+        Ok(unsafe { self.view.GetCurrentFolderFlags()? } & FWF_NOICONS.0 as u32 != 0)
+    }
+    fn set_hidden(&self, hidden: bool) -> windows::core::Result<()> {
+        if self.hidden()? == hidden { return Ok(()); }
+        let mask = FWF_NOICONS.0 as u32;
+        unsafe { self.view.SetCurrentFolderFlags(mask, if hidden { mask } else { 0 })?; }
+        if self.hidden()? != hidden { return Err(windows::core::Error::new(E_FAIL, "Explorer 未应用桌面图标显隐状态")); }
+        Ok(())
+    }
     fn open() -> windows::core::Result<Desk> {
         unsafe {
             let w: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
@@ -194,6 +348,80 @@ pub fn restore() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "需要真实 Explorer 桌面，只读取视图和空白区域，不切换显隐"]
+    fn live_desktop_hit_test() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            {
+                let d = Desk::open().unwrap();
+                let mut after = None;
+                let view = desktop_view(GetShellWindow()).or_else(|| (0..64).find_map(|_| {
+                    let h = FindWindowExW(None, after, w!("WorkerW"), None).ok()?;
+                    after = Some(h);
+                    desktop_view(h)
+                })).expect("桌面视图");
+                if !d.hidden().unwrap() {
+                    let h = FindWindowExW(Some(view), None, w!("SysListView32"), None).unwrap();
+                    let list = accessible_list(h).unwrap();
+                    let mut r = RECT::default();
+                    GetWindowRect(h, &mut r).unwrap();
+                    assert!((1..10).any(|k| {
+                        let x = r.left + (r.right - r.left) * k / 10;
+                        let y = r.top + (r.bottom - r.top) / 2;
+                        list.accHitTest(x, y).is_ok_and(|v| background(&v))
+                    }));
+                }
+            }
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn visibility_recovery_survives_crashes_and_explorer_restarts() {
+        let dir = std::env::temp_dir().join(format!("deskglaze-icons-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop-icons.state");
+        let pid = std::process::id();
+        let fail = |_| Err(windows::core::Error::from(E_FAIL));
+        let unexpected = |_| panic!("不应触碰桌面");
+        recover_visibility(&path, None, unexpected).unwrap();
+        assert!(change_visibility(&path, false, false, unexpected).is_err());
+        assert!(change_visibility(&dir.join("missing").join("icons"), false, true, unexpected).is_err());
+        for before in [false, true] {
+            change_visibility(&path, before, true, |to| {
+                assert_eq!(original(&path).unwrap(), Some((pid, before)));
+                assert_ne!(to, before);
+                Ok(())
+            }).unwrap();
+            recover_visibility(&path, Some(pid + 1), unexpected).unwrap();
+            assert!(recover_visibility(&path, Some(pid), fail).is_err());
+            assert!(path.exists());
+            recover_visibility(&path, Some(pid), |to| { assert_eq!(to, before); Ok(()) }).unwrap();
+            assert!(!path.exists());
+            // 连续双击两次已回到原状，之后退出不再改动。
+            change_visibility(&path, before, true, |_| Ok(())).unwrap();
+            change_visibility(&path, !before, false, |to| { assert_eq!(to, before); Ok(()) }).unwrap();
+            recover_visibility(&path, None, unexpected).unwrap();
+        }
+        // Explorer 在调用中途出错，无法断定是否生效，下次启动仍有原状态。
+        assert!(change_visibility(&path, false, true, fail).is_err());
+        recover_visibility(&path, None, |to| { assert!(!to); Ok(()) }).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_clicks_require_same_window_time_and_position() {
+        let a = Click { target: 1, pt: POINT { x: -1234, y: 45 }, time: u32::MAX - 99 };
+        let b = Click { pt: POINT { x: -1232, y: 44 }, time: 100, ..a };
+        assert!(a.pairs(b, 200, (4, 4)));
+        assert!(!a.pairs(b, 199, (4, 4)));
+        assert!(!a.pairs(b, 200, (2, 4)));
+        assert!(!a.pairs(Click { target: 2, ..b }, 200, (4, 4)));
+        assert!(background(&VARIANT::from(0i32)));
+        assert!(!background(&VARIANT::from(1i32)));
+        assert!(!background(&VARIANT::default()));
+    }
     fn icons(v: &[(&str, Pos)]) -> Icons { v.iter().map(|(k, p)| (k.to_string(), *p)).collect() }
     fn r(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 

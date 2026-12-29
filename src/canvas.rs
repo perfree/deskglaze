@@ -7,7 +7,7 @@ pub const MAX: usize = 500;
 const POINTS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Ink { Rgb(u32), Fg, Fg2, Accent, Track }
+pub enum Ink { Rgb(u32), Rgba(u32), Fg, Fg2, Accent, Track }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { L, C, R }
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +19,9 @@ pub enum Op {
 }
 
 fn ink(s: &str) -> Option<Ink> {
+    if let Some(h) = s.strip_prefix('#').filter(|h| h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Some(Ink::Rgba(u32::from_str_radix(h, 16).ok()?));
+    }
     Some(match s { "fg" => Ink::Fg, "fg2" => Ink::Fg2, "accent" => Ink::Accent, "track" => Ink::Track, _ => Ink::Rgb(crate::plugin::hex(s.strip_prefix('#').filter(|h| h.len() == 6)?)?) })
 }
 fn op(s: &str) -> Option<Op> {
@@ -79,7 +82,7 @@ pub fn pics(v: &[Op], k: f32, scale: f32) -> impl Iterator<Item = (&str, i32)> {
 /// 画在 r 里，k 是逻辑坐标到界面坐标的倍数
 pub fn draw(g: &Gfx, r: R, k: f32, scale: f32, v: &[Op], mut pic: impl FnMut(&str, i32) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
     if g.dry.get() { return; }
-    let c = |i: Ink| match i { Ink::Rgb(x) => rgba(x, 1.0), Ink::Fg => g.fg(), Ink::Fg2 => g.fg2(), Ink::Accent => g.accent, Ink::Track => g.track() };
+    let c = |i: Ink| match i { Ink::Rgb(x) => rgba(x, 1.0), Ink::Rgba(x) => rgba(x >> 8, (x & 255) as f32 / 255.0), Ink::Fg => g.fg(), Ink::Fg2 => g.fg2(), Ink::Accent => g.accent, Ink::Track => g.track() };
     let (x, y) = (|v: f32| r.x + v * k, |v: f32| r.y + v * k);
     // 字号取整到半档，动画里不会攒下一堆字体
     let size = |n: f32| ((n * k).clamp(4.0, 120.0) * 2.0).round() / 2.0;
@@ -116,6 +119,8 @@ mod tests {
     #[test]
     fn ops() {
         assert_eq!(parse("rect 0 0 10 10 4 #FF0000; circle 5 5 2 fg"), [Op::Rect([0.0, 0.0, 10.0, 10.0, 4.0], Ink::Rgb(0xFF0000)), Op::Circle([5.0, 5.0, 2.0], Ink::Fg)]);
+        assert_eq!(ink("#00aaFF80"), Some(Ink::Rgba(0x00AAFF80)));
+        assert_eq!(ink("#00aaFFGG"), None);
         assert_eq!(parse("text 0 1 50 20 12 c accent 你好 世界"), [Op::Text([0.0, 1.0, 50.0, 20.0, 12.0], Side::C, Ink::Accent, "你好 世界".into())]);
         assert_eq!(parse("poly 2 track 0 0 5 5 9 1"), [Op::Poly(2.0, Ink::Track, vec![(0.0, 0.0), (5.0, 5.0), (9.0, 1.0)])]);
         assert_eq!(parse("icon 1 2 16 E916 fg2"), [Op::Icon([1.0, 2.0, 16.0], 0xE916, Ink::Fg2)]);

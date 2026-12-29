@@ -9,6 +9,9 @@ use crate::popup::*;
 use crate::*;
 use windows::Win32::UI::Input::Ime::ImmAssociateContextEx;
 
+#[path = "onboarding.rs"]
+pub mod onboarding;
+
 /// 边栏宽度
 const SIDE: f32 = 196.0;
 /// 内容区左边缘
@@ -41,8 +44,6 @@ const TABS: [(&str, u32, u32); 13] = [
 ];
 /// Act::Tab、Act::Goto 的编号：第几页 + 第几小节 × 100
 pub const APPS: usize = 3;
-/// 外观里放「真正的液态玻璃」的那一节
-pub const GLASS: usize = 300;
 pub const SWITCHER: usize = 4;
 const PANELS: usize = 5;
 const ICONS: usize = 6;
@@ -154,7 +155,12 @@ pub fn card_icon(g: &Gfx, pics: &Pics, i: usize, q: R, op: f32) {
         (0, _) => crate::dock::apps_icon(g, q),
         (_, Some(Some(b))) => g.image(b, q, op),
         (_, None) if i == pics.len() + 1 => crate::dock::prefs_icon(g, q),
-        _ => g.fill(q.inset(q.w * 0.06), q.w * 0.22, rgba(0x8E8E93, 0.55 * op)),
+        _ => {
+            let icons = [(0x1477DD,0xE714), (0x187D88,0xE8A5), (0xCC4270,0xE8D6), (0x64778E,0xE74D)];
+            let (color, glyph) = icons[i % icons.len()];
+            g.fill(q.inset(q.w * 0.04), q.w * 0.22, rgba(color, op));
+            g.glyph(glyph, q, q.w * 0.52, rgba(0xFFFFFF, op));
+        }
     }
 }
 
@@ -273,7 +279,7 @@ impl Found {
 #[derive(Default)]
 struct Tip { /** 作者 · 版本 */ meta: String, by: String, repo: String, /** 源代码的网页 */ page: String, /** 有更新时是「旧 → 新」 */ ver: String, /** 等着确认时，要确认的事 */ ask: String, /** 更新按钮 */ up: Option<(&'static str, Act)> }
 struct Rows<'a> { g: &'a Gfx, hits: &'a mut Vec<(R, Act)>, m: (f32, f32), y: f32, top: f32, bot: f32, o: Opts, tall: &'a std::cell::RefCell<Vec<f32>>, gi: usize, from: Option<f32>, last: f32, glide: &'a crate::glide::Glide,
-    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry>, /** 插件页选的分类 */ plug: &'a str, /** 上一条说明写到哪 */ noted: f32, /** 正在输入的框 */ focus: Option<&'a str>, /** 文本框里的内容是否已全选 */ sel: bool, /** 日历页正在编辑的来源和草稿 */ cal_src: &'a str, auth: bool, draft: Option<&'a str>, /** 光标的位置，给输入法候选窗定位用 */ caret: &'a std::cell::Cell<(f32, f32)> }
+    /** 这一栏的左边缘和宽度，内容最上端 */ cx: f32, w: f32, y0: f32, /** 第几页、第几小节 */ tab: usize, sec: usize, /** 当前小标题 */ hd: String, /** 搜索时不画，只记下有哪些条目 */ log: Option<&'a std::cell::RefCell<Vec<Found>>>, /** 设置列表里拿着的一行 */ carry: Option<&'a crate::glide::Carry>, /** 插件页选的分类 */ plug: &'a str, /** 上一条说明写到哪 */ noted: f32, /** 正在输入的框 */ focus: Option<&'a str>, cursor: &'a input::Cursor, /** 日历页正在编辑的来源和草稿 */ cal_src: &'a str, auth: bool, draft: Option<&'a str>, /** 光标的位置，给输入法候选窗定位用 */ caret: &'a std::cell::Cell<(f32, f32)> }
 fn cal_key(id: &str, field: &str) -> String { format!("cal:{id}:{field}") }
 pub(crate) fn cal_target(key: &str) -> Option<(&str, &str)> {
     let (id, field) = key.strip_prefix("cal:")?.rsplit_once(':')?;
@@ -285,11 +291,6 @@ fn cal_value(id: &str, field: &str) -> String {
     crate::caldav::sources().into_iter().find(|s| s.id == id).map(|s| match field {
         "name" => s.name, "url" => s.url, "account" => s.account, _ => String::new(),
     }).unwrap_or_default()
-}
-/// 撤销历史里往前或往后走一步，走到头就不动
-fn hist_index(at: usize, len: usize, dir: i32) -> Option<usize> {
-    let to = at as i64 + dir as i64;
-    (to >= 0 && (to as usize) < len).then_some(to as usize)
 }
 impl Rows<'_> {
     fn x(&self) -> f32 { self.cx + 30.0 }
@@ -377,15 +378,24 @@ impl Rows<'_> {
         self.noted = self.y;
     }
     fn label(&mut self, t: &str) { self.seen(t, ""); self.g.text(t, R::new(self.x(), self.y, self.l() - self.x(), 38.0), 13.0, false, Al::L, self.g.fg()); }
-    fn switch(&mut self, t: &str, sub: &str, v: bool, a: Act) { self.switch_in(t, sub, self.w - 150.0, v, a) }
+    fn switch(&mut self, t: &str, sub: &str, v: bool, a: Act) {
+        let key = if let Act::Toggle(k) = a { Some(k) } else { None };
+        self.switch_in(t, sub, self.w - 150.0, v, a);
+        if let Some(k) = key { self.reset_button(k, self.e() - 70.0, (self.last + self.y) * 0.5); }
+    }
     /// sw：说明文字的宽度，右边还有按钮时窄一些
     fn switch_in(&mut self, t: &str, sub: &str, sw: f32, v: bool, a: Act) {
         self.row();
         self.seen(t, sub);
         let g = self.g;
-        let h = if sub.is_empty() { 38.0 } else { 50.0 };
+        let lines = (!sub.is_empty() && g.width(sub, 11.0, false) > sw).then(|| crate::panel::wrap_kept(g, sub, 11.0, sw, usize::MAX));
+        let h = if sub.is_empty() { 38.0 } else { 50.0 + lines.as_ref().map_or(0, |v| v.len().saturating_sub(1)) as f32 * 16.0 };
         g.text(t, R::new(self.x(), self.y + if sub.is_empty() { 0.0 } else { 7.0 }, self.w - 160.0, if sub.is_empty() { h } else { 20.0 }), 13.0, false, Al::L, g.fg());
-        if !sub.is_empty() { g.text(sub, R::new(self.x(), self.y + 26.0, sw, 16.0), 11.0, false, Al::L, g.fg2()); }
+        if let Some(lines) = lines {
+            for (i, line) in lines.iter().enumerate() {
+                g.text(line, R::new(self.x(), self.y + 26.0 + i as f32 * 16.0, sw, 16.0), 11.0, false, Al::L, g.fg2());
+            }
+        } else if !sub.is_empty() { g.text(sub, R::new(self.x(), self.y + 26.0, sw, 16.0), 11.0, false, Al::L, g.fg2()); }
         let b = R::new(self.e() - 40.0, self.y + h / 2.0 - 10.5, 40.0, 21.0);
         let k = self.go(t, "开关", v as u8 as f32);
         g.fill(b, 10.5, mix(g.track(), g.accent, k));
@@ -408,6 +418,31 @@ impl Rows<'_> {
         if link { g.glyph(0xE8A7, R::new(self.e() - 14.0, q.y, 14.0, q.h), 11.0, g.accent); }
         if let Some(a) = a { self.hit(q, a); }
         self.y += q.h;
+    }
+    fn genie_admin(&mut self, prompt: crate::admin::Prompt) {
+        use crate::admin::Prompt;
+        let (tip, label, act) = match prompt {
+            Prompt::Start => (t!("set.genie.admin"), t!("set.admin.start"), Act::StartAdmin),
+            Prompt::Starting => (t!("set.genie.admin"), t!("set.admin.starting"), Act::None),
+            Prompt::Update => {
+                let me = std::env::current_exe().unwrap_or_default().to_string_lossy().to_string();
+                (t!("set.admin.old"), t!("set.admin.update"), Act::Launch(me, "--admin-update".into()))
+            }
+        };
+        self.row();
+        self.seen(label, tip);
+        let g = self.g;
+        let button = g.width(label, 12.0, true) + 26.0;
+        let width = self.e() - self.x() - button - 16.0;
+        let lines = crate::panel::wrap_kept(g, tip, 11.5, width, usize::MAX);
+        let height = (lines.len() as f32 * 17.0 + 16.0).max(46.0);
+        let center = self.y + height / 2.0;
+        let top = center - lines.len() as f32 * 8.5;
+        for (i, line) in lines.iter().enumerate() {
+            g.text(line, R::new(self.x(), top + i as f32 * 17.0, width, 17.0), 11.5, false, Al::L, g.fg2());
+        }
+        self.pill(R::new(self.e() - button, center - 14.0, button, 28.0), label, act);
+        self.y += height;
     }
     /// 显眼的小按钮；动作是 None 时正忙，画得淡
     fn pill(&mut self, q: R, t: &str, a: Act) {
@@ -438,7 +473,7 @@ impl Rows<'_> {
         self.hit(R::new(self.cx + 18.0, self.y, self.w - 36.0, 50.0), a);
         self.y += 50.0;
     }
-    fn flip(&mut self, t: &str, k: &'static str) { let v = self.o.flag(k).is_some_and(|b| *b); self.switch(t, "", v, Act::Toggle(k)); }
+    fn flip(&mut self, t: &str, k: &'static str) { let v = self.o.flag(k).is_some_and(|b| *b); self.switch(t, onboarding::help(k), v, Act::Toggle(k)); }
     fn slide_at(&mut self, t: &str, v: f32, show: &str, a: Act) {
         self.row();
         let g = self.g;
@@ -452,7 +487,9 @@ impl Rows<'_> {
     fn slide(&mut self, t: &str, k: &'static str, show: impl Fn(f32) -> String) {
         let Some((v, lo, hi)) = self.o.num(k) else { return };
         let v = *v;
-        self.slide_at(t, (v - lo) / (hi - lo), &show(v), Act::Slide(k));
+        let value = show(v);
+        self.slide_at(t, (v - lo) / (hi - lo), &value, Act::Slide(k));
+        if self.g.width(&value, 12.0, false) < 40.0 { self.reset_button(k, self.e() - 66.0, self.y - 19.0); }
     }
     /// 右侧分段选择
     fn seg(&mut self, t: &str, x: f32, opts: &[&str], cur: Option<usize>, a: impl Fn(usize) -> Act) {
@@ -483,6 +520,7 @@ impl Rows<'_> {
     fn pick(&mut self, t: &str, k: &'static str, opts: &[&str]) {
         let c = self.o.pick(k).map(|p| *p.0 as usize);
         self.seg(t, self.l(), opts, c, |i| Act::Pick(k, i as u8));
+        if self.g.width(t, 13.0, false) < self.l() - self.x() - 28.0 { self.reset_button(k, self.l() - 26.0, self.y - 19.0); }
     }
     /// 选项很多时用下拉菜单选择
     fn dropdown(&mut self, t: &str, k: &'static str, opts: &'static [&'static str]) {
@@ -595,20 +633,8 @@ impl Rows<'_> {
         let r = R::new(self.l(), self.y + 6.0, self.e() - self.l(), 26.0);
         g.fill(r, 7.0, g.track());
         if on { g.stroke(r.inset(0.5), 6.5, g.accent, 1.6); }
-        // 太长时显示末尾，光标始终可见
-        let mut s = v;
-        while g.width(s, 12.5, false) > r.w - 20.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
-        // 全选：把文字垫上一层强调色
-        if on && self.sel && !s.is_empty() {
-            let tw = g.width(s, 12.5, false).min(r.w - 18.0);
-            g.fill(R::new(r.x + 6.0, r.y + 4.0, tw + 6.0, r.h - 8.0), 4.0, C { a: 0.30, ..g.accent });
-        }
-        g.text(s, R::new(r.x + 9.0, r.y, r.w - 12.0, r.h), 12.5, false, Al::L, g.fg());
-        if on {
-            let cx = r.x + 10.0 + g.width(s, 12.5, false).min(r.w - 20.0);
-            g.fill(R::new(cx, r.y + 5.0, 1.5, 16.0), 0.0, g.accent);
-            if !g.dry.get() { self.caret.set((cx, r.y + 4.0)); }
-        }
+        let cx = self.cursor.draw(g, v, R::new(r.x + 9.0, r.y, r.w - 18.0, r.h), 12.5, false, on);
+        if on && !g.dry.get() { self.caret.set((cx, r.y + 4.0)); }
         self.hit(r, a);
         self.y += 38.0;
     }
@@ -621,23 +647,9 @@ impl Rows<'_> {
         let b = R::new(full.x + full.w - 26.0, full.y, 26.0, 26.0);
         g.fill(r, 7.0, g.track());
         if on { g.stroke(r.inset(0.5), 6.5, g.accent, 1.6); }
-        let (show, ink) = if !on && v.is_empty() {
-            (placeholder.unwrap_or(""), g.fg2())
-        } else {
-            (v, g.fg())
-        };
-        let mut s = show;
-        while g.width(s, 12.5, false) > r.w - 20.0 {
-            let mut c = s.chars();
-            if on || !v.is_empty() { c.next(); s = c.as_str(); }
-            else { c.next_back(); s = c.as_str(); }
-        }
-        g.text(s, R::new(r.x + 9.0, r.y, r.w - 12.0, r.h), 12.5, false, Al::L, ink);
-        if on {
-            let cx = r.x + 10.0 + g.width(s, 12.5, false);
-            g.fill(R::new(cx, r.y + 5.0, 1.5, 16.0), 0.0, g.accent);
-            if !g.dry.get() { self.caret.set((cx, r.y + 4.0)); }
-        }
+        let area = R::new(r.x + 9.0, r.y, r.w - 18.0, r.h);
+        let cx = if !on && v.is_empty() { g.text(placeholder.unwrap_or(""), area, 12.5, false, Al::L, g.fg2()); area.x } else { self.cursor.draw(g, v, area, 12.5, false, on) };
+        if on && !g.dry.get() { self.caret.set((cx, r.y + 4.0)); }
         g.fill(b, 7.0, g.track());
         if self.over(b) { g.fill(b, 7.0, g.hover()); }
         g.glyph(0xE70D, b, 9.5, g.fg2());
@@ -716,6 +728,7 @@ impl App {
         }
     }
     fn page(&self, r: &mut Rows) {
+        r.note(tr(onboarding::INTRO[r.tab]));
         match r.tab {
             0 => self.tab_style(r),
             1 => self.tab_dock(r),
@@ -741,7 +754,7 @@ impl App {
             let secs = self.secs(tab);
             for sec in 0..secs.len().max(1) {
                 let n = log.borrow().len();
-                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None, plug: "", noted: f32::MIN, focus: None, sel: false, cal_src: "", auth: false, draft: None, caret: &self.caret };
+                let mut r = Rows { g, hits: &mut hits, m: (-1.0, -1.0), y: 0.0, top: 0.0, bot: 0.0, o: self.cfg.o, tall: &tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0: 0.0, tab, sec, hd: String::new(), log: Some(&log), carry: None, plug: "", noted: f32::MIN, focus: None, cursor: &input::Cursor::default(), cal_src: "", auth: false, draft: None, caret: &self.caret };
                 self.page(&mut r);
                 r.end();
                 if let Some(t) = secs.get(sec) { for f in log.borrow_mut()[n..].iter_mut() { f.path.insert(1, t.to_string()); } }
@@ -771,7 +784,7 @@ impl App {
     pub fn find_show(&mut self) {
         let Some(zoom) = self.prefs_mut().map(|p| p.zoom) else { return };
         let vh = self.prefs_size(zoom).1 - TOP - 20.0;
-        self.glide.wheel.set(None);
+        self.glide.cancel_wheel();
         if let Some(p) = self.prefs_mut() { let y = p.sel as f32 * 50.0; p.scroll = p.scroll.clamp((y + 50.0 - vh).max(0.0), y); }
         self.draw_pop();
     }
@@ -791,95 +804,6 @@ impl App {
             let _ = ImmSetCandidateWindow(c, &CANDIDATEFORM { dwStyle: CFS_CANDIDATEPOS, ptCurrentPos: POINT { y: pt.y + (24.0 * self.scale) as i32, ..pt }, ..Default::default() });
             let _ = ImmReleaseContext(p.surf.hwnd, c);
         }
-    }
-
-    /// 当前输入框此刻的文字
-    fn hist_text(&self, key: &str) -> Option<String> {
-        let p = self.prefs_ref()?;
-        if let Some((id, field)) = cal_target(key) {
-            return Some(p.draft.clone().unwrap_or_else(|| cal_value(id, field)));
-        }
-        if key == FIND { return Some(p.find.clone()); }
-        if key == feedback::FOCUS { return Some(feedback::DRAFT.lock().unwrap().text.clone()); }
-        if crate::dav::mine(key) {
-            let s = crate::dav::state().acc;
-            // 历史里存真值：界面显示时才是圆点，这样 Ctrl+Z 能真的把密码撤回去
-            return Some(match key { crate::dav::URL => s.url, crate::dav::USER => s.user, _ => s.pass });
-        }
-        if p.page.as_deref() == Some(crate::store::PAGE) && key == "find" { return Some(p.query.clone()); }
-        p.draft.clone().or_else(|| {
-            let page = p.page.clone()?;
-            self.cfg.val(&page, key).map(str::to_string).or_else(|| {
-                self.plugins.list.iter().find(|x| x.id == page).and_then(|x| x.fields.iter().find(|f| f.key == key)).map(|f| f.def.clone())
-            })
-        })
-    }
-    /// 把历史里的文字写回当前输入框
-    fn hist_put(&mut self, key: &str, text: String) {
-        if let Some((id, field)) = cal_target(key) {
-            let _ = (id, field);
-            if let Some(p) = self.prefs_mut() { p.draft = Some(text); p.sel_all = false; }
-            return;
-        }
-        if key == FIND {
-            if let Some(p) = self.prefs_mut() { p.find = text; }
-            self.look();
-            return;
-        }
-        if key == feedback::FOCUS { feedback::DRAFT.lock().unwrap().text = text; return; }
-        if crate::dav::mine(key) {
-            crate::dav::edit(key, |s| *s = text);
-            return;
-        }
-        let store_page = self.prefs_mut().filter(|p| p.page.as_deref() == Some(crate::store::PAGE)).and_then(|p| p.page.clone());
-        if let Some(page) = store_page {
-            if let Some(p) = self.prefs_mut().filter(|p| p.page.as_deref() == Some(crate::store::PAGE)) {
-                if key == "find" { p.query = text; p.scroll = 0.0; return; }
-                p.draft = None;
-            }
-            self.cfg.put(&page, key, text);
-            return;
-        }
-        if let Some(p) = self.prefs_mut() { p.draft = Some(text); p.sel_all = false; }
-    }
-    /// 一次改动后记进撤销历史（连续相同的不重复记）
-    fn hist_note(&mut self) {
-        let Some(key) = self.prefs_mut().and_then(|p| p.focus.clone()) else { return };
-        let Some(text) = self.hist_text(&key) else { return };
-        let Some(p) = self.prefs_mut() else { return };
-        if p.hist_key != key { p.hist_key = key.clone(); p.hist = vec![text.clone()]; p.hist_at = 0; return; }
-        if p.hist.get(p.hist_at) == Some(&text) { return; }
-        p.hist.truncate(p.hist_at + 1);
-        p.hist.push(text);
-        if p.hist.len() > 100 { p.hist.remove(0); }
-        p.hist_at = p.hist.len() - 1;
-    }
-    /// 点进输入框时把当前值作为撤销历史的起点
-    pub(crate) fn hist_begin(&mut self) {
-        // 再点一下同一个框不算重新开始，否则全选后按 Ctrl+Z 就撤不回去了
-        if self.prefs_mut().is_some_and(|p| p.focus.as_deref() == Some(p.hist_key.as_str()) && !p.hist.is_empty()) { return; }
-        let Some(key) = self.prefs_mut().and_then(|p| p.focus.clone()) else { return };
-        let Some(text) = self.hist_text(&key) else { return };
-        let Some(p) = self.prefs_mut() else { return };
-        p.hist_key = key;
-        p.hist = vec![text];
-        p.hist_at = 0;
-    }
-    /// 离开输入框后历史作废：换个字段不该还能撤出上一个字段的内容
-    fn hist_clear(&mut self) {
-        if let Some(p) = self.prefs_mut() { p.hist.clear(); p.hist_key.clear(); p.hist_at = 0; }
-    }
-    /// 撤销（dir = -1）或重做（dir = 1）
-    pub fn hist_step(&mut self, dir: i32) {
-        let Some(p) = self.prefs_mut() else { return };
-        let Some(key) = p.focus.clone() else { return };
-        if p.hist_key != key || p.hist.is_empty() { return; }
-        let Some(at) = hist_index(p.hist_at, p.hist.len(), dir) else { return };
-        p.hist_at = at;
-        let text = p.hist[p.hist_at].clone();
-        p.sel_all = false;
-        self.hist_put(&key, text);
-        self.draw_prefs_now();
     }
 
     /// 鼠标一秒能报上千次，每次都挪窗口只会让系统忙不过来：Windows 10 上每帧最多一次，漏掉的由定时器补上
@@ -944,7 +868,8 @@ impl App {
 
     /// Windows 样式的窗口按钮，在右上角，从左到右是最小化、最大化或还原、关闭；左上角空出来写窗口名字。返回最左边在哪
     fn win_btns(&self, g: &Gfx, p: &Popup, ww: f32, rad: f32, hits: &mut Vec<(R, Act)>) -> f32 {
-        g.text(t!("set.win.title"), R::new(M + 16.0, M + 11.0, SIDE - 26.0, 28.0), 13.0, true, Al::L, g.fg());
+        let title = if p.guide.as_ref().is_some_and(|d| !d.paused) { t!("set.win.title") } else { "DeskGlaze" };
+        g.text(title, R::new(M + 12.0, M + 11.0, SIDE - 24.0, 28.0), 13.0, true, Al::L, g.fg());
         let left = M + ww - 3.0 * BTN.0;
         for (i, (act, k)) in [(1, 0xE921), (2, if p.zoom { 0xE923 } else { 0xE922 }), (0, 0xE8BB)].into_iter().enumerate() {
             let b = R::new(left + i as f32 * BTN.0, M, BTN.0, BTN.1);
@@ -961,31 +886,13 @@ impl App {
         left
     }
 
-    pub fn settings(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
-        let (ww, h) = self.prefs_size(p.zoom);
-        let cw = ww - SIDE;
-        let (cx, w) = Self::column(ww);
-        let rad = self.pop_rad(&p.kind);
-        // 内容区不透光：浅灰的底上放白卡片（深色时是近黑的底上放稍亮的卡片），颜色不受壁纸影响；边栏透出磨砂玻璃
-        g.clip(Some(R::new(CX, M, cw, h)));
-        let ground = if g.pal > 0 { g.base(1.0) } else if g.dark { rgba(0x1C1C1E, 1.0) } else { rgba(0xF2F2F7, 1.0) };
-        g.fill(R::new(CX - 40.0, M, cw + 40.0, h), rad, ground);
-        g.clip(None);
-        g.fill(R::new(CX - 0.7, M + 1.0, 0.7, h - 2.0), 0.0, g.line());
-        hits.push((R::new(M, M, ww, TOP), Act::WinMove));
 
-        // 窗口按钮，最大化后第三个变成还原。标题右边的东西不能伸到 edge 以右
-        let edge = if self.cfg.win_btn == 1 { self.win_btns(g, p, ww, rad, hits) } else { f32::MAX };
-        // 红黄绿按钮，鼠标靠近时显示符号
-        let near = R::new(M + 10.0, M + 10.0, 70.0, 28.0).has(p.mouse.0, p.mouse.1);
-        for (i, (c, k)) in [(0xFF5F57, 0xE711), (0xFEBC2E, 0xE738), (0x28C840, if p.zoom { 0xE73F } else { 0xE740 })].into_iter().enumerate().filter(|_| edge == f32::MAX) {
-            let (x, y) = (M + 25.0 + i as f32 * 20.0, M + 24.0);
-            g.circle(x, y, 6.3, rgba(c, 1.0));
-            g.stroke(R::new(x - 6.0, y - 6.0, 12.0, 12.0), 6.0, rgba(0, 0.14), 0.6);
-            if near { g.glyph(k, R::new(x - 6.0, y - 6.0, 12.0, 12.0), 7.0, rgba(0, 0.62)); }
-            hits.push((R::new(x - 10.0, y - 11.0, 20.0, 22.0), Act::Win(i as u8)));
-        }
-
+    /// 普通设置的侧栏和分节。向导只替换导航，复用同一个滚动视口和窗口按钮。
+    fn prefs_nav(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, (cx, w, h, edge): (f32, f32, f32, f32),
+                 find: bool, store: bool, page: Option<&plugin::Plugin>) -> (usize, f32) {
+        let secs = if find || page.is_some() || store { vec![] } else { self.secs(p.tab) };
+        let sec = p.sec.min(secs.len().saturating_sub(1));
+        self.guide_link(g, p, hits);
         // 搜索框
         let on = p.focus.as_deref() == Some(FIND);
         let q = R::new(M + 10.0, M + TOP - 4.0, SIDE - 20.0, 30.0);
@@ -995,23 +902,14 @@ impl App {
         hits.push((q, Act::PlugFocus(FIND.into())));
         let t = R::new(q.x + 30.0, q.y, q.w - 54.0, q.h);
         if p.find.is_empty() { g.text(t!("set.find"), t, 12.5, false, Al::L, g.fg2()); }
-        // 太长时显示末尾，光标始终可见
-        let mut s = p.find.as_str();
-        while g.width(s, 12.5, false) > t.w - 4.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
-        g.text(s, t, 12.5, false, Al::L, g.fg());
-        if on {
-            let cx = t.x + if s.is_empty() { -2.0 } else { g.width(s, 12.5, false) + 1.0 };
-            g.fill(R::new(cx, q.y + 7.0, 1.5, 16.0), 0.0, g.accent);
-            if !g.dry.get() { self.caret.set((cx, q.y + 4.0)); }
-        }
+        let fcx = p.cursor.draw(g, &p.find, t, 12.5, false, on);
+        if on && !g.dry.get() { self.caret.set((fcx, t.y + 4.0)); }
         if !p.find.is_empty() {
             let x = R::new(q.x + q.w - 26.0, q.y + 4.0, 22.0, 22.0);
             if x.has(p.mouse.0, p.mouse.1) { g.fill(x, 11.0, g.hover()); }
             g.glyph(0xE711, x, 8.0, g.fg2());
             hits.push((x, Act::FindClear));
         }
-        let find = p.finding && !p.find.trim().is_empty();
-
         // 窗口矮时每项收窄一点
         let ty = M + TOP + 36.0;
         let step = ((h - (ty - M) - 8.0) / TABS.len() as f32).min(34.0);
@@ -1022,7 +920,11 @@ impl App {
             let want = if !find && p.tab == i { 1.0 } else { 0.0 };
             let on = if g.dry.get() { want } else { self.glide.at_in(&format!("#tab{i}"), want, r.inset(-1.0)) };
             if on > 0.0 { g.fill(r, 9.0, C { a: g.accent.a * on, ..g.accent }); }
-            if (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1) { g.fill(r, 9.0, g.hover()); }
+            if !g.dry.get() {
+                let hot = (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1);
+                let k = self.glide.slow_in(&format!("#over{i}"), hot as u8 as f32, crate::glide::QUICK, r.inset(-1.0));
+                if k > 0.0 { g.fill(r, 9.0, C { a: g.hover().a * k, ..g.hover() }); }
+            }
             let k = (r.h - 5.0).min(21.0);
             let q = R::new(r.x + 8.0, r.y + (r.h - k) / 2.0, k, k);
             g.fill(q, 5.5, rgba(c, 1.0));
@@ -1035,8 +937,6 @@ impl App {
         }
 
         // 标题；插件子页面多一个返回按钮
-        let page = p.page.as_ref().filter(|_| !find).and_then(|id| self.plugins.list.iter().find(|x| x.id == *id));
-        let store = !find && p.page.as_deref() == Some(crate::store::PAGE);
         let mut tx = cx + 24.0;
         if page.is_some() || store {
             let b = R::new(cx + 16.0, M + 11.0, 30.0, 28.0);
@@ -1067,8 +967,6 @@ impl App {
         }
 
         // 小节：标题下面的一排，不跟着滚
-        let secs = if find || page.is_some() || store { vec![] } else { self.secs(p.tab) };
-        let sec = p.sec.min(secs.len().saturating_sub(1));
         if !secs.is_empty() {
             let tw: Vec<f32> = secs.iter().map(|t| g.width(t, 12.5, true) + 12.0).collect();
             let sum = tw.iter().sum::<f32>();
@@ -1085,11 +983,48 @@ impl App {
                 hits.push((r, Act::Sec(i)));
             }
         }
+        (sec, if secs.is_empty() { 0.0 } else { 34.0 })
+    }
 
-        let (top, bot) = (M + TOP + if secs.is_empty() { 0.0 } else { 34.0 }, M + h - 1.0);
+    pub fn settings(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+        let (ww, h) = self.prefs_size(p.zoom);
+        let cw = ww - SIDE;
+        let (cx, w) = Self::column(ww);
+        let rad = self.pop_rad(&p.kind);
+        // 侧栏保留窗口底色，内容区另铺一层与卡片有明暗差的底色。
+        g.clip(Some(R::new(CX, M, cw, h)));
+        let ground = if g.pal > 0 { g.base(1.0) } else if g.dark { rgba(0x1C1C1E, 1.0) } else { rgba(0xF2F2F7, 1.0) };
+        g.fill(R::new(CX - 40.0, M, cw + 40.0, h), rad, ground);
+        g.clip(None);
+        g.fill(R::new(CX - 0.7, M + 1.0, 0.7, h - 2.0), 0.0, g.line());
+        hits.push((R::new(M, M, ww, TOP), Act::WinMove));
+
+        // 窗口按钮，最大化后第三个变成还原。标题右边的东西不能伸到 edge 以右
+        let edge = if self.cfg.win_btn == 1 { self.win_btns(g, p, ww, rad, hits) } else { f32::MAX };
+        // 红黄绿按钮，鼠标靠近时显示符号
+        let near = R::new(M + 10.0, M + 10.0, 70.0, 28.0).has(p.mouse.0, p.mouse.1);
+        for (i, (c, k)) in [(0xFF5F57, 0xE711), (0xFEBC2E, 0xE738), (0x28C840, if p.zoom { 0xE73F } else { 0xE740 })].into_iter().enumerate().filter(|_| edge == f32::MAX) {
+            let (x, y) = (M + 25.0 + i as f32 * 20.0, M + 24.0);
+            g.circle(x, y, 6.3, rgba(c, 1.0));
+            g.stroke(R::new(x - 6.0, y - 6.0, 12.0, 12.0), 6.0, rgba(0, 0.14), 0.6);
+            if near { g.glyph(k, R::new(x - 6.0, y - 6.0, 12.0, 12.0), 7.0, rgba(0, 0.62)); }
+            hits.push((R::new(x - 10.0, y - 11.0, 20.0, 22.0), Act::Win(i as u8)));
+        }
+
+        let guide = p.guide.as_deref().filter(|g| !g.paused);
+        let find = guide.is_none() && p.finding && !p.find.trim().is_empty();
+        let page = p.page.as_ref().filter(|_| !find && guide.is_none()).and_then(|id| self.plugins.list.iter().find(|x| x.id == *id));
+        let store = guide.is_none() && !find && p.page.as_deref() == Some(crate::store::PAGE);
+        let (sec, tabs_height) = if let Some(guide) = guide {
+            guide.chrome(g, p, hits, cx, w, h);
+            (0, 0.0)
+        } else {
+            self.prefs_nav(g, p, hits, (cx, w, h, edge), find, store, page)
+        };
+        let (top, bot) = (M + TOP + tabs_height, M + h - if guide.is_some() { 62.0 } else { 1.0 });
         if g.dry.get() { self.tall.borrow_mut().clear(); }
         // 换页时新内容整页原地淡入
-        let k = if g.dry.get() { 1.0 } else { self.glide.page(&if find { "搜索".into() } else { format!("{}/{sec}/{}", p.tab, p.page.as_deref().unwrap_or("")) }) };
+        let k = if g.dry.get() { 1.0 } else { self.glide.page(&if let Some(d) = guide { format!("guide/{}", d.step) } else if find { "搜索".into() } else { format!("{}/{sec}/{}/{}", p.zoom, p.tab, p.page.as_deref().unwrap_or("")) }) };
         let view = R::new(CX, top, cw, bot - top);
         if !g.dry.get() {
             self.glide.view.set(Some(R::new(CX, top - 2.0, cw, bot - top + 3.0)));
@@ -1098,14 +1033,15 @@ impl App {
         if k < 1.0 { g.sheer(view, k); }
         g.clip(Some(view));
         let y0 = top - p.scroll;
-        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), plug: &p.plug, noted: f32::MIN, focus: p.focus.as_deref(), sel: p.sel_all, cal_src: &p.cal_src, auth: p.cal_auth, draft: p.draft.as_deref(), caret: &self.caret };
-        match page {
-            Some(x) => self.page_plug(&mut r, x, p),
+        let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), plug: &p.plug, noted: f32::MIN, focus: p.focus.as_deref(), cursor: &p.cursor, cal_src: &p.cal_src, auth: p.cal_auth, draft: p.draft.as_deref(), caret: &self.caret };
+        match (guide, page) {
+            (Some(d), _) => self.guide_page(&mut r, d),
+            (_, Some(x)) => self.page_plug(&mut r, x, p),
             _ if store => self.page_store(&mut r, p),
             _ if find => self.page_find(&mut r, p),
             _ => {
                 // 小节里直接从卡片开始的，与上面留一点空
-                if !secs.is_empty() { r.y += 6.0; }
+                if tabs_height > 0.0 { r.y += 6.0; }
                 r.y0 = r.y;
                 self.page(&mut r)
             }
@@ -1117,7 +1053,7 @@ impl App {
         // 还有内容时在边缘淡出，不生硬地切断
         let solid = C { a: 1.0, ..ground };
         let more = ((max - p.scroll) / 24.0).clamp(0.0, 1.0);
-        if more > 0.0 {
+        if more > 0.0 && guide.is_none() {
             // 与窗口同样的圆角，不从角上溢出去
             g.clip(Some(R::new(CX, bot - 26.0, cw, 27.0)));
             g.wash(R::new(CX - 40.0, bot - 52.0, cw + 39.0, 52.0), rad - 1.0, &[C { a: 0.0, ..solid }, C { a: 0.0, ..solid }, C { a: 0.85 * more, ..solid }]);
@@ -1127,6 +1063,15 @@ impl App {
         if under > 0.0 { let l = g.line(); g.fill(R::new(CX, top - 0.7, cw, 0.7), 0.0, C { a: l.a * under, ..l }); }
         let rail = (max > 0.0).then(|| crate::launcher::Rail { x: CX + cw - 10.0, top: top + 2.0, bot, at: p.scroll, max });
         if let Some(r) = rail { r.draw(g, p, hits, C { a: g.track().a * 1.8, ..g.track() }); }
+        if !g.dry.get() {
+            if let Some((q, Act::ResetOption(_))) = hits.iter().rev().find(|(q,_)| q.has(p.mouse.0,p.mouse.1)) {
+                let tip = t!("set.reset");
+                let w = g.width(tip, 12.0, false) + 20.0;
+                let b = R::new(q.x + 12.0 - w / 2.0, q.y - 29.0, w, 26.0);
+                plate(g, b, 7.0);
+                g.text(tip, b, 12.0, false, Al::C, g.fg());
+            }
+        }
         if !g.dry.get() { self.glide.rail.set(rail); }
         // 四边和四角：拖动调大小
         if !p.zoom {
@@ -1238,9 +1183,6 @@ impl App {
         r.head(t!("set.dock.material"));
         r.pick(t!("set.material"), "style", &[t!("set.frost"), t!("set.liquid"), t!("set.clear"), t!("set.solid")]);
         r.slide(t!("set.tint"), "alpha", pc);
-        r.switch(t!("set.lens"), t!("set.lens.sub"), self.cfg.lens, Act::Toggle("lens"));
-        if self.cfg.lens && !crate::lens::on() { r.note(if sys::win10() { t!("set.lens.old") } else { t!("set.lens.off") }); }
-        else if !self.cfg.lens && crate::lens::was_off() { r.note(t!("lens.fell.note")); }
         if self.cfg.needs_glass() { r.slide(t!("set.blur"), "blur", pc); }
         if self.cfg.any_liquid() { r.slide(t!("set.lens.power"), "lens_power", pc); }
         if !sys::transparency() { r.note(t!("set.transparency")); }
@@ -1466,13 +1408,13 @@ impl App {
             return;
         }
         if r.sec == 1 {
+            self.guide_demo(r, self.cfg.o);
             r.flip(t!("set.magnify"), "magnify");
             if self.cfg.magnify { r.slide(t!("set.magnify.scale"), "mag_scale", |v| format!("{v:.2}x")); }
             r.flip(t!("set.dock.hide"), "autohide");
             if self.cfg.autohide {
                 r.pick(t!("set.dock.hide.when"), "hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
                 r.slide(t!("set.dock.hide.wait"), "hide_wait", |v| t!("set.dock.hide.secs", format!("{v:.1}")));
-                r.note(t!("set.dock.hide.note"));
             } else { r.switch(t!("set.dock.float"), t!("set.dock.float.sub"), self.cfg.dock_float, Act::Toggle("dock_float")); }
             r.flip(t!("set.previews"), "previews");
             if self.cfg.previews { r.switch(t!("set.glance"), t!("set.glance.sub"), self.cfg.glance, Act::Toggle("glance")); }
@@ -1520,7 +1462,7 @@ impl App {
             if self.cfg.zone_of(12) < 3 { r.pick(t!("set.display"), "bar_user", &[t!("set.user.both"), t!("set.user.pic"), t!("set.user.name")]); }
             r.head(t!("set.actions"));
             r.pick(t!("set.scroll"), "bar_wheel", &[t!("set.scroll.volume"), t!("set.scroll.desks"), t!("set.none")]);
-            r.pick(t!("set.double"), "bar_dbl", &[t!("set.none"), t!("set.double.zoom"), t!("set.apps"), t!("set.double.desktop")]);
+            r.dropdown(t!("set.double"), "bar_dbl", &["set.none", "set.double.zoom", "set.apps", "set.double.desktop", "monitor.taskmgr"]);
             return;
         }
         if r.sec == 1 {
@@ -1825,6 +1767,7 @@ impl App {
         if !notify::allowed() { r.note(t!("set.notes.allow")); }
         r.head(t!("set.chat"));
         r.switch(t!("set.chat.flash"), t!("set.chat.sub"), self.cfg.tray_notes, Act::Toggle("tray_notes"));
+        r.switch(t!("set.chat.blink"), t!("set.chat.blink.sub"), self.cfg.tray_blink, Act::Toggle("tray_blink"));
         r.note(t!("set.notes.note"));
     }
 
@@ -1843,6 +1786,13 @@ impl App {
         let names: Vec<String> = std::iter::once(t!("set.screen.main").to_string()).chain((1..=all.len()).map(|n| t!("set.screen.n", n))).collect();
         let cur = if c.home.is_empty() { Some(0) } else { all.iter().position(|i| i.id == c.home).map(|i| i + 1) };
         r.seg(t!("set.screen.home"), r.l(), &names.iter().map(String::as_str).collect::<Vec<_>>(), cur, |k| Act::Home(k.checked_sub(1).map(|k| all[k].id.clone()).unwrap_or_default()));
+        if c.tray_host && self.plugins.has_slots() {
+            let mut options: Vec<_> = names.iter().map(String::as_str).collect();
+            options[0] = t!("set.screen.all");
+            let current = if c.slot_screen.is_empty() { Some(0) } else { all.iter().position(|v| v.id == c.slot_screen).map(|i| i + 1) };
+            r.seg(t!("set.screen.slot"), r.l(), &options, current, |i| Act::Pick("slot_screen", i as u8));
+            r.note(t!("set.screen.slot.note"));
+        }
         r.switch(t!("set.screen.wins"), t!("set.screen.wins.sub"), c.wins_here, Act::Toggle("wins_here"));
         if c.wins_here { r.switch(t!("set.screen.jump"), t!("set.screen.jump.sub"), c.wins_jump, Act::Toggle("wins_jump")); }
         r.note(t!("set.screen.note"));
@@ -1861,6 +1811,7 @@ impl App {
         r.seg(t!("set.lang.pick"), r.l(), &names, Some(self.cfg.lang as usize), |i| Act::Pick("lang", i as u8));
         r.head(t!("tab.system"));
         r.flip(t!("set.taskbar"), "hide_taskbar");
+        r.switch(t!("set.desk.dbl"), t!("set.desk.dbl.sub"), self.cfg.desk_dbl, Act::Toggle("desk_dbl"));
         r.flip(t!("set.tray.host"), "tray_host");
         r.switch(t!("set.admin"), t!("set.admin.sub"), self.cfg.admin, Act::Toggle("admin"));
         if self.cfg.admin && crate::admin::stale() {
@@ -1872,7 +1823,14 @@ impl App {
             let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
             r.btns(vec![(t!("set.admin.drop"), fg, Act::Launch(me, "--admin-remove".into()))]);
         }
-        r.switch(t!("set.autostart"), "", crate::autostart::on(), Act::Toggle("autostart"));
+        r.switch(t!("set.autostart"), t!("help.login"), crate::autostart::on(), Act::Toggle("autostart"));
+        r.head(t!("monitor.taskmgr"));
+        let mut buttons = vec![(t!("set.manager.choose"), r.g.fg(), Act::PickManager)];
+        if !self.cfg.task_manager.is_empty() {
+            buttons.push((t!("set.reset"), r.g.fg(), Act::ResetManager));
+        }
+        r.btns(buttons);
+        r.note(if self.cfg.task_manager.is_empty() { t!("set.manager.default") } else { &self.cfg.task_manager });
         r.head(t!("set.config"));
         let (fg, red) = (r.g.fg(), rgba(0xFF3B30, 1.0));
         let ini = dir().join("config.ini").to_string_lossy().to_string();
@@ -2025,10 +1983,20 @@ impl App {
         r.y += 44.0;
         if !err.is_empty() { r.note(&err); }
     }
+
     fn sec_anim(&self, r: &mut Rows) {
+        self.guide_demo(r, self.cfg.o);
         r.switch(t!("set.panelfx"), t!("set.panelfx.sub"), self.cfg.panel_fx, Act::Toggle("panel_fx"));
         r.switch(t!("set.slide"), t!("set.slide.sub"), self.cfg.slide_fx, Act::Toggle("slide_fx"));
+        r.switch(t!("set.game"), t!("set.game.sub"), self.cfg.game_mode, Act::Toggle("game_mode"));
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
+        if self.cfg.genie {
+            if let Some(prompt) = crate::admin::prompt(self.cfg.admin) { r.genie_admin(prompt); }
+            r.flip(t!("set.genie.min"), "genie_min");
+            r.flip(t!("set.genie.open"), "genie_open");
+            r.flip(t!("set.genie.close"), "genie_close");
+            r.flip(t!("set.genie.tray"), "genie_tray");
+        }
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
         r.pick(t!("set.render"), "render", &[t!("set.render.auto"), t!("set.render.gpu"), t!("set.render.cpu"), t!("set.render.old")]);
@@ -2234,22 +2202,15 @@ impl App {
         r.head(t!("bug.what"));
         r.seen(t!("bug.title"), t!("bug.hint"));
         let on = r.focus == Some(feedback::FOCUS);
-        // 随内容变高，太长时只显示末尾，光标始终可见
-        let lines: Vec<String> = d.text.split('\n').flat_map(|l| crate::panel::wrap(g, l, 13.0, r.w - 66.0, usize::MAX)).collect();
+        let lines = input::lines(&d.text, r.w - 66.0, |s| g.width(s, 13.0, false));
         let show = lines.len().clamp(5, 12);
         let q = R::new(r.cx + 18.0, r.y, r.w - 36.0, show as f32 * LINE + 20.0);
         plate(g, q, 12.0);
         if on { g.stroke(q.inset(0.5), 11.5, g.accent, 1.6); }
         let (x, y) = (q.x + 14.0, q.y + 10.0);
         if d.text.is_empty() { g.text(t!("bug.hint"), R::new(x, y, q.w - 28.0, LINE), 13.0, false, Al::L, g.fg2()); }
-        let v = &lines[lines.len().saturating_sub(show)..];
-        for (i, l) in v.iter().enumerate() { g.text(l, R::new(x, y + i as f32 * LINE, q.w - 20.0, LINE), 13.0, false, Al::L, g.fg()); }
-        if on {
-            let cy = y + (v.len().max(1) - 1) as f32 * LINE + 1.5;
-            let cx = x + v.last().map_or(0.0, |l| g.width(l, 13.0, false)) + 1.0;
-            g.fill(R::new(cx, cy, 1.5, 16.0), 0.0, g.accent);
-            if !g.dry.get() { self.caret.set((cx, cy)); }
-        }
+        r.cursor.multiline(g, &d.text, &lines, R::new(x, y, q.w - 28.0, show as f32 * LINE), LINE, on);
+        if on && !g.dry.get() { self.caret.set((x, y + (show.max(1) - 1) as f32 * LINE)); }
         r.hit(q, Act::PlugFocus(feedback::FOCUS.into()));
         r.y += q.h + 10.0;
         r.shut();
@@ -2343,6 +2304,7 @@ impl App {
         r.shut();
         r.y += 10.0;
         let fg = g.fg();
+        r.btns(vec![(t!("guide.replay"), g.accent, Act::Guide(onboarding::Action::Start)), (t!("guide.news"), fg, Act::Guide(onboarding::Action::News))]);
         r.btns(vec![(t!("about.home"), g.accent, web(HOME.into())), (t!("set.update"), fg, Act::Tab(UPDATE)), (t!("bug.title"), fg, Act::Tab(BUG))]);
 
         // GitHub 没有一点就加星的网址，只能打开项目页，写明再点哪里
@@ -2715,6 +2677,23 @@ impl App {
             self.hotkey_row(r, t!("set.hotkey.panel"), &format!(":plugin:{}", x.id));
             r.end();
         }
+        if x.ext.dock.is_some() && x.place==plugin::Place::Bar {
+            for (key,title,hidden) in [(":bar",t!("set.plugin.bar"),x.ext.hide_bar),(":dock",t!("set.plugin.dock"),x.ext.hide_dock)] {
+                r.switch(title,"",!hidden,Act::PlugSet(key.into(),if hidden {"1"} else {"0"}.into()));
+            }
+            r.end();
+        }
+        for (id, title) in x.ext.commands() {
+            self.hotkey_row(r, title, &format!(":command:{}:{id}",x.id));
+            r.end();
+        }
+        if !x.ext.stats.is_empty() {r.note(&x.ext.stats);}
+        for warning in &x.ext.diagnostics {r.note(warning);}
+        for m in &x.replaces {
+            if let Some(winner) = self.plugins.replacement(&self.cfg,m).map(|i| &self.plugins.list[i]).filter(|p|x.on && p.id!=x.id) {
+                r.note(&format!("{m} → {}",winner.name));
+            }
+        }
         if x.is_slot() && self.plugins.list.iter().filter(|q| q.on && q.is_slot()).count() > 1 {
             r.note(t!("slot.shared"));
         }
@@ -2724,9 +2703,13 @@ impl App {
         if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note(t!("set.field.note")); }
         if x.isle_on && x.joins() { r.switch(t!("set.isle.allow"), if self.plugins.isle().is_some() { t!("set.isle.allow.sub") } else { t!("set.isle.need") }, x.isle_ok, Act::IsleAllow(x.id.clone())); r.end(); }
         else if x.joins() && self.plugins.isle().is_none() { r.note(t!("set.isle.need")); }
-        if x.id == plugin::ISLE {
+        if x.is_provider() {
+            let active = self.plugins.isle().is_some_and(|p| p.id == x.id);
+            if x.on && !active { r.btns(vec![(t!("set.isle.select"), r.g.fg(), Act::PlugSet(plugin::PROVIDER.into(), x.id.clone()))]); }
+            if active { r.note(t!("set.isle.active")); }
             r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
-            let smart = self.cfg.val(plugin::ISLE, plugin::ISLE_SMART) != Some("0");
+            r.switch(t!("set.isle.timers"), t!("set.isle.timers.sub"), self.cfg.isle_timers, Act::Toggle("isle_timers"));
+            let smart = self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_SMART) != Some("0");
             r.switch(t!("set.isle.smart"), t!("set.isle.smart.sub"), smart, Act::PlugSet(plugin::ISLE_SMART.into(), if smart { "0" } else { "1" }.into()));
             self.isle_order(r);
             self.isle_hush(r);
@@ -2748,8 +2731,11 @@ impl App {
         if !x.run.is_empty() { r.note(&t!("set.plugins.run", x.run)); r.note(t!("set.plugins.raw")); }
         let log = crate::plog::last(&x.id, 8);
         if !log.is_empty() { r.note(t!("set.plugins.log")); for l in &log { r.note(l); } }
-        r.btns(vec![(t!("set.reset"), r.g.fg(), Act::PlugReset), (t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new())), (t!("set.uninstall"), rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))]);
-        r.note(t!("set.uninstall.note"));
+        let mut buttons=vec![(t!("set.reset"), r.g.fg(), Act::PlugReset), (t!("set.plugins.folder"), r.g.fg(), Act::Launch(x.dir.to_string_lossy().into(), String::new()))];
+        let instance=x.dir.file_name().is_some_and(|n|n.to_string_lossy()!=x.id);
+        if !instance { buttons.push((t!("set.uninstall"), rgba(0xFF453A, 1.0), Act::PlugDrop(x.id.clone()))); }
+        r.btns(buttons);
+        if !instance {r.note(t!("set.uninstall.note"));}
     }
 
     /// 灵动岛的设置页：哪些活动能上岛、谁在前
@@ -2791,7 +2777,7 @@ impl App {
 
     /// 灵动岛的设置页：视频要不要上岛，哪些应用的播放、进度不上岛
     fn isle_hush(&self, r: &mut Rows) {
-        let val = |k| self.cfg.val(plugin::ISLE, k).unwrap_or("");
+        let val = |k| self.cfg.val(plugin::ISLE_PREFS, k).unwrap_or("");
         r.head(t!("set.isle.hush"));
         let on = val(plugin::ISLE_VIDEO) == "1";
         r.switch(t!("set.isle.video"), t!("set.isle.video.sub"), on, Act::PlugSet(plugin::ISLE_VIDEO.into(), if on { "0" } else { "1" }.into()));
@@ -2852,8 +2838,8 @@ impl App {
             g.glyph(0xE721, R::new(q.x + 10.0, q.y, 20.0, q.h), 13.0, g.fg2());
             let t = R::new(q.x + 38.0, q.y, q.w - 80.0, q.h);
             if p.query.is_empty() { g.text(t!("set.store.search"), t, 12.5, false, Al::L, g.fg2()); }
-            g.text(&p.query, t, 12.5, false, Al::L, g.fg());
-            if on { g.fill(R::new(t.x + if p.query.is_empty() { -2.0 } else { g.width(&p.query, 12.5, false).min(t.w) + 1.0 }, q.y + 8.0, 1.5, 16.0), 0.0, g.accent); }
+            let qcx = p.cursor.draw(g, &p.query, t, 12.5, false, on);
+            if on && !g.dry.get() { self.caret.set((qcx, t.y + 4.0)); }
             r.hit(q, Act::PlugFocus("find".into()));
             if !p.query.is_empty() {
                 let x = R::new(q.x + q.w - 32.0, q.y + 4.0, 24.0, 24.0);
@@ -3069,19 +3055,24 @@ impl App {
     pub fn prefs_moving(&self) -> bool { self.glide.moving() || self.prefs.as_ref().is_some_and(|p| p.carry.as_ref().is_some_and(|c| c.moving())) }
     pub fn is_prefs(&self, h: isize) -> bool { self.prefs.as_ref().is_some_and(|p| p.surf.hwnd.0 as isize == h) }
     pub fn prefs_mut(&mut self) -> Option<&mut Popup> { if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.pop.as_mut() } else { self.prefs.as_mut().filter(|p| matches!(p.kind, Kind::Settings)) } }
-    /// 设置窗口此刻在哪就用哪个：正在处理它的事件时它在 pop 里
-    fn prefs_ref(&self) -> Option<&Popup> { if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.pop.as_ref() } else { self.prefs.as_ref().filter(|p| matches!(p.kind, Kind::Settings)) } }
 
     /// 打开、还原或切到前台
     pub fn open_prefs(&mut self) {
+        self.show_prefs(false);
+    }
+    pub fn open_guide(&mut self) { self.show_prefs(true); }
+    fn show_prefs(&mut self, first: bool) {
         // 设置窗口只在主位的屏上
-        if self.away() { return self.home(|a| a.open_prefs()); }
+        if self.away() { return self.home(|a| a.show_prefs(first)); }
         self.pop_fx();
         if self.prefs.is_none() {
             let Ok(s) = self.prefs_surf() else { return };
             // 上次关掉时停在哪一页不算数：新开的窗口直接就位，否则整页一边淡入一边跟着窗口滑进来，每帧都要重画
+            let still = self.glide.still.get();
             self.glide = Default::default();
+            self.glide.still.set(still);
             self.prefs = Some(Popup::new(Kind::Settings, s, At::Center));
+            if let Some(p) = &mut self.prefs { onboarding::init(p, first); }
             self.prefs_on = 0;
         }
         let hid = self.prefs.as_ref().is_some_and(|p| p.min || !p.surf.shown.get());
@@ -3145,7 +3136,7 @@ impl App {
             return;
         };
         if loaded && !from_script { self.finish_prefs(); }
-        self.glide.wheel.set(None);
+        self.glide.cancel_wheel();
         self.open_prefs();
         if nic { sys::nics_async(self.ctl); }
         if let Some(p) = self.prefs_mut() {
@@ -3156,7 +3147,7 @@ impl App {
         self.draw_prefs();
     }
     fn prefs_surf(&self) -> windows::core::Result<Surface> {
-        let s = Surface::plain(&self.g, SURF_CLASS, self.scale)?;
+        let s = Surface::swift(&self.g, SURF_CLASS, true, self.scale)?;
         s.normal();
         unsafe { let _ = ImmAssociateContextEx(s.hwnd, Default::default(), 0); }
         Ok(s)
@@ -3178,7 +3169,7 @@ impl App {
         }
     }
     fn win(&mut self, k: u8) {
-        if !self.commit() { return; }
+        self.commit();
         self.pop_fx();
         let at = self.prefs_room().0;
         let Some(p) = &mut self.pop else { return };
@@ -3189,6 +3180,8 @@ impl App {
                     self.mru.retain(|x| *x != h);
                 }
                 self.sync_dock();
+                // 设置窗口不走 close_pop，交换链释放后也要安排一次空闲整理。
+                self.timer(T_TRIM, 5000);
             }
             1 => { p.minimize(); self.dock.dirty = true; }
             _ => {
@@ -3203,31 +3196,29 @@ impl App {
     pub fn commit(&mut self) -> bool {
         let Some(p) = self.prefs_mut() else { return true };
         let Some(k) = p.focus.take() else { return true };
-        let saved_hist = (p.hist.clone(), p.hist_key.clone(), p.hist_at);
-        p.sel_all = false;
-        p.hist.clear();
-        p.hist_key.clear();
-        p.hist_at = 0;
-        unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
+        let hwnd = p.surf.hwnd;
+        let draft = p.draft.take();
+        p.cursor = input::Cursor::default();
+        unsafe { let _ = ImmAssociateContextEx(hwnd, Default::default(), 0); }
         if let Some((id, field)) = cal_target(&k) {
             let src = crate::caldav::sources().into_iter().find(|s| s.id == id);
             let mut changed = false;
             if field == "pass" {
-                let pass = p.draft.take().unwrap_or_default();
+                let pass = draft.unwrap_or_default();
                 if pass.is_empty() || pass == cal_value(id, "pass") { self.draw_prefs_now(); return true; }
                 let account = src.as_ref().map(|s| s.account.as_str()).unwrap_or("");
-                match crate::caldav::save_source(id, src.as_ref().map(|s| s.name.as_str()).unwrap_or(""), src.as_ref().map(|s| s.url.as_str()).unwrap_or(""), account, &pass) {
+                let (name, url) = (src.as_ref().map(|s| s.name.as_str()).unwrap_or(""), src.as_ref().map(|s| s.url.as_str()).unwrap_or(""));
+                match crate::caldav::save_source(id, name, url, account, &pass) {
                     Ok(()) => changed = true,
                     Err(e) => {
-                        // 保存失败：草稿、焦点和撤销历史都留着让用户重试，并告诉用户为什么没存上
+                        // 保存失败：草稿和焦点都留着让用户重试，并告诉用户为什么没存上
                         crate::caldav::report_error(id, format!("保存失败：{e}"));
                         crate::config::log(&format!("日历：保存密码失败 {e}"));
-                        return self.commit_failed(&k, Some(pass), saved_hist);
+                        return self.commit_failed(&k, Some(pass));
                     }
                 }
-            } else if let (Some(s), Some(v)) = (src.clone(), p.draft.take()) {
+            } else if let (Some(mut s), Some(v)) = (src, draft) {
                 if v == cal_value(id, field) { self.draw_prefs_now(); return true; }
-                let mut s = s;
                 match field {
                     "name" => s.name = v.trim().into(),
                     "url" => s.url = v.trim().into(),
@@ -3240,7 +3231,7 @@ impl App {
                 if let Err(e) = crate::caldav::save_source(id, &s.name, &s.url, &s.account, "") {
                     crate::caldav::report_error(id, format!("保存失败：{e}"));
                     crate::config::log(&format!("日历：保存来源失败 {e}"));
-                    return self.commit_failed(&k, Some(v), saved_hist);
+                    return self.commit_failed(&k, Some(v));
                 }
             }
             crate::caldav::report_error(id, String::new());
@@ -3254,88 +3245,73 @@ impl App {
         // 搜索不改设置，只收起光标
         if k == FIND || k == feedback::FOCUS { self.draw_prefs_now(); return true; }
         if crate::dav::mine(&k) { crate::dav::save(); self.draw_prefs_now(); return true; }
-        if let (Some(id), Some(v)) = (p.page.clone(), p.draft.take()) {
+        if let (Some(id), Some(v)) = (self.prefs_mut().and_then(|p| p.page.clone()), draft) {
             self.cfg.put(&id, &k, v);
         }
         let c = self.cfg.clone();
         self.apply(&c);
         true
     }
-    /// 日历字段保存失败：把草稿和焦点还给原来的输入框，撤销历史也恢复，返回 false 阻止调用方继续操作
-    fn commit_failed(&mut self, k: &str, draft: Option<String>, hist: (Vec<String>, String, usize)) -> bool {
+    /// 日历字段保存失败：把草稿和焦点还给原来的输入框，返回 false 阻止调用方继续操作
+    fn commit_failed(&mut self, k: &str, draft: Option<String>) -> bool {
         if let Some(p) = self.prefs_mut() {
             p.draft = draft;
             p.focus = Some(k.to_string());
-            p.hist = hist.0;
-            p.hist_key = hist.1;
-            p.hist_at = hist.2;
         }
         self.draw_prefs_now();
         false
-    }
-    /// 编辑当前文本框
-    pub fn edit(&mut self, f: impl FnOnce(&mut String)) {
+    }    /// 编辑当前文本框
+    pub fn edit(&mut self, action: input::Edit) {
         let Some(p) = self.prefs_mut() else { return };
+        let reading = matches!(action, input::Edit::Copy | input::Edit::SelectAll);
         if let Some((id, field)) = p.focus.as_deref().and_then(cal_target) {
             let mut v = p.draft.clone().unwrap_or_else(|| cal_value(id, field));
-            if p.sel_all { v.clear(); }
-            f(&mut v);
             let limit = if field == "url" { 2048 } else { 300 };
-            p.draft = Some(v.chars().filter(|c| !c.is_control()).take(limit).collect());
-            p.sel_all = false;
-            self.hist_note();
+            // 密码框走 secret：划线选区照常，复制、剪切和撤销都不碰明文
+            p.cursor.apply(&mut v, action, limit, field == "pass");
+            if !reading { p.draft = Some(v.chars().filter(|c| !c.is_control()).take(limit).collect()); }
             return self.draw_prefs_now();
         }
         if p.focus.as_deref() == Some(FIND) {
-            if p.sel_all { p.find.clear(); p.sel_all = false; }
-            f(&mut p.find);
+            p.cursor.edit(&mut p.find, action, 40);
+            if reading { return self.draw_pop(); }
             p.find = p.find.chars().filter(|c| !c.is_control()).take(40).collect();
             (p.finding, p.scroll, p.sel) = (true, 0.0, 0);
-            self.glide.wheel.set(None);
+            self.glide.cancel_wheel();
             self.look();
-            self.hist_note();
             return self.draw_pop();
         }
         if p.focus.as_deref() == Some(feedback::FOCUS) {
             let mut d = feedback::DRAFT.lock().unwrap();
-            if p.sel_all { d.text.clear(); p.sel_all = false; }
-            f(&mut d.text);
+            p.cursor.edit(&mut d.text, action, feedback::MOST);
             d.text = d.text.chars().filter(|c| *c == '\n' || !c.is_control()).take(feedback::MOST).collect();
-            d.said = "";
+            if !reading { d.said = ""; }
             drop(d);
-            self.hist_note();
             return self.draw_pop();
         }
         if let Some(k) = p.focus.as_deref().filter(|k| crate::dav::mine(k)) {
-            let k = k.to_string();
-            if p.sel_all { p.sel_all = false; crate::dav::edit(&k, |s| s.clear()); }
-            crate::dav::edit(&k, f);
-            self.hist_note();
+            crate::dav::edit(k, |v| p.cursor.apply(v, action, 300, k == crate::dav::PASS));
             return self.draw_pop();
         }
         let (Some(id), Some(k)) = (p.page.clone(), p.focus.clone()) else { return };
-        let sel = p.sel_all;
-        p.sel_all = false;
         // 搜索词不存进配置
         if id == crate::store::PAGE && k == "find" {
-            if sel { p.query.clear(); }
-            f(&mut p.query);
+            p.cursor.edit(&mut p.query, action, 40);
+            if reading { return self.draw_pop(); }
             p.query = p.query.chars().filter(|c| !c.is_control()).take(40).collect();
             p.scroll = 0.0;
-            self.glide.wheel.set(None);
-            self.hist_note();
+            self.glide.cancel_wheel();
             return self.draw_pop();
         }
-        let mut v = p.draft.take().unwrap_or_else(|| {
+        let mut v = p.draft.clone().unwrap_or_else(|| {
             self.cfg.val(&id, &k).or_else(|| self.plugins.list.iter().find(|x| x.id == id)
                 .and_then(|x| x.fields.iter().find(|f| f.key == k)).map(|f| f.def.as_str())).unwrap_or_default().into()
         });
-        if sel { v.clear(); }
-        f(&mut v);
+        if let Some(p) = self.prefs_mut() { p.cursor.edit(&mut v, action, 300); }
+        if reading { return self.draw_pop(); }
         let v = v.chars().filter(|c| !c.is_control()).take(300).collect();
         if id == crate::store::PAGE { self.cfg.put(&id, &k, v); }
         else if let Some(p) = self.prefs_mut() { p.draft = Some(v); }
-        self.hist_note();
         self.draw_pop();
     }
     /// 拖动插件滑块：只改数值，松手后插件才重新载入
@@ -3369,10 +3345,11 @@ impl App {
     }
 
     pub fn setting(&mut self, a: Act) {
-        self.glide.wheel.set(None);
-        // 正在编辑的字段先提交；保存失败就停在这里，别把草稿带去别的页。
-        // 同一个输入框再点一下不提交，否则全选后按 Ctrl+Z 就撤不回去了
-        if !matches!(&a, Act::PlugFocus(k) if self.prefs_ref().is_some_and(|p| p.focus.as_deref() == Some(k.as_str()))) && !self.commit() { return; }
+        self.glide.cancel_wheel();
+        if let Act::Guide(action) = a { return self.guide_action(action); }
+        if matches!(a, Act::Tab(_) | Act::PlugPage(_) | Act::PlugFocus(_)) {
+            if let Some(g) = self.prefs_mut().and_then(|p| p.guide.as_deref_mut()) { g.paused = true; }
+        }
         let old = self.cfg.clone();
         let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
         match a {
@@ -3381,7 +3358,7 @@ impl App {
                 match op {
                     3 | 4 => {
                         let id = crate::caldav::add_source(if op == 3 { 0 } else { 1 });
-                        if let Some(p) = self.prefs_mut() { p.cal_src = id; p.scroll = 0.0; p.focus = None; p.draft = None; p.sel_all = false; p.cal_auth = false; }
+                        if let Some(p) = self.prefs_mut() { p.cal_src = id; p.scroll = 0.0; p.focus = None; p.draft = None; p.cal_auth = false; }
                         self.calendar_timer();
                     }
                     5 => {
@@ -3402,24 +3379,24 @@ impl App {
                             return self.draw_prefs_now();
                         }
                         crate::caldav::refresh(self.ctl.0 as isize);
-                        if let Some(p) = self.prefs_mut() { if p.cal_src == id { p.cal_src.clear(); } p.focus = None; p.draft = None; p.sel_all = false; p.cal_auth = false; p.scroll = 0.0; }
+                        if let Some(p) = self.prefs_mut() { if p.cal_src == id { p.cal_src.clear(); } p.focus = None; p.draft = None; p.cal_auth = false; p.scroll = 0.0; }
                         self.calendar_timer();
                         crate::caldav::sync(self.ctl.0 as isize);
                     }
-                    6 => { if let Some(p) = self.prefs_mut() { p.cal_src = id; p.draft = None; p.focus = None; p.sel_all = false; p.cal_auth = false; p.scroll = 0.0; } }
-                    7 => { if let Some(p) = self.prefs_mut() { p.cal_src.clear(); p.draft = None; p.focus = None; p.sel_all = false; p.cal_auth = false; p.scroll = 0.0; } }
+                    6 => { if let Some(p) = self.prefs_mut() { p.cal_src = id; p.draft = None; p.focus = None; p.cal_auth = false; p.scroll = 0.0; } }
+                    7 => { if let Some(p) = self.prefs_mut() { p.cal_src.clear(); p.draft = None; p.focus = None; p.cal_auth = false; p.scroll = 0.0; } }
                     9 => {
                         // 订阅需要认证时，在详情页展开账户和密码两个输入框
-                        if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; p.sel_all = false; p.cal_auth = true; }
+                        if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; p.cal_auth = true; }
                     }
                     0 => {
-                        if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; p.sel_all = false; }
+                        if let Some(p) = self.prefs_mut() { p.focus = None; p.draft = None; }
                         crate::caldav::sync(self.ctl.0 as isize);
                     }
                     _ => {}
                 }
                 return self.draw_prefs_now();
-            }
+            }            Act::ResetOption(k) => onboarding::reset(&mut self.cfg.o, k),
             Act::Tab(i) => {
                 let (i, sec) = ((i % 100).min(TABS.len() - 1), i / 100);
                 if i == PLUG {
@@ -3439,6 +3416,7 @@ impl App {
             Act::FindClear => { if let Some(p) = self.prefs_mut() { p.unfind(); p.scroll = 0.0; } return self.draw_pop(); }
             Act::Jump(i) => return self.jump(i),
             Act::PlugPage(id) => {
+                self.plugins.live.event(&id,"metrics","{}");
                 crate::store::scan(self.ctl.0 as isize);
                 if id == crate::store::PAGE { self.store_list(false, 5); }
                 self.load_prefs_plugins();
@@ -3447,33 +3425,26 @@ impl App {
                 return self.draw_pop();
             }
             Act::PlugFocus(k) => {
-                // 同一个框再点一下不清历史，否则全选后按 Ctrl+Z 就撤不回去了
                 // 上一个框保存失败时草稿还归它：不能切走，否则密码会漏进新字段
-                if self.prefs_mut().is_some_and(|p| p.focus.as_deref() != Some(k.as_str())) { if !self.commit() { return self.draw_pop(); } self.hist_clear(); }
+                if self.prefs_mut().is_some_and(|p| p.focus.as_deref() != Some(k.as_str())) && !self.commit() { return self.draw_pop(); }
                 if let Some(p) = self.prefs_mut() {
                     if k == FIND { (p.finding, p.sel) = (true, 0); if !p.find.is_empty() { p.scroll = 0.0; } }
-                    // 点进输入框：原值先放进草稿再全选，接着打字就是替换，不会看不见原来的内容
-                    if p.focus.is_none() {
-                        p.sel_all = false;
-                        // 日历字段：原值放进草稿并全选，接着打字就是替换
-                        if let Some((id, field)) = cal_target(&k) { p.draft = Some(cal_value(id, field)); p.sel_all = true; }
-                    }
                     p.focus = Some(k);
                     unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), windows::Win32::UI::Input::Ime::IACE_DEFAULT); }
                 }
-                self.hist_begin();
                 return self.draw_pop();
             }
             Act::PlugSet(k, v) => {
                 if let Some(p) = self.prefs_mut() {
                     if p.focus.as_deref() == Some(k.as_str()) {
                         p.focus = None;
+                        p.cursor = input::Cursor::default();
                         p.draft = None;
-                        p.sel_all = false;
                         unsafe { let _ = ImmAssociateContextEx(p.surf.hwnd, Default::default(), 0); }
                     }
                 }
-                self.cfg.put(&page, &k, v);
+                let shared = matches!(k.as_str(), plugin::ISLE_SMART | plugin::ISLE_VIDEO | plugin::PROVIDER);
+                self.cfg.put(if shared { plugin::ISLE_PREFS } else { &page }, &k, v);
             }
             Act::PlugReset => {
                 self.plugins.reset_sets(&page);
@@ -3494,10 +3465,18 @@ impl App {
             // 设置值留着，重新装回来还能用
             Act::PlugDrop(id) => {
                 if !crate::store::remove(&id) { return; }
-                self.cfg.plugins.retain(|p| *p != id);
-                self.cfg.forget(&id);
+                for p in &self.plugins.list {
+                    if p.id==id || p.dir==plugin::user_dir().join(&id) {
+                        self.cfg.plugins.retain(|other|other!=&p.id);
+                        self.cfg.forget(&p.id);
+                    }
+                }
                 if let Some(p) = self.prefs_mut() { (p.scroll, p.page) = (0.0, None); }
                 self.plug_reload(false);
+            }
+            Act::Pick("slot_screen", i) => {
+                if i == 0 { self.cfg.slot_screen.clear(); }
+                else if let Some(s) = crate::view::displays().get(i as usize - 1) { self.cfg.slot_screen = s.id.clone(); }
             }
             Act::Pick(k, i) => {
                 if k == "palette" { self.cfg.set_pal(i); } else if let Some((v, _)) = self.cfg.pick(k) { *v = i; }
@@ -3544,6 +3523,7 @@ impl App {
                 if self.undo.is_none() { self.undo = Some(old.clone()); }
                 self.cfg = Config::parse(&s);
                 // 显示器的安排跟着电脑走，不跟方案走
+                self.cfg.slot_screen = old.slot_screen.clone();
                 (self.cfg.screens, self.cfg.home) = (old.screens.clone(), old.home.clone());
                 // 语言也不跟方案走
                 self.cfg.lang = old.lang;
@@ -3576,8 +3556,8 @@ impl App {
             Act::IsleAllow(id) => { let on = self.cfg.val(&id, plugin::ISLE_ON) != Some("0"); self.cfg.put(&id, plugin::ISLE_ON, if on { "0" } else { "1" }.into()); }
             Act::IsleHush(job, app, name) => {
                 let k = if job { plugin::ISLE_NOJOB } else { plugin::ISLE_NOPLAY };
-                let v = crate::island::hush_flip(self.cfg.val(plugin::ISLE, k).unwrap_or(""), &app, &name);
-                self.cfg.put(plugin::ISLE, k, v);
+                let v = crate::island::hush_flip(self.cfg.val(plugin::ISLE_PREFS, k).unwrap_or(""), &app, &name);
+                self.cfg.put(plugin::ISLE_PREFS, k, v);
                 self.apply(&old);
                 return self.home(|a| { a.isle_progress(); a.island_update(); a.anim(); });
             }
@@ -3586,7 +3566,7 @@ impl App {
                 let Some(a) = v.iter().position(|x| *x == id) else { return };
                 let Some(b) = a.checked_add_signed(d as isize).filter(|b| *b < v.len()) else { return };
                 v.swap(a, b);
-                self.cfg.put(plugin::ISLE, plugin::ISLE_ORDER, v.join(","));
+                self.cfg.put(plugin::ISLE_PREFS, plugin::ISLE_ORDER, v.join(","));
             }
             Act::Plug(id) => {
                 // 被撤销的可以停用，不能再启用
@@ -3595,6 +3575,9 @@ impl App {
                 // 与列表里没记过的排法一致
                 all.sort();
                 self.cfg.plug_flip(&id, &all);
+                if self.cfg.plugins.contains(&id) && self.plugins.list.iter().any(|p| p.id == id && p.is_provider() && !p.too_new()) {
+                    self.cfg.put(plugin::ISLE_PREFS, plugin::PROVIDER, id);
+                }
             }
             _ => return,
         }
@@ -3732,20 +3715,7 @@ mod tests {
         LAYOUTS[1].put(&mut c);
         assert_eq!((c.radius, c.bar_gap, c.bar_radius), (0.44, 7.0, 13.0));
     }
-    /// 撤销、重做能走到头，越界不动
-    #[test]
-    fn hist_walk() {
-        let h = ["", "a", "ab", "abc"];
-        assert_eq!(hist_index(0, h.len(), -1), None);
-        assert_eq!(hist_index(3, h.len(), 1), None);
-        assert_eq!((hist_index(3, h.len(), -1), hist_index(1, h.len(), 1)), (Some(2), Some(2)));
-        assert_eq!(hist_index(0, h.len(), 1), Some(1));
-        // 改了一半又撤销：新的那一步被丢掉，重做不会把它找回来
-        let mut v = h.to_vec();
-        v.truncate(2);
-        v.push("abZ");
-        assert_eq!(v, ["", "a", "abZ"]);
-    }
+
     /// 日历字段的键能认出是哪个来源、哪一项；别的设置不会认错
     #[test]
     fn cal_field_keys() {

@@ -14,7 +14,7 @@ pub type Shot = (u32, u32, Vec<u8>);
 const HELLO: &[u8; 8] = b"DGSHOT1\n";
 const MARK: u32 = 0x5348_4744;
 /// 子进程闲这么久就自己退出
-const IDLE: Duration = Duration::from_secs(30);
+const IDLE: Duration = Duration::from_secs(8);
 /// 启动、抓一帧最多各等多久，到了就结束子进程
 const LIMIT: Duration = Duration::from_secs(2);
 /// 接连这么多次刚启动就断了，先不用子进程，过一阵再试
@@ -90,12 +90,12 @@ struct Kid { id: u32, c: Child, to: ChildStdin, rx: Receiver<(u32, Option<Shot>)
 impl Drop for Kid { fn drop(&mut self) { let _ = self.c.kill(); } }
 
 /// 闲着的子进程和启动它们的办法。同时最多几个由 tasks::Shooter 的线程数决定
-pub struct Pool { cmd: Box<dyn Fn() -> std::io::Result<Command> + Send + Sync>, idle: Arc<Mutex<Vec<Kid>>>, next: AtomicU32, /** 接连几次没启动成、从何时起先不用 */ bad: Mutex<(u32, Option<Instant>)>, limit: Duration }
+pub struct Pool { cmd: Box<dyn Fn() -> std::io::Result<Command> + Send + Sync>, idle: Arc<Mutex<Vec<Kid>>>, active: Mutex<usize>, ready: std::sync::Condvar, next: AtomicU32, /** 接连几次没启动成、从何时起先不用 */ bad: Mutex<(u32, Option<Instant>)>, limit: Duration }
 /// Off：用不了子进程
 #[derive(Debug, PartialEq)]
 enum Got { Shot(Option<Shot>), Late, Off }
 impl Pool {
-    fn new(limit: Duration, cmd: impl Fn() -> std::io::Result<Command> + Send + Sync + 'static) -> Pool { Pool { cmd: Box::new(cmd), idle: Default::default(), next: AtomicU32::new(1), bad: Default::default(), limit } }
+    fn new(limit: Duration, cmd: impl Fn() -> std::io::Result<Command> + Send + Sync + 'static) -> Pool { Pool { cmd: Box::new(cmd), idle: Default::default(), active: Default::default(), ready: Default::default(), next: AtomicU32::new(1), bad: Default::default(), limit } }
     fn open(&self) -> Option<Kid> {
         use std::os::windows::process::CommandExt;
         // 0x0800_0000：不要控制台窗口
@@ -126,6 +126,20 @@ impl Pool {
     fn resting(&self) -> bool { self.bad.lock().unwrap().1.is_some_and(|t| t.elapsed() < REST) }
     /// 抓一帧，以及那个窗口用了多久（不算启动子进程的时间）
     fn ask(&self, h: isize) -> (Got, Duration) {
+        // 两个抓图线程常同时醒来。给快窗口一帧时间归还进程，避免两张大位图同时驻留。
+        // 只等一次，慢窗口或无响应窗口仍然可由独立进程并行处理。
+        let mut count = self.active.lock().unwrap();
+        if *count != 0 {
+            count = self.ready.wait_timeout(count, Duration::from_millis(16)).unwrap().0;
+        }
+        *count += 1;
+        drop(count);
+        let result = self.capture(h);
+        *self.active.lock().unwrap() -= 1;
+        self.ready.notify_one();
+        result
+    }
+    fn capture(&self, h: isize) -> (Got, Duration) {
         loop {
             if self.resting() { return (Got::Off, Duration::ZERO); }
             let old = self.idle.lock().unwrap().pop();
@@ -137,7 +151,9 @@ impl Pool {
                 Ok((m, s)) if m == n => {
                     *self.bad.lock().unwrap() = (0, None);
                     let mut v = self.idle.lock().unwrap();
-                    if !k.gone.load(SeqCst) { v.push(k); }
+                    // 第二个助手只为慢窗口并行解围，空闲时仅保留一个热进程。
+                    v.retain(|kid| !kid.gone.load(SeqCst));
+                    if v.is_empty() && !k.gone.load(SeqCst) { v.push(k); }
                     return (Got::Shot(s), t.elapsed());
                 }
                 Err(RecvTimeoutError::Timeout) => return (Got::Late, t.elapsed()),

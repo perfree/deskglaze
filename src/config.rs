@@ -29,9 +29,9 @@ pub const MODS: [(&str, &str); 13] = [
 ];
 
 /// 控制中心的模块：(标识, 显示名, 图标, 形状)。形状：0 方块（一行两个）1 整行 2 小按钮（一行五个）
-pub const CTLS: [(&str, &str, u32, u8); 30] = [
+const CTLS: &[(&str, &str, u32, u8)] = &[
     ("wifi", "ctl.wifi", 0xE701, 0), ("bt", "ctl.bt", 0xE702, 0), ("dark", "ctl.dark", 0xE708, 0), ("net", "ctl.net", 0xE968, 0),
-    ("dnd", "ctl.dnd", 0xE7ED, 0), ("hide", "ctl.hide", 0xE90E, 0), ("genie", "ctl.genie", 0xE81E, 0), ("lens", "ctl.lens", 0xEB42, 0),
+    ("dnd", "ctl.dnd", 0xE7ED, 0), ("hide", "ctl.hide", 0xE90E, 0), ("genie", "ctl.genie", 0xE81E, 0),
     ("media", "ctl.media", 0xE8D6, 1), ("bright", "ctl.bright", 0xE706, 1), ("sound", "ctl.sound", 0xE767, 1), ("stats", "ctl.stats", 0xE9D9, 1),
     ("shot", "ctl.shot", 0xE7C5, 2), ("cast", "ctl.cast", 0xEBC6, 2), ("night", "ctl.night", 0xF08C, 2), ("power", "ctl.power", 0xE945, 2), ("sys", "ctl.sys", 0xE713, 2),
     ("lock", "ctl.lock", 0xE72E, 2), ("sleep", "ctl.sleep", 0xE708, 2), ("record", "ctl.record", 0xE714, 2), ("clip", "ctl.clip", 0xE77F, 2), ("calc", "ctl.calc", 0xE8EF, 2),
@@ -73,10 +73,10 @@ fn ctl_id(i: u8) -> &'static str { CTLS.get(i as usize).map(|c| c.0).or_else(|| 
 fn find(s: &str, base: impl Fn(&str) -> Option<usize>) -> Option<u8> { let s = s.trim(); match s.strip_prefix('@') { Some(id) => own(id), None => base(s).map(|i| i as u8) } }
 
 /// 主题插件能改的外观选项（清单里写 look_名称=值）。只有长相，碰不到系统行为和隐私相关的开关
-const LOOKS: [&str; 53] = [
+const LOOKS: [&str; 57] = [
     "style", "alpha", "blur", "bar_style", "bar_alpha", "panel_style", "panel_alpha", "panel_radius", "apps_style", "apps_alpha", "apps_radius", "apps_icon", "edge", "shadow", "speed",
     "icon", "mag_scale", "magnify", "gap", "radius", "margin", "align", "dock_w", "dock_h", "dot_style", "dot_accent", "icon_look", "tile", "labels", "hover_box", "dim",
-    "bar_h", "bar_w", "bar_gap", "bar_radius", "bar_font", "bar_icon", "bar_pill", "bar_ink", "bar_bold", "font", "logo", "theme", "palette", "accent", "accent_auto", "bounce", "genie", "wobble", "apps_view", "apps_fx", "middle", "finish",
+    "bar_h", "bar_w", "bar_gap", "bar_radius", "bar_font", "bar_icon", "bar_pill", "bar_ink", "bar_bold", "font", "logo", "theme", "palette", "accent", "accent_auto", "bounce", "genie", "genie_min", "genie_open", "genie_close", "genie_tray", "wobble", "apps_view", "apps_fx", "middle", "finish",
 ];
 /// 主人自己改过的外观项记在这个设置里：那几项不再听主题的
 const LOOK_OWN: &str = "#look";
@@ -137,11 +137,11 @@ macro_rules! opts {
 opts! {
     flag {
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
-        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
+        apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
+        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
-        desk_ink = false, isle_multi = false, dock_tray = false,
+        desk_ink = false, desk_dbl = false, isle_multi = false, isle_timers = true, dock_tray = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -159,7 +159,7 @@ opts! {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
-        lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
+        lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
         render = 0, 4; finish = 0, 9; win_btn = 0, 2;
     }
@@ -232,7 +232,7 @@ impl Opts {
     pub fn bar_total(&self) -> f32 { if self.bar_on() { self.bar_h + 2.0 * self.bar_gap } else { 0.0 } }
     /// 自动隐藏只在被窗口挡住时发生
     pub fn dodge(&self) -> bool { self.dock_on() && self.autohide && self.hide_when > 0 }
-    /// 底边的 Dock 会把壁纸折射进玻璃边缘（真玻璃没开时）
+    /// 底边的 Dock 会把壁纸折射进玻璃边缘
     pub fn dock_bends(&self) -> bool { self.dock_on() && self.dock_pos == 0 && self.style == LIQUID }
     /// 顶栏自动隐藏只在被窗口挡住或最大化时发生
     pub fn bar_dodge(&self) -> bool { self.bar_on() && self.bar_autohide && self.bar_hide_when > 0 }
@@ -287,6 +287,10 @@ pub struct Config {
     /// 各显示器：(标识, 显示顶栏, 显示 Dock)，只记关掉过的；以及托盘、灵动岛、通知放在哪块屏，空是跟随系统主屏
     pub screens: Vec<(String, bool, bool)>,
     pub home: String,
+    /// 任务管理器替代程序。空值沿用系统的 taskmgr.exe 入口。
+    pub task_manager: String,
+    /// 原生托盘插槽所在的显示器设备路径。空串表示在所有可见顶栏上显示。
+    pub slot_screen: String,
     /// 主题插件盖住的选项：(插件, 选项, 主人自己的值, 主题的值)。不存盘，存盘时写主人自己的
     pub over: Vec<(String, String, String, String)>,
     /// 主题插件的配色：深色、浅色各自的 (底色, 文字)
@@ -294,6 +298,9 @@ pub struct Config {
     /// 设置窗口的大小，没调过是 0
     pub win: (f32, f32),
     pub first_run: bool,
+}
+impl Opts {
+    pub fn genie_enabled(&self) -> bool { self.genie && (self.genie_min || self.genie_open || self.genie_close || self.genie_tray) }
 }
 impl std::ops::Deref for Config { type Target = Opts; fn deref(&self) -> &Opts { &self.o } }
 impl std::ops::DerefMut for Config { fn deref_mut(&mut self) -> &mut Opts { &mut self.o } }
@@ -308,15 +315,36 @@ pub fn dir() -> PathBuf {
     }).clone()
 }
 
+const LOG_BYTES: u64 = 256 * 1024;
+
 pub fn log(s: &str) {
+    // 测试里的模拟更新、回滚等消息交给测试框架捕获，避免混入安装版的故障记录。
+    if cfg!(test) { eprintln!("{s}"); return; }
+    // 同一进程的多个工作线程不能同时判断轮转、改名和追加。
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = append_log(&dir(), s);
+}
+
+fn append_log(home: &std::path::Path, s: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let p = dir().join("log.txt");
-    // 写满了留一份旧的，反馈问题时两份都看
-    if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) { let _ = std::fs::rename(&p, dir().join("log.old.txt")); }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let _ = writeln!(f, "{:02}-{:02} {:02}:{:02}:{:02} {s}", t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let mut line = format!("{:02}-{:02} {:02}:{:02}:{:02} ", t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let room = LOG_BYTES as usize - line.len() - 1;
+    if s.len() > room {
+        line.push_str(&s[..s.floor_char_boundary(room - "…".len())]);
+        line.push('…');
+    } else { line.push_str(s); }
+    line.push('\n');
+    let p = home.join("log.txt");
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p)?;
+    // 旧日志被占用时跳过本次写入，下次再试，避免轮转失败后无限追加。
+    if f.metadata()?.len() > LOG_BYTES - line.len() as u64 {
+        drop(f);
+        std::fs::rename(&p, home.join("log.old.txt"))?;
+        f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
     }
+    f.write_all(line.as_bytes())
 }
 
 
@@ -336,12 +364,25 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
 
+pub fn task_manager_path(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    matches!(p.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+        && p.is_absolute() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && !path.contains(['"', '\n', '\r', '\0'])
+}
+
 impl Config {
+    pub fn task_manager_target(&self) -> &str {
+        if task_manager_path(&self.task_manager) && std::path::Path::new(&self.task_manager).is_file() {
+            &self.task_manager
+        } else { "taskmgr.exe" }
+    }
+
     pub fn view_bar_opts(&self, id: &str) -> Opts {
         Opts { no_bar: !self.on_screen(id).0, ..self.o }
     }
@@ -349,7 +390,11 @@ impl Config {
         // 先定语言：没写在文件里的默认值（时间格式、农历）跟着语言走
         let s = std::fs::read_to_string(dir().join("config.ini"));
         crate::lang::set(s.as_deref().map_or(0, Self::lang_in));
-        let mut c = match s { Ok(s) => Self::parse(&s), Err(_) => Config::default() };
+        // 无法读取旧文件不等于初次使用，不能在启动时用新用户配置覆盖它。
+        let mut c = match s {
+            Ok(s) => Self::parse(&s),
+            Err(e) => Config { first_run: e.kind() == std::io::ErrorKind::NotFound, ..Default::default() },
+        };
         c.settle();
         c
     }
@@ -405,7 +450,7 @@ impl Config {
                 "plugin_order" => if !v.is_empty() && !c.plug_order.iter().any(|p| p == v) { c.plug_order.push(v.into()) },
                 "set" => {
                     let mut p = raw_v.trim_start().splitn(3, '|');
-                    if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(a.trim(), b.trim(), x.into()); }
+                    if let (Some(a), Some(b), Some(x)) = (p.next(), p.next(), p.next()) { c.put(crate::plugin::settings_owner(a.trim(), b.trim()), b.trim(), x.into()); }
                 }
                 "hotkey" => {
                     let mut p = v.splitn(3, '|').map(|s| s.trim().to_string());
@@ -432,6 +477,8 @@ impl Config {
                 "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
+                "task_manager" if task_manager_path(v) => c.task_manager = v.into(),
+                "slot_screen" => c.slot_screen = v.into(),
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
                 "pin" => {
@@ -482,6 +529,8 @@ impl Config {
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
+        if !self.task_manager.is_empty() { s += &format!("task_manager={}\n", self.task_manager); }
+        if !self.slot_screen.is_empty() { s += &format!("slot_screen={}\n", self.slot_screen); }
         if self.win.0 > 0.0 { s += &format!("prefs_size={:.0}x{:.0}\n", self.win.0, self.win.1); }
         for p in &self.pins {
             let f = |s: &str| s.replace(['|', '\n', '\r'], " ");
@@ -776,6 +825,86 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retired_lens_does_not_change_material_or_neighboring_controls() {
+        let c = Config::parse("lens=1\nstyle=1\nlens_power=0.8\ncontrol2=genie,lens,media\ncontrol_order=lens,media,genie\n");
+        assert_eq!(c.style, LIQUID);
+        assert_eq!(c.lens_power, 0.8);
+        let text = c.text();
+        assert!(!text.lines().any(|l| l.starts_with("lens=")));
+        assert!(text.contains("control2=genie,media\n"));
+        assert!(text.contains("control_order=media,genie\n"));
+    }
+    #[test]
+    fn genie_and_tray_options_round_trip() {
+        let mut c = Config::parse("genie=1");
+        assert!(c.genie_enabled() && c.genie_min && c.genie_open && c.genie_close && c.genie_tray && !c.tray_blink);
+        c.genie_open = false;
+        c.genie_close = false;
+        c.genie_tray = false;
+        c.tray_blink = true;
+        let mut saved = Config::parse(&c.text());
+        assert!(saved.genie_enabled() && saved.genie_min && !saved.genie_open && !saved.genie_close && !saved.genie_tray && saved.tray_blink);
+        saved.genie_min = false;
+        assert!(!saved.genie_enabled());
+        saved.genie_close = true;
+        saved.genie = false;
+        assert!(!saved.genie_enabled());
+    }
+    #[test]
+    fn desktop_and_island_shortcuts_round_trip() {
+        let old = Config::parse("bar_dbl=3");
+        assert!(!old.desk_dbl && old.isle_timers && old.bar_dbl == 3);
+        let c = Config::parse("desk_dbl=1\nisle_timers=0\nbar_dbl=4");
+        let saved = Config::parse(&c.text());
+        assert!(saved.desk_dbl && !saved.isle_timers && saved.bar_dbl == 4);
+        assert_eq!(Config::parse("bar_dbl=5").bar_dbl, 0);
+    }
+    #[test]
+    fn compatibility_and_slot_screen_round_trip() {
+        let mut c = Config::default();
+        assert!(c.game_mode && c.slot_screen.is_empty());
+        c.game_mode = false;
+        c.slot_screen = r"\\?\DISPLAY#ABC#2".into();
+        let saved = Config::parse(&c.text());
+        assert!(!saved.game_mode);
+        assert_eq!(saved.slot_screen, c.slot_screen);
+    }
+    #[test]
+    fn log_rotation_limits_utf8_and_retries_after_failure() {
+        let d = std::env::temp_dir().join(format!("deskglaze-log-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let (now, old) = (d.join("log.txt"), d.join("log.old.txt"));
+        append_log(&d, &"中".repeat(LOG_BYTES as usize)).unwrap();
+        let before = std::fs::read_to_string(&now).unwrap();
+        assert!(before.len() <= LOG_BYTES as usize && before.ends_with("…\n"));
+        std::fs::create_dir(&old).unwrap();
+        assert!(append_log(&d, "blocked").is_err());
+        assert_eq!(std::fs::read_to_string(&now).unwrap(), before);
+        std::fs::remove_dir(&old).unwrap();
+        append_log(&d, "next").unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), before);
+        assert!(std::fs::read_to_string(&now).unwrap().ends_with("next\n"));
+        append_log(&d, &"x".repeat(LOG_BYTES as usize)).unwrap();
+        assert_eq!(std::fs::metadata(&now).unwrap().len(), LOG_BYTES);
+        assert!(std::fs::read_to_string(&old).unwrap().ends_with("next\n"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn task_manager_round_trip() {
+        let path = r"C:\Program Files\任务管理器\Argus.EXE";
+        let c = Config::parse(&format!("task_manager={path}"));
+        assert_eq!(Config::parse(&c.text()).task_manager, path);
+        assert_eq!(c.task_manager_target(), "taskmgr.exe");
+        let local = std::env::current_exe().unwrap();
+        let c = Config::parse(&format!("task_manager={}", local.display()));
+        assert_eq!(c.task_manager_target(), local.to_str().unwrap());
+        for bad in ["Argus.exe", "runas:Argus.exe", r"\\host\dir\App.exe", r"C:\a.cmd", r"C:\a.exe --flag"] {
+            let c = Config::parse(&format!("task_manager={bad}"));
+            assert!(c.task_manager.is_empty());
+            assert_eq!(c.task_manager_target(), "taskmgr.exe");
+        }
+    }
     #[test]
     fn alt_tab_defaults() {
         let d = Config::default();

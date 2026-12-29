@@ -328,7 +328,14 @@ pub fn key_for(exe: &str, aumid: &str) -> String {
     if aumid.contains('!') { return aumid.to_lowercase(); }
     let e = steady(exe).to_lowercase();
     // 浏览器安装的网页应用各自独立成组
-    if aumid.contains("_crx_") || aumid.contains("-pwa") { return format!("{e}|{}", aumid.to_lowercase()); }
+    if aumid.contains("_crx_") || aumid.contains("-pwa") {
+        // Chrome 的网页快捷方式用同目录的代理启动。只对齐归组键，保留快捷方式和启动参数。
+        let id = aumid.to_lowercase();
+        if let Some(dir) = e.strip_suffix("chrome_proxy.exe").filter(|s| s.is_empty() || s.ends_with(['\\', '/'])) {
+            return format!("{dir}chrome.exe|{id}");
+        }
+        return format!("{e}|{id}");
+    }
     e
 }
 
@@ -446,12 +453,18 @@ pub fn hw(h: isize) -> HWND { HWND(h as _) }
 pub fn activate(h: isize) {
     let w = hw(h);
     unsafe {
-        // 管理员窗口不接受普通权限的还原请求，交给助手
         // Chrome 等窗口有时会停在所有显示器之外，点 Dock 只能把焦点给一个看不见的窗口。
         // 先搬回来再排队还原：还原不能改成同步的，窗口没响应时会把整个界面一起卡住
         bring_back(w);
         let was = GetForegroundWindow();
-        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
+        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
+            // 任务管理器等窗口可能拒绝异步还原。助手未接单时按系统切窗方式唤起，
+            // 只在还原没有入队时使用，避免把刚恢复的最大化窗口再次还原。
+            if IsIconic(w).as_bool() && !admin::send(Op::Restore, h) {
+                SwitchToThisWindow(w, true);
+            }
+            return;
+        }
         if SetForegroundWindow(w).as_bool() { return; }
         if !IsIconic(w).as_bool() { SwitchToThisWindow(w, true); return; }
         // 还原是异步的，窗口这时可能还最小化着。SwitchToThisWindow 会再还原它一次：第一次回到最大化，
@@ -497,8 +510,10 @@ fn place_of(h: HWND) -> Option<RECT> {
         }
     }
 }
+#[cfg(test)]
 fn hits(r: RECT, s: RECT) -> bool { r.right > s.left && r.left < s.right && r.bottom > s.top && r.top < s.bottom }
 /// 矩形是否完全离开这些屏幕
+#[cfg(test)]
 fn lost_on(r: RECT, screens: &[RECT]) -> bool { r.right > r.left && r.bottom > r.top && !screens.iter().any(|s| hits(r, *s)) }
 fn lost(h: HWND) -> bool {
     let Some(r) = place_of(h) else { return false };
@@ -1613,7 +1628,7 @@ fn capture_now(h: isize, who: Who, gen: u32, take: impl Fn(isize) -> Option<(u32
     if !shots_enabled() || gen != shots_gen() || who_of(h) != who { return false; }
     // 排到的时候已经最小化或正在做还原渐隐就不抓，免得把之前留好的那帧盖掉
     let w = hw(h);
-    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || self_drawn(w) { return false; }
+    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || self_drawn(w) || crate::compat::native(w) { return false; }
     let Some(s) = take(h) else { return false };
     // 等的时候已经收起了，抓到的多半不是原来的样子；窗口也可能已经换了一个
     if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) || who_of(h) != who { return false; }
@@ -2106,6 +2121,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deskglaze_shot_privacy_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        struct Fixture<'a>(&'a std::path::Path, bool);
+        impl Drop for Fixture<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(self.0);
+                SHOTS_ON.store(self.1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _fixture = Fixture(&dir, prev);
         let cache = dir.join("deskglaze-shots.bin");
         let tmp = cache.with_extension("tmp");
 
@@ -2208,8 +2231,6 @@ mod tests {
         assert!(!cache.exists());
 
         unsafe { let _ = DestroyWindow(hwnd); }
-        let _ = std::fs::remove_dir_all(&dir);
-        SHOTS_ON.store(prev, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// 假的抓帧：gate 里的窗口一直卡着，直到从里面拿掉
@@ -2531,6 +2552,20 @@ mod prog_tests {
     fn live_hosted_windows() {
         unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
         for w in Tasks::new().list().iter().filter(|w| host(&w.exe).is_some()) { println!("{} | {} | {:?}", w.title, w.key, w.open); }
+    }
+
+    #[test]
+    fn chrome_pwa_proxy_matches_only_its_own_window() {
+        let proxy = r"C:\Chrome\Application\Chrome_Proxy.exe";
+        let chrome = r"C:\Chrome\Application\chrome.exe";
+        let id = "Chrome._crx_mail";
+        let key = key_for(proxy, id);
+        assert_eq!(key, key_for(chrome, id));
+        assert_ne!(key, key_for(chrome, "Chrome._crx_chat"));
+        assert_ne!(key, key_for(chrome, "Chrome"));
+        assert_ne!(key, key_for(r"D:\Chrome\Application\chrome.exe", id));
+        assert_eq!(key_for(proxy, ""), proxy.to_lowercase());
+        assert_eq!(key_for("other_chrome_proxy.exe", id), "other_chrome_proxy.exe|chrome._crx_mail");
     }
 
     #[test]

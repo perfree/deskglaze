@@ -127,12 +127,17 @@ mod tests {
     fn used() {
         let zh: BTreeSet<_> = lines(LANGS[0].2).map(|x| x.0).collect();
         let mut seen = BTreeSet::new();
-        for f in std::fs::read_dir("src").unwrap().flatten() {
-            let s = std::fs::read_to_string(f.path()).unwrap();
-            seen.extend(s.split('"').filter(|p| zh.contains(p)).map(String::from));
-            for (i, _) in s.match_indices("t!(\"").filter(|(i, _)| !s[..*i].ends_with(|c: char| c.is_ascii_alphanumeric())) {
-                let k = s[i + 4..].split('"').next().unwrap();
-                assert!(zh.contains(k) || k == "标识", "{:?} 用了没有的标识 {k}", f.file_name());
+        let mut dirs = vec![std::path::PathBuf::from("src")];
+        while let Some(dir) = dirs.pop() {
+            for f in std::fs::read_dir(dir).unwrap().flatten() {
+                if f.file_type().unwrap().is_dir() { dirs.push(f.path()); continue; }
+                if !f.path().extension().is_some_and(|x| x=="rs") { continue; }
+                let s = std::fs::read_to_string(f.path()).unwrap();
+                seen.extend(s.split('"').filter(|p| zh.contains(p)).map(String::from));
+                for (i, _) in s.match_indices("t!(\"").filter(|(i, _)| !s[..*i].ends_with(|c: char| c.is_ascii_alphanumeric())) {
+                    let k = s[i + 4..].split('"').next().unwrap();
+                    assert!(zh.contains(k) || k == "标识", "{:?} 用了没有的标识 {k}", f.file_name());
+                }
             }
         }
         let idle: Vec<_> = zh.iter().filter(|k| !seen.contains(**k)).collect();
