@@ -2203,6 +2203,7 @@ mod tests {
     }
     #[test]
     fn asks_one_by_one() {
+        let _lock = crate::fx::z_test_lock();
         let icon = |pid: u32, cbmsg: u32, version: u32| Icon { cbmsg, version, seat: Seat { pid, ..Default::default() }, ..Default::default() };
         // 1 登记完整；2 漏了协议版本（微信）；3 漏了回调；4 两个图标里有一个不全；5 整个图标都没收到（飞书）；9 是自己
         let l = [icon(1, 0x8385, 4), icon(2, 0x8385, 0), icon(3, 0, 4), icon(4, 0x400, 3), icon(4, 0x400, 0)];
@@ -2221,6 +2222,7 @@ mod tests {
     }
     #[test]
     fn badge_news() {
+        let _lock = crate::fx::z_test_lock();
         let icon = |id| unsafe { LoadIconW(None, id) }.unwrap().0 as isize;
         let (a, b) = (icon(IDI_WARNING), icon(IDI_ERROR));
         // 和认这条消息的应用一样：听说任务栏按钮重建了，就把现在的角标再设一遍
@@ -2533,7 +2535,10 @@ mod tests {
             let make = || CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP, -28000, -28000, 4, 4, None, None, None, None).unwrap();
             let (bar, slot, busy, panel) = (make(), make(), make(), make());
             SetPropW(busy, w!("DeskGlaze.Fade"), Some(HANDLE(1 as _))).unwrap();
-            for h in [bar, slot, busy, panel] { SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP).unwrap(); }
+            for h in [bar, slot, busy, panel] {
+                SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP).unwrap();
+                assert!(crate::gfx::on_top(h));
+            }
             let owner = SlotOwner { host: SlotHost::default(), bar: bar.0 as isize, tail: bar.0 as isize };
             let after = slot_after(slot, owner, false).unwrap();
             assert!(after != busy && after != slot && after != bar);

@@ -167,10 +167,10 @@ pub fn sweep() {
 }
 
 /// 主窗一旦置顶，普通的附属窗口也会一起置顶。因此只能在收起前检查独立置顶的浮窗。
-fn pinned_popup(h: HWND) -> bool {
+fn pinned_popup(h: HWND, limit: usize) -> bool {
     unsafe {
         let mut cur = GetTopWindow(None).ok();
-        for _ in 0..2048 {
+        for _ in 0..limit {
             let Some(p) = cur else { return false };
             if p == h { return false; }
             if on_top(p) && IsWindowVisible(p).as_bool() && GetWindow(p, GW_OWNER).is_ok_and(|o| o == h || GetAncestor(o, GA_ROOTOWNER) == h) {
@@ -178,7 +178,7 @@ fn pinned_popup(h: HWND) -> bool {
             }
             cur = GetWindow(p, GW_HWNDNEXT).ok();
         }
-        true
+        false
     }
 }
 
@@ -196,7 +196,7 @@ fn track_minimize(win: Window, event: Option<u32>) {
     if !unsafe { IsWindowVisible(h) }.as_bool() || !application(h) { return; }
     let start = event.unwrap_or_else(|| unsafe { GetTickCount() });
     let normal = ordinary(h);
-    let pinned = !normal || pinned_popup(h);
+    let pinned = !normal || pinned_popup(h, 2048);
     update(|v| remember(v, win, start, event.is_some(), iconic, pinned));
 }
 
@@ -314,6 +314,20 @@ pub fn restored(h: HWND, at: u32, foreground: bool) {
     if let Some(r) = next { check(r); }
 }
 
+/// 只给已经显示的测试窗调层级。有附属窗时可能只有它被提起，再单独调主窗。
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn pin_for_test(h: HWND) {
+    unsafe {
+        assert!(IsWindowVisible(h).as_bool(), "测试窗还没显示 {h:?}");
+        SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP).unwrap();
+        if !on_top(h) {
+            SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP | SWP_NOOWNERZORDER).unwrap();
+        }
+        assert!(on_top(h), "测试窗未置顶 {h:?} ex={:#x}", GetWindowLongW(h, GWL_EXSTYLE));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,17 +383,50 @@ mod tests {
         CreateWindowExW(ex, w!("Static"), None, WS_POPUP, -28000, -28000, 12, 12, owner, None, None, None).unwrap()
     }
 
+    // 断言失败也要撤掉本线程的定时器和全局记录，免得下一个测试接手。
+    struct Fixture(HWND);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            forget(self.0);
+            unsafe {
+                let id = TIMER.replace(0);
+                if id != 0 { let _ = KillTimer(None, id); }
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    unsafe fn show_normal(h: HWND, after: HWND) {
+        SetWindowPos(h, Some(after), 0, 0, 0, 0, KEEP | SWP_SHOWWINDOW).unwrap();
+        assert!(IsWindowVisible(h).as_bool() && ordinary(h), "测试窗未在普通层显示 {h:?}");
+    }
+
+    // 真实桌面可能还在批量还原，只驱动已挂上的生产定时器，不替它降层。
+    #[track_caller]
+    unsafe fn assert_demoted(h: HWND) {
+        let start = GetTickCount();
+        while TIMER.get() != 0 {
+            recheck(HWND::default(), WM_TIMER, TIMER.get(), 0);
+            if TIMER.get() == 0 { break; }
+            assert!(GetTickCount().wrapping_sub(start) <= EXPIRE, "还原未结束 {:?}", record(h));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ordinary(h), "还原后仍置顶 {h:?} ex={:#x}", GetWindowLongW(h, GWL_EXSTYLE));
+        assert!(record(h).is_none());
+    }
+
     #[test]
     fn empty_desktop_and_hidden_predecessors_do_not_block_restore() {
         let _lock = crate::fx::z_test_lock();
         unsafe {
             let desk = make(WS_EX_NOACTIVATE, None);
             let app = make(WINDOW_EX_STYLE(0), None);
+            let _fixture = Fixture(app);
             let finder = park_new(make(WS_EX_TOOLWINDOW, None)).unwrap();
             let relevant = |w| w == app || w == finder;
-            SetWindowPos(desk, Some(HWND_TOP), 0, 0, 0, 0, KEEP | SWP_SHOWWINDOW).unwrap();
+            show_normal(desk, HWND_TOP);
             assert!(!raised(desk, relevant));
-            SetWindowPos(app, Some(desk), 0, 0, 0, 0, KEEP | SWP_SHOWWINDOW).unwrap();
+            show_normal(app, desk);
             SetWindowPos(finder, Some(desk), 0, 0, 0, 0, KEEP).unwrap();
             assert!(application(app) && !application(finder));
             assert!(raised(desk, relevant));
@@ -390,18 +437,17 @@ mod tests {
             sweep();
             assert_eq!(record(app).unwrap().phase, Phase::Minimized);
             let _ = ShowWindow(app, SW_SHOWNOACTIVATE);
-            SetWindowPos(app, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP).unwrap();
+            pin_for_test(app);
             assert!(!raised(desk, relevant));
             restored(app, now.wrapping_sub(2100), false);
             assert!(on_top(app) && restoring(app));
             // 还原通知排队期间即使有新的键鼠输入也不影响这轮核对。
             restored(app, now.wrapping_sub(400), false);
-            assert!(ordinary(app) && !restoring(app));
             assert!(!safe_anchor(app, false));
-            SetWindowPos(desk, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP).unwrap();
+            assert_demoted(app);
+            pin_for_test(desk);
             assert!(raised(desk, relevant));
-            forget(app);
-            for h in [desk, app, finder] { let _ = DestroyWindow(h); }
+            for h in [desk, finder] { let _ = DestroyWindow(h); }
         }
     }
 
@@ -410,36 +456,45 @@ mod tests {
         let _lock = crate::fx::z_test_lock();
         unsafe {
             let h = make(WINDOW_EX_STYLE(0), None);
+            let _fixture = Fixture(h);
             let popup = make(WINDOW_EX_STYLE(0), Some(h));
             let app = make(WS_EX_APPWINDOW, Some(h));
             assert!(application(h) && !application(popup) && application(app));
             let _ = DestroyWindow(app);
-            let put = |w, z| SetWindowPos(w, Some(z), 0, 0, 0, 0, KEEP | SWP_SHOWWINDOW).unwrap();
-            put(h, HWND_TOP);
-            put(popup, HWND_TOP);
+            show_normal(h, HWND_TOP);
+            show_normal(popup, HWND_TOP);
+            assert_eq!(GetWindow(popup, GW_OWNER).unwrap(), h);
+            // 扫描预算耗尽时，没见到置顶附属窗就不能否决还原。
+            assert!(!pinned_popup(h, 1));
             let track = || track_minimize(identity(h), Some(GetTickCount()));
             track();
             assert!(restoring(h));
             settling(h, GetTickCount());
             assert!(restoring(h), "眼线程不能抢先结案");
-            put(h, HWND_TOPMOST);
-            assert!(on_top(h) && on_top(popup));
+            pin_for_test(h);
+            assert!(on_top(popup), "附属窗未随主窗置顶 ex={:#x}", GetWindowLongW(popup, GWL_EXSTYLE));
             restored(h, GetTickCount(), false);
-            assert!(ordinary(h) && ordinary(popup) && !restoring(h));
-            put(popup, HWND_TOPMOST);
+            assert_demoted(h);
+            assert!(ordinary(popup), "附属窗未随主窗退回普通层");
+            pin_for_test(popup);
+            assert!(ordinary(h));
             track();
+            assert_eq!(record(h).unwrap().phase, Phase::Pinned);
             assert!(!restoring(h));
-            put(h, HWND_TOPMOST);
+            pin_for_test(h);
             restored(h, GetTickCount(), false);
-            assert!(on_top(h) && on_top(popup) && record(h).is_none());
-            put(h, HWND_NOTOPMOST);
+            assert!(on_top(h));
+            assert!(on_top(popup));
+            assert!(record(h).is_none());
+            SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, KEEP).unwrap();
+            assert!(ordinary(h) && ordinary(popup));
             track();
+            assert!(restoring(h));
             restored(h, GetTickCount(), false);
-            put(h, HWND_TOPMOST);
+            assert!(record(h).is_none());
+            pin_for_test(h);
             restored(h, GetTickCount(), true);
             assert!(on_top(h), "正常还原后的手动置顶不能撤掉");
-            forget(h);
-            let _ = DestroyWindow(h);
         }
     }
 
@@ -448,23 +503,25 @@ mod tests {
         let _lock = crate::fx::z_test_lock();
         unsafe {
             let h = make(WS_EX_LAYERED, None);
+            let _fixture = Fixture(h);
             let win = identity(h);
             SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA).unwrap();
             let mark = w!("DeskGlaze.Fade");
             SetPropW(h, mark, Some(HANDLE(1 as _))).unwrap();
-            SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP | SWP_SHOWWINDOW).unwrap();
+            show_normal(h, HWND_TOP);
+            pin_for_test(h);
             update(|v| remember(v, Window { tid: win.tid + 1, ..win }, GetTickCount(), true, true, false));
             restored(h, GetTickCount(), false);
-            assert!(on_top(h) && !restoring(h));
+            assert!(on_top(h), "线程身份不一致时不应降层");
+            assert!(!restoring(h));
             update(|v| remember(v, win, GetTickCount(), true, true, false));
             restored(h, GetTickCount(), true);
-            assert!(on_top(h) && matches!(record(h).unwrap().phase, Phase::Flipped(_)));
+            assert!(on_top(h));
+            assert!(matches!(record(h).unwrap().phase, Phase::Flipped(_)));
+            assert_ne!(TIMER.get(), 0);
             RemovePropW(h, mark).unwrap();
-            recheck(HWND::default(), WM_TIMER, TIMER.get(), 0);
-            assert!(ordinary(h) && !restoring(h));
+            assert_demoted(h);
             assert_ne!(GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0, 0);
-            forget(h);
-            let _ = DestroyWindow(h);
         }
     }
 }

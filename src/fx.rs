@@ -3514,7 +3514,7 @@ impl Fx {
 /// 实机测试用（见 seam.rs）：和动画途中一样藏起、放出窗口
 #[cfg(test)]
 pub fn live_fade(h: HWND, on: bool) { assert!(fade(h, on) == on); }
-/// 串行化涉及全局 Z-order 的回归测试，避免并行创建测试窗口互相插入前驱
+/// 显示、激活、重排顶层窗的测试共用一把锁，子线程的窗口也要在解锁前销毁。
 #[cfg(test)]
 pub(crate) fn z_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
@@ -3981,12 +3981,13 @@ mod tests {
     /// 藏起来的画布不能留在应用窗口前面，否则 Win+D 恢复时会把应用窗口带成置顶。全用自己的隐藏窗口，不碰桌面
     #[test]
     fn hidden_canvas_leaves_app_windows() {
+        let _lock = z_test_lock();
         let make = |ex| unsafe { CreateWindowExW(ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
         let (app, canvas) = (make(WINDOW_EX_STYLE(0)), make(WS_EX_TOPMOST));
         assert!(topmost(canvas));
         park(canvas);
-        let (mut h, mut below) = (app, false);
-        while let Ok(n) = unsafe { GetWindow(h, GW_HWNDNEXT) } { if n == canvas { below = true; break; } h = n; }
+        let ranks = crate::layer::win_z_ranks();
+        let below = ranks[&(app.0 as isize)] < ranks[&(canvas.0 as isize)];
         let flags = (topmost(canvas), topmost(app), unsafe { IsWindowVisible(canvas) }.as_bool());
         unsafe { let _ = DestroyWindow(canvas); let _ = DestroyWindow(app); }
         assert!(below, "画布还排在应用窗口前面");
@@ -4083,10 +4084,11 @@ mod tests {
             let g = Gpu::new_with_studio(HWND::default(), false).expect("Gpu::new_with_studio 应能在当前桌面环境初始化");
             let make = |ex| CreateWindowExW(ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), PCWSTR::null(), WS_POPUP, -30000, -30000, 10, 10, None, None, None, None).unwrap();
             let (app1, app2, pinned) = (make(WINDOW_EX_STYLE(0)), make(WINDOW_EX_STYLE(0)), make(WS_EX_TOPMOST));
-            let swp = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            SetWindowPos(app1, Some(HWND_TOP), 0, 0, 0, 0, swp).unwrap();
-            SetWindowPos(app2, Some(app1), 0, 0, 0, 0, swp).unwrap();
-            SetWindowPos(pinned, Some(HWND_TOPMOST), 0, 0, 0, 0, swp).unwrap();
+            let swp = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            SetWindowPos(app1, Some(HWND_TOP), 0, 0, 0, 0, swp | SWP_SHOWWINDOW).unwrap();
+            SetWindowPos(app2, Some(app1), 0, 0, 0, 0, swp | SWP_SHOWWINDOW).unwrap();
+            SetWindowPos(pinned, None, 0, 0, 0, 0, swp | SWP_NOZORDER | SWP_SHOWWINDOW).unwrap();
+            assert!(topmost(pinned) && IsWindowVisible(pinned).as_bool());
 
             // 1. 刚建好就 drag 最前窗口（HWND_TOP）：必须切到普通层画布，不能带着 WS_EX_TOPMOST 压住顶栏和 Dock
             assert_eq!(below_layer(app1), Layer::Mid(app1));
@@ -4102,8 +4104,7 @@ mod tests {
             assert!(!topmost(pinned));
             assert!(matches!(g.place(Layer::Top(Some(pinned))), Err(PlaceErr::TargetGone)));
             assert!(!g.up.get() && topmost(g.top.hwnd.0) && !IsWindowVisible(g.top.hwnd.0).as_bool());
-            SetWindowPos(pinned, Some(HWND_TOPMOST), 0, 0, 0, 0, swp).unwrap();
-            assert!(topmost(pinned));
+            crate::zorder::pin_for_test(pinned);
             g.clear();
             g.present().unwrap();
             g.place_drag(app1, HWND_TOP).unwrap();

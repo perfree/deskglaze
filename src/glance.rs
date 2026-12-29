@@ -55,6 +55,7 @@ mod tests {
     /// 真的建一个窗口（会在屏幕上闪一下）：cargo test live_glance -- --ignored
     #[test] #[ignore]
     fn live_glance() {
+        let _lock = crate::fx::z_test_lock();
         unsafe {
             let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             unsafe extern "system" fn p(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(h, m, w, l) } }
@@ -64,7 +65,8 @@ mod tests {
             let (src, top) = (mk(300), mk(900));
             let pump = |ms| { let e = std::time::Instant::now(); let mut m = MSG::default(); while e.elapsed().as_millis() < ms { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } std::thread::sleep(std::time::Duration::from_millis(5)); } };
             let _ = ShowWindow(src, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(top, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = ShowWindow(top, SW_SHOWNOACTIVATE);
+            crate::zorder::pin_for_test(top);
             pump(400);
             let (front, want) = (GetForegroundWindow(), crate::fx::frame(src).unwrap());
             for min in [false, true] {

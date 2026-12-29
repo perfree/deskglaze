@@ -2304,10 +2304,9 @@ mod tests {
             s.show(true);
             let under = s.under().expect("伴随玻璃层窗口应存在");
             let is_top = |w: HWND| GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
-            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
             // 人为模拟竞态把内容层和玻璃层都带进了置顶层
-            SetWindowPos(s.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, f).unwrap();
-            SetWindowPos(under, Some(HWND_TOPMOST), 0, 0, 0, 0, f).unwrap();
+            crate::zorder::pin_for_test(s.hwnd);
+            crate::zorder::pin_for_test(under);
             assert!(is_top(s.hwnd) && is_top(under), "模拟置顶失败，内容={} 玻璃={}", is_top(s.hwnd), is_top(under));
             s.follow();
             assert!(!is_top(s.hwnd), "deep 内容层 follow() 后仍残留 WS_EX_TOPMOST");
@@ -2420,6 +2419,7 @@ mod tests {
         assert_eq!(follow_after(Ok(None), is_top), Some(HWND_TOP));
         assert_eq!(follow_after(Err(windows::core::Error::from(ERROR_INVALID_WINDOW_HANDLE)), is_top), None);
         // 真实已销毁句柄：prev_window_checked 必须返回 Err，不能误判成「已到顶」
+        let _lock = crate::fx::z_test_lock();
         unsafe {
             let dead = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), PCWSTR::null(), WS_POPUP, -30000, -30000, 4, 4, None, None, None, None).unwrap();
             let _ = DestroyWindow(dead);

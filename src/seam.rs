@@ -389,27 +389,31 @@ mod tests {
             let mk = |y, h| CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, crate::GLASS_CLASS, w!(""), WS_POPUP | WS_VISIBLE, -26000, y, 200, h, None, None, None, None).unwrap();
             let win = mk(-26000, 200);
             let over = mk(-26000, 60);
-            let swp = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let swp = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
             SetWindowPos(over, Some(HWND_TOP), 0, 0, 0, 0, swp).unwrap();
             SetWindowPos(win, Some(over), 0, 0, 0, 0, swp).unwrap();
             let r = rc(-26000, -26000, -25800, -25999);
             let r2 = rc(-26000, -25998, -25800, -25997);
             let from = rc(0, 0, 200, 1);
 
-            let order = |x: HWND| { let (mut n, mut h) = (0, GetTopWindow(None).ok()); while let Some(w) = h { if w == x { return n; } n += 1; h = GetWindow(w, GW_HWNDNEXT).ok(); } -1 };
+            let between = |over: HWND, seam: HWND| {
+                let ranks = crate::layer::win_z_ranks();
+                let rank = |h: HWND| ranks[&(h.0 as isize)];
+                assert!(rank(over) < rank(seam) && rank(seam) < rank(win));
+            };
             let mut s = Seam::new(0, false, win, false).unwrap();
             let mid_hwnd = s.hwnd;
             assert!(hidden(win, r, &[mid_hwnd]));
             s.place(r, from, &[mid_hwnd], false).unwrap();
             assert_eq!(s.hwnd, mid_hwnd);
             assert!(!topmost(mid_hwnd));
-            assert!(order(over) < order(mid_hwnd) && order(mid_hwnd) < order(win));
+            between(over, mid_hwnd);
 
             // 仍被 over 遮挡且仅几何变化时：必须继续留在 over 下方、win 上方，不能跳到 over 前面
             s.place(r2, from, &[mid_hwnd], false).unwrap();
             assert_eq!(s.hwnd, mid_hwnd);
             assert!(!topmost(mid_hwnd));
-            assert!(order(over) < order(mid_hwnd) && order(mid_hwnd) < order(win));
+            between(over, mid_hwnd);
 
             // 遮挡窗口消失后切回置顶：必须换新句柄且旧普通层句柄已彻底销毁
             let _ = DestroyWindow(over);
@@ -429,7 +433,7 @@ mod tests {
             assert_ne!(mid_hwnd2, top_hwnd);
             assert!(!topmost(mid_hwnd2));
             assert!(!IsWindow(Some(top_hwnd)).as_bool());
-            assert!(order(over2) < order(mid_hwnd2) && order(mid_hwnd2) < order(win));
+            between(over2, mid_hwnd2);
 
             drop(s);
             let _ = DestroyWindow(over2);

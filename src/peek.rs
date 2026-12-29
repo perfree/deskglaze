@@ -232,6 +232,7 @@ mod tests {
     /// 真的子进程、自己的窗口：两个同时卡住，各自到时结束，别的窗口接着抓
     #[test]
     fn stuck_windows_do_not_stop_the_others() {
+        let _lock = crate::fx::z_test_lock();
         let (p, n) = pool("real", 1500);
         let (ok, ok_end, ok_t) = window(false);
         let (a, a_end, a_t) = window(true);
@@ -260,6 +261,7 @@ mod tests {
     /// 管道断了（主程序没了），正卡着的子进程也退出
     #[test]
     fn child_leaves_with_its_parent() {
+        let _lock = crate::fx::z_test_lock();
         let (p, _) = pool("real", 5000);
         let (a, end, t) = window(true);
         let mut k = p.open().unwrap();

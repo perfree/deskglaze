@@ -1243,7 +1243,8 @@ mod tests {
             s.place(x, -28500, 50, 50);
             for h in s.under_hwnd().into_iter().chain([s.hwnd]) {
                 SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA).unwrap();
-                SetWindowPos(h, Some(HWND_TOPMOST), s.x, s.y, s.w, s.h, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER).unwrap();
+                SetWindowPos(h, None, s.x, s.y, s.w, s.h, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+                crate::zorder::pin_for_test(h);
             }
             s.shown.set(true);
             s

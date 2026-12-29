@@ -2019,6 +2019,7 @@ mod tests {
     }
     #[test]
     fn activate_moves_an_offscreen_window_back() {
+        let _lock = crate::fx::z_test_lock();
         unsafe {
             unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
             let class = w!("DeskGlazeOffscreenFixture");
@@ -2033,6 +2034,7 @@ mod tests {
             bring_back(hwnd);
             assert!(IsIconic(hwnd).as_bool() && !lost(hwnd));
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(!IsIconic(hwnd).as_bool(), "先还原再激活，避免另起线程等待还原");
             let _ = SetWindowPos(hwnd, None, -21333, -21333, 640, 480, SWP_NOZORDER | SWP_NOACTIVATE);
             assert!(lost(hwnd));
             activate(hwnd.0 as isize);
@@ -2117,6 +2119,7 @@ mod tests {
 
     #[test]
     fn shots_disabled_leaves_no_frames_and_cleans_disk_cache() {
+        let _lock = crate::fx::z_test_lock();
         let _guard = SHOT_TEST_LOCK.lock().unwrap();
         let prev = shots_enabled();
         let dir = std::env::temp_dir().join(format!("deskglaze_shot_privacy_{}", std::process::id()));
@@ -2335,6 +2338,7 @@ mod tests {
 
     #[test]
     fn snapshot_keeps_a_frame_after_minimize() {
+        let _lock = crate::fx::z_test_lock();
         unsafe {
             unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
             let class = w!("DeskGlazePreviewFixture");
@@ -2356,6 +2360,7 @@ mod tests {
     /// 自绘的分层窗口不能被叫去重画；只是设了透明度的照常抓
     #[test]
     fn self_drawn_window_is_never_asked_to_paint() {
+        let _lock = crate::fx::z_test_lock();
         use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
         static ASKED: AtomicU32 = AtomicU32::new(0);
         unsafe {
@@ -2400,6 +2405,7 @@ mod tests {
 
     #[test]
     fn minimized_window_still_has_a_dwm_thumbnail() {
+        let _lock = crate::fx::z_test_lock();
         unsafe {
             unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
             let class = w!("DeskGlazeMinimizedThumbFixture");

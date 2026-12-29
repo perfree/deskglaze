@@ -468,6 +468,7 @@ mod tests {
     }
     #[test]
     fn restore_puts_back_the_right_edge() {
+        let _lock = crate::fx::z_test_lock();
         let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
         let area = WorkArea { screen, work: RECT { top: 30, ..screen }, bar: RECT { left: 2498, ..screen } };
         let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None) }.unwrap();
@@ -489,6 +490,7 @@ mod tests {
     }
     #[test]
     fn restore_retries_until_work_is_restored() {
+        let _lock = crate::fx::z_test_lock();
         let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
         let area = WorkArea { screen, work: RECT { top: 30, ..screen }, bar: RECT { top: 1392, ..screen } };
         let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None) }.unwrap();
@@ -517,6 +519,7 @@ mod tests {
     #[test]
     fn notices_a_hang() {
         use std::sync::mpsc::channel;
+        let _lock = crate::fx::z_test_lock();
         let (up, ready) = channel();
         let (go, wait) = channel::<()>();
         let t = std::thread::spawn(move || unsafe {
