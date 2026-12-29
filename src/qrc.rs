@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 /// 歌词缓存目录；没装 QQ 音乐时没有
 pub fn dir() -> Option<PathBuf> {
-    let ini = std::fs::read(PathBuf::from(std::env::var_os("APPDATA")?).join("Tencent").join("QQMusic").join("WebkitCachePath.ini")).ok()?;
+    let ini = std::fs::read(crate::media::roaming()?.join("Tencent").join("QQMusic").join("WebkitCachePath.ini")).ok()?;
     let s = crate::plugin::decode(&ini);
     let d = PathBuf::from(s.lines().find_map(|l| l.trim().strip_prefix("Path="))?.trim()).parent()?.join("QQMusicLyricNew");
     d.is_dir().then_some(d)
@@ -14,7 +14,7 @@ pub fn dir() -> Option<PathBuf> {
 pub fn norm(s: &str) -> String { s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() }
 
 /// 这首歌的本地歌词；dur 是秒，用来区分同名的不同版本。有文件但里面没有带时间的歌词（纯音乐）时返回空列表
-pub fn local(dir: &std::path::Path, artist: &str, title: &str, dur: f64) -> Option<Vec<(f64, String)>> {
+pub fn local(dir: &std::path::Path, artist: &str, title: &str, dur: f64) -> Option<crate::media::timed::Sheet> {
     let want = norm(artist) + &norm(title);
     if want.is_empty() { return None; }
     let mut best: Option<(f64, std::time::SystemTime, PathBuf)> = None;
@@ -36,18 +36,19 @@ pub fn unxml(s: &str) -> String {
 }
 
 /// 逐字歌词：[起始毫秒,时长]字(起始,时长)字(起始,时长)……；没有逐字时间的歌是普通的 [分:秒] 格式
-fn parse(s: &str) -> Vec<(f64, String)> {
+pub(crate) fn parse(s: &str) -> crate::media::timed::Sheet {
     let body = match s.find("LyricContent=\"") {
         Some(i) => { let r = &s[i + 14..]; unxml(&r[..r.rfind("\"/>").unwrap_or(r.len())]) }
         None => s.to_string(),
     };
+    if let Some(sheet) = crate::media::timed::qrc(&body) { return sheet; }
     let mut v = vec![];
     for l in body.lines() {
         let Some((head, rest)) = l.trim().strip_prefix('[').and_then(|x| x.split_once(']')) else { continue };
         let Some(ms) = head.split_once(',').and_then(|(a, b)| { b.trim().parse::<u32>().ok()?; a.trim().parse::<u32>().ok() }) else { continue };
         v.push((ms as f64 / 1000.0, words(rest)));
     }
-    if v.is_empty() { crate::media::parse_lrc(&body) } else { v }
+    (if v.is_empty() { crate::media::parse_lrc(&body) } else { v }, Default::default())
 }
 /// 去掉每个字后面的 (起始,时长)
 fn words(s: &str) -> String {
@@ -255,8 +256,9 @@ mod tests {
         assert_eq!(words("一(0,35)生(35,35) ((175,35)DJ(210,35)版(350,35))(385,35)"), "一生 (DJ版)");
         assert_eq!(words("(笑) a(1,2)"), "(笑) a");
         let v = parse("<QrcInfos>\n<Lyric_1 LyricType=\"1\" LyricContent=\"[ti:x]\n[offset:0]\n[3821,3776]多(3821,248)少(4069,208)\n[7600,10]It&apos;s(7600,5)\n\"/>\n</QrcInfos>");
-        assert_eq!(v, [(3.821, "多少".to_string()), (7.6, "It's".to_string())]);
-        assert_eq!(parse("[ti:x]\n[00:01.50]一\n"), [(1.5, "一".to_string())]);
+        assert_eq!(v.1[0].len(), 2);
+        assert_eq!(v.0, [(3.821, "多少".to_string()), (7.6, "It's".to_string())]);
+        assert_eq!(parse("[ti:x]\n[00:01.50]一\n").0, [(1.5, "一".to_string())]);
         assert_eq!(norm("BY2_林俊杰 - 凑热闹 (Live)"), "by2林俊杰凑热闹live");
     }
     /// 拿本机 QQ 音乐缓存里的全部歌词试一遍：set QRC_DIR=D:\QQMusicCache\QQMusicLyricNew && cargo test sweep -- --ignored --nocapture
@@ -268,13 +270,13 @@ mod tests {
         for e in std::fs::read_dir(&dir).unwrap().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !name.ends_with(".qrc") { continue; }
-            match decrypt(std::fs::read(e.path()).unwrap()).map(|s| parse(&s)) { Some(v) => { ok += 1; if v.len() < 3 { println!("没有歌词: {name} {v:?}"); } } None => bad.push(name) }
+            match decrypt(std::fs::read(e.path()).unwrap()).map(|s| parse(&s)) { Some(v) => { ok += 1; if v.0.len() < 3 { println!("没有歌词: {name} {v:?}"); } } None => bad.push(name) }
         }
         println!("解开 {ok} 个，失败 {}: {bad:?}", bad.len());
         if let Ok(k) = std::env::var("QRC_SONG") {
             let p: Vec<&str> = k.split('|').collect();
             let v = local(std::path::Path::new(&dir), p[0], p[1], p[2].parse().unwrap());
-            println!("{:?}", v.map(|v| v.into_iter().take(12).collect::<Vec<_>>()));
+            println!("{:?}", v.map(|v| v.0.into_iter().take(12).collect::<Vec<_>>()));
         }
         assert!(bad.is_empty());
     }

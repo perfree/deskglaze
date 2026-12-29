@@ -1348,17 +1348,17 @@ mod tests {
 
     #[test]
     fn island_provider_js() {
-        let mut t=T::new("orbit");
-        assert!(t.load("orbit",include_str!("../examples/plugins/island-orbit/main.js"),"\"island\"").is_empty());
-        let s=t.send(r#"{"t":"event","id":"orbit","name":"islandState","data":{"rev":6,"width":180,"height":32,"focus":"timer","activities":[{"id":"timer","text":"time","level":"active"}]}}"#);
+        let mut t=T::new("custom");
+        assert!(t.load("custom",include_str!("../examples/plugins/island-custom/main.js"),"\"island\"").is_empty());
+        let s=t.send(r#"{"t":"event","id":"custom","name":"islandState","data":{"rev":6,"width":180,"height":32,"focus":"timer","activities":[{"id":"timer","text":"time","level":"active"}]}}"#);
         let Some(crate::live::Msg{what:crate::live::What::Out(out),..})=crate::live::parse(&s) else {panic!("{s}")};
-        let mut p=crate::plugin::test_plugin("orbit","api=10\nprovides=island-host");
+        let mut p=crate::plugin::test_plugin("custom","api=10\nprovides=island-host");
         p.ext.apply(out.extra);
         let frame=p.ext.frame().unwrap();
         assert_eq!(frame.rev,6);
         assert_eq!(frame.compact.len(),3);
         assert_eq!(frame.draw.len(),2);
-        let s=t.send(r#"{"t":"event","id":"orbit","name":"islandState","data":{"rev":7,"width":480,"height":240,"expanded":true,"focus":"timer","activities":[{"id":"timer","text":"time","level":"active"},{"id":"music","text":"radio","level":"passive"}]}}"#);
+        let s=t.send(r#"{"t":"event","id":"custom","name":"islandState","data":{"rev":7,"width":480,"height":240,"expanded":true,"focus":"timer","activities":[{"id":"timer","text":"time","level":"active"},{"id":"music","text":"radio","level":"passive"}]}}"#);
         let Some(crate::live::Msg{what:crate::live::What::Out(out),..})=crate::live::parse(&s) else {panic!("{s}")};
         p.ext.apply(out.extra);
         let frame=p.ext.frame().unwrap();
@@ -1366,8 +1366,15 @@ mod tests {
         assert!(frame.compact.is_empty());
         assert_eq!(frame.header.len(),4);
         assert_eq!(frame.buttons.len(),2);
-        let o=t.act("orbit","focus.1");
+        let o=t.act("custom","focus.1");
         assert!(o.contains("islandFocus") && o.contains("music"),"{o}");
+        let s=t.send(r#"{"t":"event","id":"custom","name":"islandState","data":{"version":1,"rev":8,"width":480,"height":160,"expanded":true,"focus":":tools","activities":[],"surface":{"page":"home","data":{"clock":"11:20"}}}}"#);
+        let Some(crate::live::Msg{what:crate::live::What::Out(out),..})=crate::live::parse(&s) else {panic!("{s}")};
+        p.ext.apply(out.extra);
+        let frame=p.ext.frame().unwrap();
+        assert_eq!(frame.body_height,Some(56.));
+        assert_eq!(frame.body.len(),3);
+        assert_eq!(frame.controls[0].bind,"timer.300");
     }
     #[test]
     fn workbench_commands_and_host_response() {

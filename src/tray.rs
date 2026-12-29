@@ -896,7 +896,7 @@ fn active_icon(i: &Icon, alive: bool) -> bool {
         && !i.exe.is_empty()
         && i.rev != 0
         && (!i.hidden || i.blink.is_some_and(|(t, _)| t.elapsed().as_secs() < 5))
-        && !i.exe.to_ascii_lowercase().ends_with("\\explorer.exe")
+        && !i.explorer()
 }
 fn active(i: &Icon) -> bool {
     active_icon(i, unsafe { IsWindow(Some(HWND(i.hwnd as _))) }.as_bool())
@@ -1213,7 +1213,21 @@ pub fn twin(i: &Icon, all: &[Icon]) -> bool { let k = i.key(); all.iter().filter
 /// 显示用的名字；同一程序有几个图标时带上编号，好分清是哪一个
 pub fn label(i: &Icon, all: &[Icon]) -> String { if twin(i, all) { format!("{}（{}）", i.name(), i.seat.n) } else { i.name() } }
 
+// Explorer 的「安全删除硬件并弹出媒体」。优先按 GUID 识别，Win10 工具栏补录时只有编号。
+const HOTPLUG_GUID: GUID = GUID::from_u128(0x7820ae78_23e3_4229_82c1_e41cb67d5b9c);
+const HOTPLUG_UID: u32 = 1226;
+
 impl Icon {
+    pub fn explorer(&self) -> bool {
+        self.exe.rsplit('\\').next().is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    }
+    pub fn hotplug(&self) -> bool {
+        self.guid.map_or(self.uid == HOTPLUG_UID, |g| g == HOTPLUG_GUID) && self.explorer()
+    }
+    // 漏收 NIM_SETVERSION 时，Explorer 的安全删除菜单仍按 v4 接收坐标和图标编号。
+    fn callback_version(&self) -> u32 {
+        if self.version == 0 && self.hotplug() { 4 } else { self.version }
+    }
     // Intel Graphics Software 收到 TaskbarCreated 后可能换窗口或编号重新登记同一个图标。
     // 有回调就不再为补版本重复请求。读不到路径时也可以通过提示文字识别。
     fn intel_graphics(&self) -> bool {
@@ -1223,7 +1237,7 @@ impl Icon {
             || ["Intel Graphics Software", "Intel® Graphics Software", "Intel(R) Graphics Software"]
                 .iter().any(|name| self.tip.trim().eq_ignore_ascii_case(name))
     }
-    fn needs_version(&self) -> bool { self.version < 3 && !self.intel_graphics() }
+    fn needs_version(&self) -> bool { self.callback_version() < 3 && !self.intel_graphics() }
     fn wxwork(&self) -> bool { self.exe.rsplit('\\').next().is_some_and(|e| e.eq_ignore_ascii_case("WXWork.exe")) }
 
     fn update_image(&mut self, p: (u32, Vec<u8>), now: Instant) {
@@ -1844,11 +1858,15 @@ fn audit_buttons(ex: HWND) -> bool {
         }
         // 程序被强行结束后，它的图标还会留在工具栏上，直到鼠标划过
         let pid = crate::taskbar::pid_of(HWND(b.hwnd as _));
-        if pid == 0 || pid == me || pid == shell || known(b.hwnd, b.uid) || intel_slot(&ICONS.lock().unwrap(), pid).is_some() { continue; }
+        if pid == 0 || pid == me || (pid == shell && b.uid != HOTPLUG_UID) || known(b.hwnd, b.uid) || intel_slot(&ICONS.lock().unwrap(), pid).is_some() { continue; }
         let Some(exe) = crate::tasks::exe_of(pid).filter(|e| same_file(&b.exe, e)) else { continue };
         let key = (b.hwnd, b.uid, None);
-        let asked = OWED.lock().unwrap().iter().find(|x| x.0 == key).map(|x| x.1.elapsed());
-        match owe(asked) {
+        // 安全删除图标直接复用工具栏的回调，不向 Explorer 发送任务栏重建消息。
+        let action = if pid == shell { Owe::Adopt } else {
+            let asked = OWED.lock().unwrap().iter().find(|x| x.0 == key).map(|x| x.1.elapsed());
+            owe(asked)
+        };
+        match action {
             Owe::Adopt => {
                 let px = crate::gfx::hicon_pixels(HICON(b.hicon as _)).or_else(|| crate::tasks::shell_icon(&exe, 32));
                 take_in(Icon { hwnd: b.hwnd, uid: b.uid, cbmsg: b.cbmsg, version: b.version, hidden: b.hidden, tip: b.tip, ..Default::default() }, pid, &exe, px);
@@ -2019,14 +2037,14 @@ pub fn click(i: &Icon, btn: u8, p: Phase, x: i32, y: i32) {
     unsafe { let _ = AllowSetForegroundWindow(pid); }
     // 有的应用按下就弹，有的松开才弹
     if btn < 2 { crate::flyout::watch(pid, (btn == 1).then_some((x, y))); }
-    tell(i, &msgs(btn, p, i.version), x, y);
+    tell(i, &msgs(btn, p, i.callback_version()), x, y);
 }
 /// 鼠标在图标上：移动、停留、离开。新消息浮窗靠它弹出和收起
 pub fn hover(i: &Icon, k: Hover, x: i32, y: i32) {
     match k {
         Hover::Move => tell(i, &[WM_MOUSEMOVE], x, y),
-        Hover::Stay if i.version >= 4 => tell(i, &[WM_USER + 6], x, y),
-        Hover::Leave if i.version >= 4 => tell(i, &[WM_USER + 7], x, y),
+        Hover::Stay if i.callback_version() >= 4 => tell(i, &[WM_USER + 6], x, y),
+        Hover::Leave if i.callback_version() >= 4 => tell(i, &[WM_USER + 7], x, y),
         _ => {}
     }
 }
@@ -2036,8 +2054,9 @@ fn tell(i: &Icon, v: &[u32], x: i32, y: i32) {
     if i.cbmsg == 0 { return; }
     unsafe {
         let h = HWND(i.hwnd as _);
+        let v4 = i.callback_version() >= 4;
         for &m in v {
-            let (w, l) = if i.version >= 4 {
+            let (w, l) = if v4 {
                 ((x as u16 as usize) | ((y as u16 as usize) << 16), (m as usize | ((i.uid as usize & 0xFFFF) << 16)) as isize)
             } else {
                 (i.uid as usize, m as isize)
@@ -2080,6 +2099,40 @@ mod tests {
         // 到期后放行一条试探，成功则要求重新登记，且只要求一次
         assert!(g.open(t + PAUSE) && g.done(true, t + PAUSE));
         assert!(g.open(t + PAUSE) && !g.done(true, t + PAUSE));
+    }
+    #[test]
+    fn hotplug_tray_visibility() {
+        // 实机 Explorer 的「安全删除硬件」登记；工具栏补录时可能只有编号。
+        let hotplug = Icon {
+            exe: r"C:\Windows\EXPLORER.EXE".into(), uid: 1226, rev: 1,
+            guid: Some(GUID::from_u128(0x7820ae78_23e3_4229_82c1_e41cb67d5b9c)), ..Default::default()
+        };
+        let other = Some(GUID::from_u128(0x7820ae75_23e3_4229_82c1_e41cb67d5b9c));
+        let icons = [
+            Icon { guid: other, uid: 1225, ..hotplug.clone() },
+            hotplug.clone(),
+            Icon { guid: other, ..hotplug.clone() },
+            Icon { hidden: true, ..hotplug.clone() },
+            Icon { rev: 0, ..hotplug.clone() },
+        ];
+        let mut c = crate::config::Config::default();
+        assert_eq!(c.tray_view(&icons), (vec![1], vec![]));
+        c.set_tray_keep("explorer.exe", false);
+        assert_eq!(c.tray_view(&icons), (vec![], vec![1]));
+        assert!(crate::bar::shown(&Icon { guid: None, ..hotplug.clone() }));
+        assert!(crate::bar::shown(&Icon { uid: 0, ..hotplug.clone() }));
+        assert!(!crate::bar::shown(&Icon { uid: 1225, guid: None, ..hotplug.clone() }));
+        assert!(!active_icon(&hotplug, true));
+    }
+    #[test]
+    fn hotplug_context_menu_without_version() {
+        let i = Icon { exe: r"C:\Windows\explorer.exe".into(), uid: HOTPLUG_UID, cbmsg: 1226, ..Default::default() };
+        assert_eq!(i.callback_version(), 4);
+        assert_eq!(msgs(1, Phase::Up, i.callback_version()), [WM_RBUTTONUP, WM_CONTEXTMENU]);
+        assert_eq!(Icon { version: 3, ..i.clone() }.callback_version(), 3);
+        let app = Icon { exe: r"C:\app.exe".into(), ..i };
+        assert_eq!(app.callback_version(), 0);
+        assert_eq!(msgs(1, Phase::Up, app.callback_version()), [WM_RBUTTONUP]);
     }
     #[test]
     fn toolbar_button() {

@@ -1176,6 +1176,43 @@ pub fn terminal() -> &'static str {
     if has() { "wt.exe" } else { "powershell.exe" }
 }
 
+// 必须从桌面取 Application。直接创建 Shell.Application 可能仍在本进程里执行，
+// 任务管理器就会把新应用及其子进程的内存一起计入 DeskGlaze。
+fn explorer_dispatch() -> windows::core::Result<IShellDispatch2> {
+    unsafe {
+        let background: IDispatch = crate::desk::shell_view()?.GetItemObject(SVGIO_BACKGROUND)?;
+        background.cast::<IShellFolderViewDual>()?.Application()?.cast()
+    }
+}
+
+/// 在已初始化 COM 的工作线程调用。通知链接只传 open，不解析启动项前缀或环境变量。
+pub(crate) fn shell_execute(file: &str, args: &str, dir: &str, verb: &str) -> windows::core::Result<()> {
+    use windows::core::BSTR;
+    use windows::Win32::System::Variant::VARIANT;
+    if verb != "runas" {
+        if let Ok(shell) = explorer_dispatch() {
+            let opt = |s: &str| if s.is_empty() { VARIANT::default() } else { VARIANT::from(s) };
+            // 一旦交给 Explorer 就不再重试，避免重复打开或在用户取消后再次弹框。
+            return unsafe { shell.ShellExecute(&BSTR::from(file), &opt(args), &opt(dir), &opt(verb), &VARIANT::from(SW_SHOWNORMAL.0)) };
+        }
+    }
+    // 提权或 Explorer 尚未就绪（如登录时）沿用原来的 ShellExecuteExW。
+    let (f, p, d, v) = (HSTRING::from(file), HSTRING::from(args), HSTRING::from(dir), HSTRING::from(verb));
+    let opt = |s: &HSTRING| if s.is_empty() { PCWSTR::null() } else { PCWSTR(s.as_ptr()) };
+    let mut i = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC, lpFile: PCWSTR(f.as_ptr()),
+        lpVerb: opt(&v), lpParameters: opt(&p), lpDirectory: opt(&d), nShow: SW_SHOWNORMAL.0, ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut i) }
+}
+
+fn launch_dir(target: &str, args: &str) -> String {
+    // Java / Python 程序常按当前文件夹找资源，用 jar 或脚本所在的，和双击打开时一样
+    if !target.contains(":\\") { return String::new(); }
+    let script = host(target).and_then(|_| split_args(args).pop()).filter(|f| f.contains(":\\"));
+    std::path::Path::new(script.as_deref().unwrap_or(target)).parent().and_then(|d| d.to_str()).unwrap_or_default().into()
+}
+
 pub fn launch(target: &str, args: &str) {
     // Dock/面板多为 WS_EX_NOACTIVATE，趁刚收到点击输入先放行前台权限，避免冷启动的应用被压在后面
     unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
@@ -1184,19 +1221,10 @@ pub fn launch(target: &str, args: &str) {
     let (t, a) = (env_path(target), args.to_string());
     // 独立线程：某些 Shell 扩展会卡很久
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let (f, p) = (HSTRING::from(&t), HSTRING::from(&a));
-        // Java / Python 程序常按当前文件夹找资源，用 jar 或脚本所在的，和双击打开时一样
-        let own = host(&t).and_then(|_| split_args(&a).pop()).filter(|f| f.contains(":\\")).unwrap_or_else(|| t.clone());
-        let dir = std::path::Path::new(&own).parent().filter(|_| t.contains(":\\")).map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
-        let mut i = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC, lpFile: PCWSTR(f.as_ptr()), lpVerb: if admin { w!("runas") } else { PCWSTR::null() },
-            lpParameters: if a.is_empty() { PCWSTR::null() } else { PCWSTR(p.as_ptr()) },
-            lpDirectory: if dir.is_empty() { PCWSTR::null() } else { PCWSTR(dir.as_ptr()) },
-            nShow: SW_SHOWNORMAL.0, ..Default::default()
-        };
-        if let Err(e) = ShellExecuteExW(&mut i) { crate::config::log(&format!("启动失败 {t}: {e}")); }
-        CoUninitialize();
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let verb = if admin { "runas" } else { "" };
+        if let Err(e) = shell_execute(&t, &a, &launch_dir(&t, &a), verb) { crate::config::log(&format!("启动失败 {t}: {e}")); }
+        if com.is_ok() { CoUninitialize(); }
     });
 }
 
@@ -1860,6 +1888,37 @@ pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_directories() {
+        assert_eq!(launch_dir(r"C:\Program Files\Music\play.exe", r#""D:\Songs\a.mp3""#), r"C:\Program Files\Music");
+        assert_eq!(launch_dir(r"C:\Java\javaw.exe", r#"-jar "D:\My App\app.jar""#), r"D:\My App");
+        assert_eq!(launch_dir(r"C:\Python\pythonw.exe", r#""D:\中文 目录\run.py""#), r"D:\中文 目录");
+        for t in [r"shell:AppsFolder\Vendor.App!Main", "https://example.com", "wt.exe"] {
+            assert_eq!(launch_dir(t, ""), "");
+        }
+    }
+
+    #[test]
+    #[ignore = "需要交互式 Explorer 桌面和 PATH 中的 pythonw.exe"]
+    fn explorer_launch_parent() {
+        let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join("pythonw.exe")).find(|p| p.is_file()).unwrap();
+        let dir = std::env::temp_dir().join(format!("DeskGlaze 启动测试 {}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let out = dir.join("result.txt");
+        let shell = crate::taskbar::pid_of(unsafe { GetShellWindow() });
+        assert_ne!(shell, 0);
+        let code = "import os,sys,pathlib; pathlib.Path(sys.argv[2]).write_text('|'.join([str(os.getppid()),os.getcwd(),sys.argv[1]]), encoding='utf-8')";
+        launch(python.to_str().unwrap(), &format!(r#"-I -S -c "{code}" "中文 & 空格" "{}""#, out.display()));
+        let result = (0..100).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::read_to_string(&out).ok().filter(|s| !s.is_empty())
+        });
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_dir(&dir);
+        assert_eq!(result.unwrap(), format!("{shell}|{}|中文 & 空格", dir.display()));
+    }
 
     #[test]
     fn restore_keeps_the_window_you_moved_to() {

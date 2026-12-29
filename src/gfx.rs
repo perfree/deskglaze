@@ -392,6 +392,34 @@ impl Gfx {
         if self.dry.get() || self.out(R::new(x - r, y - r, 2.0 * r, 2.0 * r), 1.0) { return; }
         unsafe { self.rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: r, radiusY: r }, self.br(c)) }
     }
+    /// Paint a short-lived layer without copying pixels back to the CPU.
+    /// Only called between surface draws. Software rendering stays on its usual path.
+    pub fn raster(&self, size: (f32, f32), scale: f32, draw: impl FnOnce(&Self)) -> Option<ID2D1Bitmap> {
+        let dc = &self.gpu.as_ref()?.dc;
+        if !self.clips.borrow().is_empty() || self.dry.get() { return None; }
+        let (width, height) = ((size.0 * scale).ceil() as u32, (size.1 * scale).ceil() as u32);
+        if width == 0 || height == 0 || width.saturating_mul(height) > 2_000_000 { return None; }
+        let dpi = 96.0 * scale;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: dpi, dpiY: dpi, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        unsafe {
+            if dc.GetTarget().is_ok() { return None; }
+            let target = dc.CreateBitmap(D2D_SIZE_U { width, height }, None, 0, &props).ok()?;
+            dc.SetTarget(&target);
+            self.rt.SetDpi(dpi, dpi);
+            self.rt.SetTransform(&Matrix3x2 { M11: 1., M22: 1., ..Default::default() });
+            self.rt.BeginDraw();
+            self.rt.Clear(Some(&rgba(0, 0.)));
+            draw(self);
+            let result = self.rt.EndDraw(None, None);
+            dc.SetTarget(None);
+            result.ok()?;
+            target.cast().ok()
+        }
+    }
     pub fn image(&self, b: &ID2D1Bitmap, r: R, op: f32) {
         if self.dry.get() { return; }
         unsafe { self.rt.DrawBitmap(b, Some(&r.d2()), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
@@ -551,17 +579,6 @@ impl Gfx {
         }
     }
     pub fn unlayer(&self) { unsafe { self.rt.PopLayer() } }
-    /// 形状里的一团柔光，向外渐隐
-    pub fn glow(&self, r: &ID2D1Geometry, (x, y): (f32, f32), size: f32, c: C) {
-        if self.dry.get() { return; }
-        unsafe {
-            let s: Vec<_> = [(0.0, 1.0), (0.35, 0.62), (0.7, 0.2), (1.0, 0.0)].iter().map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: C { a: c.a * a, ..c } }).collect();
-            let p = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: x, Y: y }, gradientOriginOffset: Vector2::default(), radiusX: size, radiusY: size };
-            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateRadialGradientBrush(&p, None, &s)) {
-                self.rt.FillGeometry(r, &b, None);
-            }
-        }
-    }
     /// 环形进度，v 为 0..1，从正上方顺时针
     pub fn ring(&self, x: f32, y: f32, rad: f32, w: f32, v: f32, c: C) {
         if self.dry.get() { return; }

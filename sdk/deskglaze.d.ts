@@ -3,8 +3,46 @@ type DGPermission = 'net'|'run'|'window'|'media'|'layer'|'layout'|'ipc'|'bus'|'a
 type DGAction = {act:string;text:string};
 type DGItem = {text?:string; sub?:string; icon?:string; color?:string; act?:string; value?:string|number; open?:string; args?:string; [k:string]:unknown};
 type DGActivity = DGItem & {level?:'active'|'urgent'|'passive'; bare?:boolean; w?:number; draw?:string[]};
-type DGSnapshot = {version:1;provider:string;rev:number;focus:string;width:number;height:number;expanded:boolean;activities:(DGActivity & {id:string;canvas:boolean})[]};
-type DGFrame = {rev:number;bg?:string;radius?:number;draw?:string[];compact?:string[];header?:string[];buttons?:(DGRect & {act:string})[]};
+type DGSurfacePage = 'home'|'media'|'timer'|'watch'|'jobs'|'files'|'drop'|'devices'|'notifications'|'clipboard'|'audio'|'activity';
+type DGPage = {index:number;kind:DGSurfacePage;selected:boolean;active:boolean;id?:string;name?:string;icon?:string;panel?:boolean};
+type DGSlot = {
+  kind:DGSurfacePage;w:number;h:number;id?:string;text?:string;icon?:string;color?:string|null;value?:number|null;
+  canvas?:boolean;cover?:boolean;meter?:boolean;title?:string;lyric?:string|null;left?:number;total?:number;elapsed?:number;
+  progress?:number;state?:number;count?:number;camera?:boolean;
+};
+type DGChrome = {
+  context?:{preview:boolean;maximized:boolean;covered:boolean;app:string|null;passing:boolean};
+  overview?:{cpu:number;memory:number;files?:number;clipboard?:number;volume?:number|null;jobs?:number;media?:string|null;timer?:number;watch?:number};
+  motion?:1;header?:number;tone?:string;
+  chrome?:1;kept?:boolean;pages?:DGPage[];parts?:DGSlot[];dots?:DGSlot[];sensor?:{w:number;h:number};
+  alert?:{kind:'message'|'volume'|'power';level:number|null;sub:boolean;tip:boolean;h:number};
+};
+type DGTiming = {ms?:number;curve?:'linear'|'smooth'|'out'|'spring'};
+type DGTransition = {
+  open?:DGTiming;close?:DGTiming;resize?:DGTiming;page?:DGTiming;
+  split?:number;lift?:number;blend?:number;
+};
+type DGVisual = DGRect & {id?:string;radius?:number;follow?:boolean;unit?:number} & (
+  {source?:'canvas';draw:string[]} |
+  {source:'media.art'|'media.meter'|'media.words'|`notification.${0|1|2|3|4|5}`;draw?:string[]}
+);
+type DGPart = {draw?:string[];layers?:DGVisual[];cover?:DGRect;meter?:DGRect};
+type DGNavHit = DGRect & ({bind:'pages'|'panel'|'keep'|'prefs'|`page.${number}`;act?:never}|{act:string;bind?:never});
+type DGMenuEntry = {when?:DGSurfacePage|'publisher'|'system'|'any'} & (
+  {bind:'publisher'|'provider'|'sep';act?:never} |
+  {bind:'lead'|'leave'|'hush'|'pages'|'prefs'|'keep';text:string;act?:never} |
+  {act:string;text:string;bind?:never}
+);
+type DGChromeFrame = {
+  transition?:DGTransition;layers?:DGVisual[];opacity?:number;blend?:boolean;
+  nav?:string[];navHits?:DGNavHit[];labels?:string[];context?:DGMenuEntry[];
+  sensor?:string[];parts?:DGPart[];dots?:DGPart[];logos?:(DGRect & {index:number})[];
+  alert?:{draw?:string[];icon:DGRect;title:DGRect;sub?:DGRect};
+};
+type DGSurface = DGChrome & {page:DGSurfacePage;top:number;idle:string[];accent?:string;typography?:boolean;battery?:{level:number;charging:boolean};data?:Record<string,unknown>|null};
+type DGRegion = DGRect & ({act:string;bind?:never}|{bind:string;act?:never});
+type DGSnapshot = {version:1;surface?:DGSurface;provider:string;rev:number;focus:string;width:number;height:number;expanded:boolean;activities:(DGActivity & {id:string;canvas:boolean})[]};
+type DGFrame = DGChromeFrame & {rev:number;status?:string;bodyHeight?:number;body?:string[];controls?:DGRegion[];bg?:string;radius?:number;draw?:string[];compact?:string[];header?:string[];buttons?:(DGRect & {act:string})[]};
 type DGControl = DGItem & {tag?:string;type?:string;id?:string;children?:DGControl[];items?:unknown[];onClick?:(e:DGAction)=>void;draw?:string[]};
 type DGStats = Record<'cpu'|'mem'|'mem_used'|'mem_total'|'disk_free'|'battery',number|null>;
 type DGRect = {x:number;y:number;w:number;h:number};

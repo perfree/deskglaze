@@ -698,7 +698,8 @@ impl App {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / s, (self.screen.bottom - self.screen.top) as f32 / s);
         let side = |p: u8| if c.dock_on() && c.dock_pos == p && !c.autohide { self.dock.reserve(c) } else { 0.0 };
         let (l, r) = (side(1), side(2));
-        ((l + 8.0, c.bar_top() + 6.0), (sw - l - r - 16.0, sh - c.bar_top() - self.floor(true) - 12.0))
+        let top = c.bar_top() + side(3);
+        ((l + 8.0, top + 6.0), (sw - l - r - 16.0, sh - top - self.floor(true) - 12.0))
     }
     /// 设置窗口的大小：屏幕放不下就缩小
     fn prefs_size(&self, zoom: bool) -> (f32, f32) {
@@ -1397,14 +1398,14 @@ impl App {
             r.flip(t!("set.dock.show"), "dock");
             if !self.cfg.dock { if !self.cfg.has("start") { r.note(t!("set.dock.none")); } return; }
             r.head(t!("set.dock.size"));
-            r.pick(t!("set.place"), "dock_pos", &[t!("set.bottom"), t!("set.left.side"), t!("set.right.side")]);
+            r.pick(t!("set.place"), "dock_pos", &[t!("set.bottom"), t!("set.left.side"), t!("set.right.side"), t!("set.top")]);
             r.slide(t!("set.icon.size"), "icon", px);
             r.slide(t!("set.icon.gap"), "gap", px);
             r.slide(t!("set.dock.min"), "dock_w", |v| if v == 0.0 { t!("set.auto").into() } else { format!("{v:.0}%") });
             r.slide(t!("set.dock.extra"), "dock_h", px);
             r.slide(t!("set.dock.margin"), "margin", px);
             r.slide(t!("set.radius"), "radius", |v| pc(v * 2.0));
-            if self.cfg.dock_pos == 0 { r.pick(t!("set.align"), "align", &[t!("set.align.left"), t!("set.align.center"), t!("set.align.right")]); } else { r.pick(t!("set.align"), "align", &[t!("set.align.top"), t!("set.align.center"), t!("set.align.bottom")]); }
+            if matches!(self.cfg.dock_pos, 0 | 3) { r.pick(t!("set.align"), "align", &[t!("set.align.left"), t!("set.align.center"), t!("set.align.right")]); } else { r.pick(t!("set.align"), "align", &[t!("set.align.top"), t!("set.align.center"), t!("set.align.bottom")]); }
             return;
         }
         if r.sec == 1 {
@@ -2622,6 +2623,7 @@ impl App {
         r.y += 4.0;
         r.switch(t!("set.enable"), if x.desc.is_empty() { t!("set.plugins.nodesc") } else { &x.desc }, x.on, Act::Plug(x.id.clone()));
         r.end();
+        if x.needs_island_update() { r.note(t!("set.isle.upgrade")); }
         let tip = self.plug_tip(&crate::store::SHOP.lock().unwrap(), x);
         if let Some((t, act)) = &tip.up {
             r.row();
@@ -3332,6 +3334,7 @@ impl App {
     // ---------- 修改 ----------
 
     pub fn flip(&mut self, k: &str) {
+        if let Some(d) = self.prefs_mut().and_then(|p| p.guide.as_deref_mut()) { d.follow_live(k); }
         let old = self.cfg.clone();
         match k {
             "dnd" => { self.cfg.dnd ^= true; self.isle_dnd(); }

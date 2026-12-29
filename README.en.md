@@ -32,7 +32,7 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 
 1. On **Windows 11 or Windows 10 22H2**, download DeskGlaze from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). We recommend the `setup.exe` installer, which covers both x64 and ARM. Once it is installed, skip to step 3. For a portable copy, choose `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
 2. For the portable copy, **extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable.
-3. On first launch, the Dock appears above the Windows taskbar. Quick start lets you preview layouts and styles, explore the desktop and review your choices before applying them. Admin Helper and notification access are optional. Skipping or closing discards pending choices. Language changes and edits made in full Settings take effect immediately.
+3. On first launch, the Dock appears above the Windows taskbar. Quick start lets you preview layouts and styles and explore the desktop. **Start when I sign in** and **Allow control of administrator windows** are preselected under **Essentials** on first launch. You can turn either off before confirming on the last page. Skipping or closing discards pending choices. Language changes and edits made in full Settings take effect immediately.
 
 Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the left and right arrow keys to move between steps or press `Esc` to skip. Select **Resume** after visiting Settings or the plugin store. In Settings, a curved arrow beside a changed option restores its default value.
 
@@ -41,7 +41,7 @@ Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the le
 | Keep the Windows taskbar | Choose **Appearance → Layout → Windows taskbar** to place the Dock above it. If that preset is missing, turn off **Hide the Windows taskbar** under **System → General** |
 | Find a setting | Press `Ctrl+F` in Settings. Switch between English and Simplified Chinese under **System → General** |
 | Launch at login | Enable **Start when I sign in** under **System → General** |
-| Animate elevated windows like Task Manager | Select **Admin Helper** during setup and launch DeskGlaze from the finish page. You can also select **Start Admin Helper** under **System → Animations → Genie effect**, approve the Windows prompt and try again |
+| Animate elevated windows like Task Manager | Leave **Allow control of administrator windows** selected in Quick start or select **Start Admin Helper** under **System → Animations → Genie effect**. Approve the Windows prompt to install the helper. |
 | Quit and restore the taskbar | Right-click an empty part of the Dock or top bar and select **Quit and restore the taskbar** |
 | **Recover a missing taskbar** | Double-click `恢复系统任务栏.cmd` or run `.\deskglaze.exe --restore` in PowerShell from the program folder |
 
@@ -55,7 +55,7 @@ Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the le
 | Dock → Behavior | Adjust magnification, use the wheel to switch between an app’s windows, or hide the Dock when a window covers it, is maximized or goes full screen |
 | Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
 | Top bar → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
-| Plugins → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running, and you can still start timers from the right-click menu |
+| Plugins → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running |
 | System → General | Enable double-clicking empty desktop space to show or hide icons. Turning this off or quitting restores the original state. The watchdog restores it after a crash |
 | App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
 | Window switcher | Enable the experimental `Alt+Tab` preview cards and adjust their size, rows and columns. It’s off by default. You can keep the Windows switcher for full-screen apps |
@@ -89,6 +89,8 @@ These open Windows Terminal, Spotlight and Resource monitor respectively. `:apps
 ## Plugins
 
 DeskGlaze ships without plugins. Browse **Settings → Plugins → Plugin store** for weather, lyrics, to-do lists and Dynamic island. **After installation, enable each plugin on the Plugins page.** You can configure and update it there. Plugins that run scripts have your user permissions, so check that you trust the author.
+
+Install [Dynamic Island](https://github.com/perfree/deskglaze-island) or [Orbit](https://github.com/perfree/deskglaze-island-orbit) from the plugin store. Both leave a thin line when idle. Turn on **Always visible** in the plugin settings to keep the island visible. Each provider designs its compact view, tabs and context menu. Switching preserves other plugins’ activities, their order and your block list. Select “…” to reach activities that do not fit in the tab strip.
 
 - **Dynamic island** shows music, lyrics, timers and downloads. Enable **Show several activities at once** to see them side by side even when the island is collapsed.
 - **Desktop widgets** snap to one another as you drag. Hold `Alt` to skip snapping. Hold `Ctrl` and click multiple widgets, then right-click to align or space them evenly.

@@ -121,6 +121,16 @@ impl Drop for Wire { fn drop(&mut self) { self.feed.shut(false); } }
 /// 只有写了的部分才变
 #[derive(Debug, Default, PartialEq)]
 pub struct Out { pub revision: Option<u32>, pub patch:std::collections::BTreeMap<usize,El>, pub extra: Option<serde_json::Value>, pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
+impl Out {
+    pub fn only_island_frame(&self) -> bool {
+        let Some(extra) = self.extra.as_ref().and_then(|v| v.as_object()) else { return false };
+        self.patch.is_empty() && self.bar.is_none() && self.sub.is_none() && self.menu.is_none()
+            && self.ui.is_none() && self.isle.is_none() && self.ctl.is_none()
+            && extra.contains_key("frame") && extra.iter().all(|(k, v)| {
+                k == "frame" || matches!(k.as_str(), "dock" | "commands") && v.as_object().is_some_and(|m| m.is_empty())
+            })
+    }
+}
 #[derive(Debug, PartialEq)]
 pub enum What { Rpc(u32,serde_json::Value), Stats(String), Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 拨一下 Dock 图标：(编号, 往哪边拨多远, 哪块屏的) */ Poke(u32, Option<(f32, f32)>, String), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
@@ -519,6 +529,16 @@ impl Link {
 mod tests {
     use super::*;
     use crate::panel::Tag;
+    #[test]
+    fn isolate_only_provider_frames() {
+        let mut o = Out { extra: Some(serde_json::json!({"frame":{"rev":5},"commands":{},"dock":{}})), ..Default::default() };
+        assert!(o.only_island_frame());
+        o.isle = Some(None);
+        assert!(!o.only_island_frame());
+        o.isle = None;
+        o.extra.as_mut().unwrap()["commands"]["jump"] = "open".into();
+        assert!(!o.only_island_frame());
+    }
     fn out(s: &str) -> Out { match parse(s).unwrap().what { What::Out(o) => *o, x => panic!("{x:?}") } }
     /// 分栏摊平成文字写法的顺序，画布指令可以一条一个
     #[test]

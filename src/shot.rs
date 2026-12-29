@@ -234,10 +234,29 @@ pub fn run() {
                 for d in 0..40 { let p = at(d % 3); emit(Ev::Move(h, p.0, p.1)); pump(30); }
                 with(|a| { say(format!("点击后继续悬停: {:?}", a.pop.as_ref().map(|p| p.kind.id()))); a.close_pop(); });
             }
-            "isle" => {
+            // Sample only the island. Use with fake:1 and keep timing runs separate from GPU readback.
+            "isleframes" => {
+                let open = v == "1" || v == "reverse";
+                with(|a| if let Some(i) = &mut a.island { i.open = open; a.island_update(); });
+                for n in 0..40 {
+                    if v == "reverse" && matches!(n, 5 | 9 | 14) {
+                        with(|a| if let Some(i) = &mut a.island { i.open = !i.open; a.island_update(); });
+                    }
+                    pump(10);
+                    with(|a| if let Some(i) = &a.island {
+                        i.surf.save(&out.join(format!("motion-{v}-{n:02}-island.bmp")));
+                    });
+                }
+            }
+            "isle" | "ipage" => {
                 island::FRAMES.lock().unwrap().clear();
-                with(|a| if let Some(i) = &mut a.island { i.open = v == "1"; a.island_update(); });
-                pump(900);
+                if k == "ipage" {
+                    with(|a| a.isle_page(v.parse().unwrap_or(0)));
+                    pump(600);
+                } else {
+                    with(|a| if let Some(i) = &mut a.island { i.open = v == "1"; a.island_update(); });
+                    pump(900);
+                }
                 let mut f = std::mem::take(&mut *island::FRAMES.lock().unwrap());
                 f.sort_by(f32::total_cmp);
                 if let Some(m) = f.last() { say(format!("岛动画 {} 帧，每帧中位 {:.1} ms 最慢 {m:.1} ms", f.len(), f[f.len() / 2])); }
@@ -1052,6 +1071,32 @@ pub fn run() {
                 with(|a| if let Some(w) = &a.sub { if let Some(r) = w.find(&|a| matches!(a, popup::Act::AppsView(4))) { p = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } });
                 if let Some((h, x, y)) = p { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(300); } else { say("没有子菜单".into()); }
             }
+            // Exercise the provider's three stages without moving the user's pointer.
+            "islepeek" => {
+                let mut target = None;
+                with(|a| if let Some(i) = &a.island {
+                    target = Some((i.surf.hwnd.0 as isize, i.surf.w / 2, i.surf.x, i.surf.y));
+                });
+                let Some((h, x, left, top)) = target else { say("没有岛".into()); continue };
+                *CURSOR.lock().unwrap() = Some((left + x, top + 2));
+                emit(Ev::Move(h, x, 2));
+                pump(800);
+                save("peek");
+                with(|a| if let Some(i) = &a.island {
+                    say(format!("预览 {:?} open={}", i.size(), i.open));
+                    let x=i.surf.w/2;
+                    a.island_down(0, x, 2);
+                    a.island_up(0, x, 2);
+                });
+                pump(750);
+                save("panel");
+                with(|a| if let Some(i) = &a.island { say(format!("点击 {:?} open={}", i.size(), i.open)); });
+                *CURSOR.lock().unwrap() = Some((left, top+800));
+                with(|a| a.island_leave());
+                pump(950);
+                with(|a| if let Some(i) = &a.island { say(format!("移出 {:?} open={}", i.size(), i.open)); });
+                *CURSOR.lock().unwrap() = None;
+            }
             // 像真实鼠标一样悬停在灵动岛上
             "islehover" => {
                 let mut p = None;
@@ -1099,7 +1144,7 @@ pub fn run() {
                 let (v, how) = v.split_once('/').unwrap_or((v, ""));
                 let on = |f: &mut dyn FnMut(&mut app::App)| with(|a| { let to = (how == "2" && !a.rest.is_empty()).then_some(0); a.at_view(to, |a| f(a)) });
                 // Dock 内部的坐标 → 窗口里的位置
-                let flip = |a: &app::App, x: f32, y: f32| match a.cfg.dock_pos { 0 => (x, y), 1 => (a.dock.surf.w as f32 / a.scale - y, x), _ => (y, x) };
+                let flip = |a: &app::App, x: f32, y: f32| match a.cfg.dock_pos { 3 => (x, a.dock.surf.h as f32 / a.scale - y), 0 => (x, y), 1 => (a.dock.surf.w as f32 / a.scale - y, x), _ => (y, x) };
                 let list = || { let mut l: Vec<(String, gfx::R)> = vec![]; on(&mut |a| l = match v {
                     "dock" | "pins" => a.dock.items.iter().enumerate().filter(|i| i.1.k == if v == "pins" { dock::K::App } else { dock::K::Plug }).map(|(i, it)| { let p = flip(a, a.dock.center(i), a.dock.plate.y + a.dock.plate.h / 2.0); (it.name.clone(), gfx::R::new(p.0, p.1, 0.0, 0.0)) }).collect(),
                     "set" => { let mut l: Vec<_> = a.cfg.plugins.iter().filter_map(|id| Some((id.clone(), a.prefs.as_ref()?.find(&|x| matches!(x, popup::Act::PlugGrip(p) if p == id))?))).collect(); l.sort_by(|a, b| a.1.y.total_cmp(&b.1.y)); l }
@@ -1230,7 +1275,7 @@ pub fn run() {
                     p = Some((a.dock.surf.hwnd.0 as isize, (a.dock.center(i) * a.scale) as i32, ((a.dock.surf.h as f32 / a.scale - 24.0) * a.scale) as i32));
                 });
                 let Some((h, x, y)) = p else { say("Dock 上没有应用".into()); continue };
-                let hold = |ms: u64| for _ in 0..ms / 50 { emit(Ev::Over(h, x, y)); pump(50); };
+                let hold = |ms: u64| for _ in 0..ms / 50 { emit(Ev::Over(h, x, y, false)); pump(50); };
                 hold(250); emit(Ev::Out(h)); pump(700);
                 let left = icons();
                 hold(350); let early = icons();
@@ -1510,10 +1555,32 @@ pub fn run() {
                 pump(300);
                 let t = notify::now_filetime();
                 let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
+                if matches!(v,"app"|"banner") {
+                    let exe=std::env::var("DG_SHOT_NOTE_EXE").unwrap_or_else(|_|std::env::current_exe().unwrap().to_string_lossy().into_owned());
+                    let note=n(0xF0000001,"微信",&exe,"本地测试","这是一条模拟通知",0);
+                    if v=="app" {
+                        *notify::LIST.lock().unwrap()=vec![note,n(882,"微信","Tencent.WeChat","应用标识测试","这是一条模拟通知",1)];
+                        with(|a| {
+                            if let Some(i)=&mut a.island { i.open=true; }
+                            a.isle_do(island::Do::Page(island::A::Notes));
+                        });
+                    } else {
+                        notify::remember(&note);
+                        with(|a| { a.isle_note(&note); });
+                    }
+                    pump(950);
+                    continue;
+                }
+                if v=="flash" {
+                    let note=n(991,"DeskGlaze",&std::env::current_exe().unwrap().to_string_lossy(),"本地测试","通知图标和点击区域",0);
+                    with(|a| a.island_flash(island::Flash::Msg(0xEA8F,0x317EEA,note.title.clone(),note.body.clone(),Some(note.act()))));
+                    pump(650);
+                    continue;
+                }
                 *notify::LIST.lock().unwrap() = if v == "0" { vec![] } else { vec![
                     n(1, "示例聊天", "Chrome", "小明", "晚上一起吃饭吗？我订了七点的位置，地址稍后发你", 0),
                     n(4, "示例邮件", "", "本周周报", "各位好，附件是本周的工作进展，请在周五下班前补充各自负责的部分。如有问题随时联系，谢谢大家的配合与支持，辛苦了！下周一上午十点开会，会议室另行通知", 42),
-                    n(5, "旧程序", "", "下载完成", "", 130),
+                    n(5, "DeskGlaze", &std::env::current_exe().unwrap().to_string_lossy(), "下载完成", "", 130),
                     n(6, "示例日历", "", "一个特别特别特别特别特别特别特别特别特别特别特别特别长的标题", "第一行\n第二行\n第三行", 1500),
                     n(7, "太旧的", "", "不该出现", "", 9000),
                 ] };
@@ -1677,7 +1744,45 @@ pub fn run() {
             // 后台查中转站里的文件还在不在，走真实的消息
             "islegone" => { with(|a| { island::gone_for(a, true); }); pump(1500); with(|a| say(format!("不在的文件 {} 个，应为 1", island::gone_for(a, false)))); }
             // 岛的操作逐条核对
-            "isleaudit" => with(|a| { let b = island::audit(a); say(format!("岛的核对: {}", if b.is_empty() { "全部通过".into() } else { format!("没通过 {b:?}") })); }),
+            "isleaudit" => {
+                // Provider hit regions expire on revision changes. Let the plugin
+                // answer before comparing the actual positions of its controls.
+                let tabs = || {
+                    pump(650);
+                    // Live playback can invalidate the revision just before sampling.
+                    // Wait only for that reply, never retry a current frame with missing hits.
+                    for _ in 0..10 {
+                        let mut pending = false;
+                        with(|a| pending = a.plugins.isle().is_some_and(|p| !p.js.is_empty())
+                            && a.plugins.island_frame().is_none_or(|f| f.rev != a.plugins.island_rev));
+                        if !pending { break; }
+                        pump(10);
+                    }
+                    let mut buttons=vec![];
+                    with(|a| if let Some(i)=&a.island {
+                        for (q,d) in &i.hits {
+                            if matches!(d,island::Do::Page(_) | island::Do::Browse) {
+                                buttons.push((*d,q.x.round() as i32,q.y.round() as i32));
+                            }
+                        }
+                    });
+                    buttons
+                };
+                with(|a| {
+                    // The previous drag-out audit may have scheduled a delayed collapse.
+                    a.isle.keep = true;
+                    if let Some(i)=&mut a.island { i.open=true; }
+                    a.isle_do(island::Do::Page(island::A::Tools));
+                });
+                let before=tabs();
+                with(|a| a.island_flash(island::Flash::Msg(0xE716,0x57DE98,"示例".into(),String::new(),None)));
+                let after=tabs();
+                with(|a| {
+                    let mut b=island::audit(a);
+                    if before.is_empty() || before!=after {b.push(format!("按钮位置变化 {before:?} -> {after:?}"));}
+                    say(format!("岛的核对: {}", if b.is_empty() { "全部通过".into() } else { format!("没通过 {b:?}") }));
+                });
+            }
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
             "plug" => { with(|a| a.setting(popup::Act::Plug(v.into()))); pump(500); }
             // 灵动岛：点插件页里第几个按钮；右键菜单；现在有哪些活动
@@ -1693,7 +1798,6 @@ pub fn run() {
             "islemenu" => { with(|a| if let Some(m) = a.isle_now().0.first().and_then(|k| a.isle_menu(*k)) { a.toggle(popup::Kind::Menu(m), popup::At::Point(500.0, 60.0)); }); pump(400); }
             "isles" => with(|a| say(format!("岛 {v}: {:?} 面板={:?}", a.isle_now(), a.panel_id()))),
             "isleset" => { with(|a| { let (k, x) = v.split_once('=').unwrap_or((v, "")); let (id, k) = k.split_once('/').unwrap_or((k, "")); let old = a.cfg.clone(); a.cfg.put(id, k, x.into()); a.apply(&old); }); pump(2500); }
-            "ipage" => { with(|a| a.isle_page(v.parse().unwrap_or(0))); pump(600); }
             "vol" => { with(|a| a.island_flash(island::Flash::Volume(0.62, false))); pump(500); }
             // 滚轮调音量时的音量条：osd:62，osd:-1 是静音
             "osd" => {
@@ -1705,6 +1809,19 @@ pub fn run() {
             // 输入法没有图标时写名字：imename:搜狗拼音
             "imename" => { with(|a| { (a.st.ime, a.st.ime_pic, a.st.ime_name) = ("中".into(), String::new(), v.into()); a.draw_bar(); a.bar.surf.save(&out.join("imename-bar.bmp")); }); }
             "fake" => { media::fake(v == "1"); pump(700); }
+            "wordfixture" => { media::word_fixture(v); pump(500); }
+            "lyricstate" => with(|a| {
+                let state = media::get(|n| {
+                    let (lines, index) = n.lines();
+                    let visible = a.plugins.island_frame().map_or(0, |f| f.body.iter().filter(|op| {
+                        matches!(op, crate::canvas::Op::Text(_, _, _, text, _) if lines.iter().any(|(_, line)| !line.is_empty() && line == text))
+                    }).count());
+                    let layer = a.plugins.island_frame().is_some_and(|f| f.layers.iter().any(|l| l.source == plugin::Resource::Words));
+                    let word = n.word_progress().map(|(_, start, end, k)| (start, end, (100. * k).round() as u32));
+                    (n.app.clone(), n.lyrics_pending, lines.len(), index, visible, layer, word)
+                });
+                say(format!("歌词 (应用, 查询中, 行数, 当前行, 静态行, 高亮层, 字进度): {state:?}"));
+            }),
             "media" => { pump(1500); say(format!("正在播放: {:?}", media::get(|n| (n.name(), n.playing, n.position(), n.dur, n.cover.is_some(), n.lyric().0.map(String::from))))); }
             // 点设置窗口的某处（逻辑坐标）：tap:580,165
             "tap" => {

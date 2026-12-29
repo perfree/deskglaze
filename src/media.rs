@@ -34,9 +34,12 @@ pub struct Now {
     /// 换歌或封面更新时递增
     pub rev: u64,
     lyrics: Vec<(f64, String)>,
+    pub lyrics_pending: bool,
+    words: timed::Words,
     /// 封面主色；播放器是否允许拖进度；播放器的应用标识
     pub tone: u32,
     pub seek: bool,
+    pub controls: Option<[bool; 3]>,
     pub app: String,
     /// 网易云未注册系统会话时的本地来源（进程、歌曲编号、缓存封面）
     local: Option<(u32, String, Option<PathBuf>)>,
@@ -85,7 +88,7 @@ static PLUG_ON: AtomicBool = AtomicBool::new(false);
 static PREVIEW_ON: AtomicBool = AtomicBool::new(false);
 
 #[derive(PartialEq)]
-enum Msg { Session, Props, State, Poll, /** 歌词查到了：(歌, 歌词) */ Lyric(String, Vec<(f64, String)>), Seek(f64), Stop }
+enum Msg { Session, Props, State, Poll, /** 歌词查到了：(歌, 歌词) */ Lyric(String, timed::Sheet), Seek(f64), Stop }
 
 /// 按启用的插件决定歌词与联网需求；线程开关由插件和窗口预览共同决定
 pub fn want(on: bool, lyrics: bool, online: bool, ui: HWND) {
@@ -133,6 +136,23 @@ pub fn fake(playing: bool) {
     tell();
 }
 
+/// 隔离自检只用指定的播放器样本，不控制真实播放器。
+#[cfg(feature = "shot")]
+pub fn word_fixture(app: &str) {
+    let (app, id) = match app {
+        "ncm" => ("cloudmusic.exe", Some("316100")),
+        "qq" => ("Tencent.QQMusic", None),
+        "kugou" => ("KuGou.exe", None),
+        _ => return,
+    };
+    FAKE.store(true, Relaxed);
+    let (lines, words) = lyrics(app, "Artist", "Track", 180., id);
+    let pos = lines.iter().zip(words.iter()).find(|(l,w)| l.0 > 10. && w.len() > 1).map_or(1., |(l,_)| l.0);
+    *NOW.lock().unwrap() = Some(Now { title:"Track".into(), artist:"Artist".into(), playing:true, app:app.into(),
+        at:Some(Instant::now()), pos, dur:300., lyrics:lines, words, ..Default::default() });
+    tell();
+}
+
 pub fn get<R>(f: impl FnOnce(&Now) -> R) -> Option<R> { NOW.lock().unwrap().as_ref().map(f) }
 /// 当前正在监听的媒体会话（可能是同应用里带封面的插件会话，而非系统默认会话）
 pub fn session() -> Option<Session> { ACTIVE.lock().unwrap().clone() }
@@ -149,13 +169,21 @@ impl Now {
         let p = self.pos + if self.playing { self.at.map(|a| a.elapsed().as_secs_f64()).unwrap_or(0.0) } else { 0.0 };
         if self.dur > 0.0 { p.clamp(0.0, self.dur) } else { p.max(0.0) }
     }
+    pub fn word_progress(&self) -> Option<(&str, usize, usize, f32)> {
+        let pos = self.position();
+        let (lines, i) = self.lines_at(pos);
+        let i = i?;
+        let (start, end, ratio) = timed::progress(self.words.get(i)?, pos)?;
+        Some((&lines[i].1, start, end, ratio))
+    }
     pub fn name(&self) -> String { if self.artist.is_empty() { self.title.clone() } else { format!("{} - {}", self.title, self.artist) } }
     /// 全部歌词和正在唱的是第几句
     pub fn lines(&self) -> (&[(f64, String)], Option<usize>) { self.lines_at(self.position()) }
-    pub fn lines_at(&self, p: f64) -> (&[(f64, String)], Option<usize>) { (&self.lyrics, self.lyrics.partition_point(|l| l.0 <= p + 0.15).checked_sub(1)) }
+    fn lyric_time(&self, p: f64) -> f64 { if self.words.is_empty() { p + 0.15 } else { p } }
+    pub fn lines_at(&self, p: f64) -> (&[(f64, String)], Option<usize>) { (&self.lyrics, self.lyrics.partition_point(|l| l.0 <= self.lyric_time(p)).checked_sub(1)) }
     /// (当前这句歌词, 距离下一句的秒数)
     pub fn lyric(&self) -> (Option<&str>, Option<f64>) {
-        let p = self.position() + 0.15;
+        let p = self.lyric_time(self.position());
         let i = self.lyrics.partition_point(|l| l.0 <= p);
         (i.checked_sub(1).map(|i| self.lyrics[i].1.as_str()).filter(|s| !s.is_empty()), self.lyrics.get(i).map(|l| l.0 - p))
     }
@@ -193,19 +221,34 @@ fn has_cover(s: &Session) -> bool {
         .is_some_and(|n| n > 0)
 }
 
-/// 从已刷新的快照里选当前监听会话：同应用（系统当前会话所属应用）内按有封面、正在播放优先；
-/// 返回会话在 LIST 快照中的下标作为身份，同一下标视为同一会话
-fn pick_from_list(m: &Manager) -> Option<(usize, Session)> {
-    let cur_app = m.GetCurrentSession().ok().and_then(|s| s.SourceAppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default();
-    let list = LIST.lock().unwrap();
-    let mut best: Option<(usize, Session)> = None;
-    let mut best_sc = (0u8, 0u8);
-    for (i, e) in list.iter().enumerate() {
-        if !cur_app.is_empty() && !e.app.eq_ignore_ascii_case(&cur_app) && !crate::island::same_app(&e.app, &cur_app, &cur_app) { continue; }
-        let sc = (if e.cover { 2 } else { 0 }, if e.playing { 1 } else { 0 });
-        if best.is_none() || sc > best_sc { best = Some((i, e.s.clone())); best_sc = sc; }
+mod players;
+mod soda;
+pub(crate) mod timed;
+mod sources;
+
+pub(crate) fn roaming() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::*;
+    // 体验版有自己的 APPDATA，播放器仍写入当前用户的漫游目录。
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, None).ok()?;
+        let path = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+        path.map(PathBuf::from)
     }
-    best
+}
+pub use players::player_id;
+
+fn priority(playing: bool, current: bool, cover: bool, skip: bool) -> (bool, bool, bool, bool) {
+    (playing, current, cover, skip)
+}
+
+/// 正在播放优先，同状态下优先系统当前应用。保留快照下标作为会话身份。
+fn pick_from_list(m: &Manager) -> Option<(usize, Session)> {
+    let current = m.GetCurrentSession().ok().and_then(|s| s.SourceAppUserModelId().ok()).map(|s| player_id(&s.to_string())).unwrap_or_default();
+    let list = LIST.lock().unwrap();
+    list.iter().enumerate().max_by_key(|(i,e)| {
+        (priority(e.playing, !current.is_empty() && player_id(&e.app) == current, e.cover, e.skip), std::cmp::Reverse(*i))
+    }).map(|(i,e)| (i, e.s.clone()))
 }
 
 fn entry_matches(e: &Entry, exe: &str, aumid: &str) -> bool {
@@ -213,7 +256,7 @@ fn entry_matches(e: &Entry, exe: &str, aumid: &str) -> bool {
 }
 
 fn best_entry<'a>(list: &'a [Entry], exe: &str, aumid: &str) -> Option<&'a Entry> {
-    list.iter().filter(|e| entry_matches(e, exe, aumid)).max_by_key(|e| (if e.cover { 4 } else { 0 }) + (if e.playing { 2 } else { 0 }) + (if e.skip { 1 } else { 0 }))
+    list.iter().filter(|e| entry_matches(e, exe, aumid)).max_by_key(|e| priority(e.playing, true, e.cover, e.skip))
 }
 
 /// 预览窗口所属应用是否有 SMTC 会话；有则返回其播放状态（不要求它是系统当前会话）
@@ -224,15 +267,25 @@ pub fn for_win(exe: &str, aumid: &str) -> Option<bool> {
 /// 把命令发给这个窗口匹配到的最佳会话；该会话拒绝或不支持时，仅当系统当前会话也属于这个应用才退回全局媒体键
 pub fn win_cmd(exe: &str, aumid: &str, c: u8) {
     let s = best_entry(&LIST.lock().unwrap(), exe, aumid).map(|e| e.s.clone());
-    let ok = match s {
-        Some(s) => match c {
-            0 => s.TrySkipPreviousAsync(),
-            1 => s.TryTogglePlayPauseAsync(),
-            _ => s.TrySkipNextAsync(),
-        }.and_then(|o| o.join()).unwrap_or(false),
-        None => false,
-    };
+    let ok = s.is_some_and(|s| command(&s, c));
     if !ok && crate::sys::current_media_for(exe, aumid) { crate::sys::media_key(c); }
+}
+
+pub fn command(s: &Session, c: u8) -> bool {
+    match c {
+        0 => s.TrySkipPreviousAsync(),
+        1 => {
+            let info = s.GetPlaybackInfo().ok();
+            let controls = info.as_ref().and_then(|i| i.Controls().ok());
+            let playing = info.and_then(|i| i.PlaybackStatus().ok()) == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+            match controls {
+                Some(c) if playing && c.IsPauseEnabled().unwrap_or(false) => s.TryPauseAsync(),
+                Some(c) if !playing && c.IsPlayEnabled().unwrap_or(false) => s.TryPlayAsync(),
+                _ => s.TryTogglePlayPauseAsync(),
+            }
+        }
+        _ => s.TrySkipNextAsync(),
+    }.and_then(|o| o.join()).unwrap_or(false)
 }
 
 fn list_sig(v: &[Entry]) -> Vec<(String, bool, bool, bool)> { v.iter().map(|e| (e.app.clone(), e.playing, e.cover, e.skip)).collect() }
@@ -283,7 +336,8 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
     'work: loop {
         // 播放器常一次触发好几个事件，合并处理
         std::thread::sleep(Duration::from_millis(40));
-        let (mut props, mut state, mut again, mut stop, mut found) = (false, false, false, false, None);
+        let (mut props, mut state, mut again, mut stop) = (false, false, false, false);
+        let mut results = Vec::new();
         let mut poll = false;
         for n in std::iter::once(msg).chain(rx.try_iter()) {
             match n {
@@ -292,7 +346,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
                 Msg::Props => props = true,
                 Msg::State => state = true,
                 Msg::Poll => poll = true,
-                Msg::Lyric(k, v) => found = Some((k, v)),
+                Msg::Lyric(k, v) => results.push((k, v)),
                 Msg::Seek(k) => if let Some(w) = &watch { let d = get(|n| n.dur).unwrap_or(0.0); let _ = w.s.TryChangePlaybackPositionAsync((k * d * 1e7) as i64).and_then(|o| o.join()); },
             }
         }
@@ -324,7 +378,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
         }
         if GEN.load(Relaxed) != gen { break; }
         // 看得见的状态：很多播放器每秒上报一次进度，进度本来就按时间推算，没有别的变化就不必叫界面重画
-        let face = || NOW.lock().unwrap().as_ref().map(|n| (n.title.clone(), n.artist.clone(), n.playing, (n.seek, n.video), n.app.clone(), n.dur, n.rev, n.position()));
+        let face = || NOW.lock().unwrap().as_ref().map(|n| (n.title.clone(), n.artist.clone(), n.playing, (n.seek, n.video, n.controls), n.app.clone(), n.dur, n.rev, n.position()));
         let was = face();
         // 系统已有播放中的会话时不抢占。仅预览窗口需要媒体信息时也不读本地日志。
         let probe = installed && PLUG_ON.load(Relaxed) && !LIST.lock().unwrap().iter().any(|e| e.playing || crate::ncm::is(&e.app));
@@ -339,12 +393,22 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
             update(watch.as_ref().map(|w| &w.s), props, &mut song, &mut blank, &tx, gen).map(|d| Instant::now() + d)
         } else { None };
         let now = face();
+        // 切歌时多个查询可能在同一批次完成。不要让上一首的结果挤掉当前这首。
+        let found = results.into_iter().rev().find(|(k, _)| *k == song);
         let same = !props && !again && found.is_none() && match (&was, &now) {
             (Some(a), Some(b)) => (&a.0, &a.1, a.2, a.3, &a.4, a.5, a.6) == (&b.0, &b.1, b.2, b.3, &b.4, b.5, b.6) && (a.7 - b.7).abs() < 0.5,
             (None, None) => true,
             _ => false,
         };
-        { let _g = GEN_LOCK.lock().unwrap(); if GEN.load(Relaxed) == gen { if let (Some((k, v)), Some(n)) = (found, NOW.lock().unwrap().as_mut()) { if k == song { n.lyrics = v; } } } }
+        if let Some((_, v)) = found {
+            let _g = GEN_LOCK.lock().unwrap();
+            if GEN.load(Relaxed) == gen {
+                if let Some(n) = NOW.lock().unwrap().as_mut() {
+                    (n.lyrics, n.words) = v;
+                    n.lyrics_pending = false;
+                }
+            }
+        }
         if !same || lchg { tell(); }
         msg = loop {
             // 网易云拖动进度时系统不会有任何通知，播放期间每秒看一眼它的日志有没有新记录
@@ -366,10 +430,14 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
     let _ = m.RemoveSessionsChanged(token_sessions);
 }
 
-fn start_lyrics(n: &Now, key: &str, tx: &Sender<Msg>) {
-    if n.title.is_empty() || !LYRICS.load(Relaxed) { return; }
+fn start_lyrics(n: &Now, key: &str, tx: &Sender<Msg>) -> bool {
+    if n.title.is_empty() || !LYRICS.load(Relaxed) { return false; }
     let (p, a, t, d, k, tx) = (n.app.clone(), n.artist.clone(), n.title.clone(), n.dur, key.to_owned(), tx.clone());
-    let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || { let v = lyrics(&p, &a, &t, d); if !v.is_empty() { let _ = tx.send(Msg::Lyric(k, v)); } });
+    let ncm_id = n.local.as_ref().map(|local| local.1.clone());
+    std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(move || {
+        let v = lyrics(&p, &a, &t, d, ncm_id.as_deref());
+        let _ = tx.send(Msg::Lyric(k, v));
+    }).is_ok()
 }
 
 fn update_local(local: crate::ncm::Local, song: &mut String, tx: &Sender<Msg>, gen: u64) {
@@ -392,7 +460,7 @@ fn update_local(local: crate::ncm::Local, song: &mut String, tx: &Sender<Msg>, g
         let mut n = Now { app: "cloudmusic.exe".into(), title, artist, playing, dur: s.dur, pos: s.pos, at: Some(Instant::now()), local: Some(source), ..Default::default() };
         if let Some(old) = now.as_ref() {
             n.rev = old.rev;
-            if !fresh { n.lyrics = old.lyrics.clone(); }
+            if !fresh { n.lyrics = old.lyrics.clone(); n.words = old.words.clone(); n.lyrics_pending = old.lyrics_pending; }
         }
         n
     };
@@ -400,12 +468,12 @@ fn update_local(local: crate::ncm::Local, song: &mut String, tx: &Sender<Msg>, g
     n.tone = n.cover.as_ref().map(|c| crate::wall::tone(&c.1)).unwrap_or(0);
     n.rev += 1;
     *song = key;
+    if fresh { n.lyrics_pending = start_lyrics(&n, song, tx); }
     {
         let _g = GEN_LOCK.lock().unwrap();
         if GEN.load(Relaxed) != gen { return; }
         *NOW.lock().unwrap() = Some(n);
     }
-    if fresh { get(|n| start_lyrics(n, song, tx)); }
 }
 
 /// 返回还要等多久再来看一次标题
@@ -419,10 +487,17 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Optio
     if n.app != app || n.local.is_some() { n = Now { rev: n.rev + 1, app, ..Default::default() }; }
     // 按上一次的状态推算到此刻的进度：播放器没有新的上报时接着用它
     let (here, mut moved) = (n.position(), false);
+    let was_playing = n.playing;
     let info = s.GetPlaybackInfo();
     n.playing = info.as_ref().ok().and_then(|i| i.PlaybackStatus().ok()) == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
     n.video = info.as_ref().ok().and_then(|i| i.PlaybackType().ok()).and_then(|t| t.Value().ok()) == Some(windows::Media::MediaPlaybackType::Video);
-    n.seek = info.and_then(|i| i.Controls()).and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false);
+    let controls = info.and_then(|i| i.Controls()).ok();
+    n.controls = controls.as_ref().map(|c| [
+        c.IsPreviousEnabled().unwrap_or(false),
+        c.IsPlayPauseToggleEnabled().unwrap_or(false) || if n.playing { c.IsPauseEnabled() } else { c.IsPlayEnabled() }.unwrap_or(false),
+        c.IsNextEnabled().unwrap_or(false),
+    ]);
+    n.seek = controls.is_some_and(|c| c.IsPlaybackPositionEnabled().unwrap_or(false));
     if let Ok(t) = s.GetTimelineProperties() {
         let sec = |d: windows::core::Result<windows::Foundation::TimeSpan>| d.map(|d| d.Duration as f64 / 1e7).unwrap_or(0.0);
         n.dur = sec(t.EndTime());
@@ -434,20 +509,28 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Optio
             // 播放器上报位置的时刻可能早于现在，补上差值
             let late = (now_filetime() - raw.1) as f64 / 1e7;
             if n.playing && (0.0..3600.0).contains(&late) { n.pos += late; }
+            if n.playing && was_playing && player_id(&n.app) == "applemusic" {
+                n.pos = players::smooth_seconds(here, n.pos, raw.0);
+            }
         } else {
             // 只是暂停、继续或换了歌名：上报的位置还是旧的，照它算会把暂停的那段时间也加进去
             n.pos = here;
         }
-        n.at = Some(Instant::now());
+    } else {
+        // 部分播放器不提供时间轴，暂停时也要停住根据播放状态推算的进度。
+        n.pos = here;
     }
+    n.at = Some(Instant::now());
     if props {
         if let Some(p) = s.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok()) {
-            n.title = p.Title().unwrap_or_default().to_string();
-            n.artist = p.Artist().unwrap_or_default().to_string();
+            n.title = p.Title().unwrap_or_default().to_string().trim().to_owned();
+            let mut artist = p.Artist().unwrap_or_default().to_string();
+            if artist.trim().is_empty() { artist = p.AlbumArtist().unwrap_or_default().to_string(); }
+            n.artist = players::artist(&n.app, &artist, &p.AlbumTitle().unwrap_or_default().to_string()).to_owned();
             if !n.title.is_empty() { n.plain = false; }
-            let key = format!("{}\n{}", n.artist, n.title);
+            let key = format!("{}\n{}\n{}", n.app, n.artist, n.title);
             let fresh = key != *song;
-            if fresh { n.lyrics.clear(); }
+            if fresh { n.lyrics.clear(); n.words = Default::default(); }
             // 换歌了而播放器还没报新歌的位置（网易云从来不报）：从头算
             if fresh && !song.is_empty() {
                 n.old = (here > 3.0).then(|| (here, Instant::now()));
@@ -478,7 +561,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Optio
             }
             if fresh {
                 *song = key;
-                start_lyrics(&n, song, tx);
+                n.lyrics_pending = start_lyrics(&n, song, tx);
             }
         }
     }
@@ -486,6 +569,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, blank: &mut Optio
     if crate::ncm::is(&n.app) {
         if let Some(s) = crate::ncm::now(&n.title) { (n.dur, n.pos, n.at) = (s.dur, s.pos, Some(Instant::now())); }
     }
+    n.seek &= n.dur > 0.;
     // 直播一类的应用只报「正在播放」，不报标题：拿应用名和图标顶上。放在查歌词之后，应用名不会拿去搜
     let mut wait = None;
     if n.title.is_empty() {
@@ -539,9 +623,11 @@ fn dir() -> PathBuf { crate::config::dir().join("lyrics") }
 fn kept() -> PathBuf { crate::config::dir().join("lyrics-cache") }
 /// 一首几 KB，够放几千首
 const KEPT: u64 = 8 << 20;
-/// 先找主人放的，再找以前下载的
-fn local(own: &std::path::Path, kept: &std::path::Path, file: &str) -> Option<String> {
-    std::fs::read_to_string(own.join(file)).ok().or_else(|| { let f = kept.join(file); let s = std::fs::read_to_string(&f).ok()?; crate::store::touch(&f); Some(s) })
+fn cached(kept: &std::path::Path, file: &str) -> Option<String> {
+    let f = kept.join(file);
+    let s = std::fs::read_to_string(&f).ok()?;
+    crate::store::touch(&f);
+    Some(s)
 }
 
 fn text(url: &str) -> Option<String> { crate::net::text(url, 4 << 20, 8, &[("Referer", "https://y.qq.com/")]) }
@@ -570,41 +656,6 @@ fn from_qq(artist: &str, title: &str, dur: f64) -> Option<String> {
     let l = json_str(&text(&format!("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1", enc(&mid)))?, "lyric")?;
     let l = crate::qrc::unxml(&l);
     (parse_lrc(&l).len() > 2).then_some(l)
-}
-
-/// 网易云按歌曲编号取，不会拿错版本
-fn from_ncm(id: &str) -> Option<String> {
-    let l = json_str(&text(&format!("https://music.163.com/api/song/lyric?id={}&lv=1&tv=-1", enc(id)))?, "lyric")?;
-    (parse_lrc(&l).len() > 2).then_some(l)
-}
-/// 播放器自己的歌词。刚切歌时它们还没准备好（QQ 音乐还没存下歌词，网易云的日志还没写到），等一会儿再看
-fn native(app: &str, artist: &str, title: &str, dur: f64) -> Option<Vec<(f64, String)>> {
-    let me = format!("{artist}\n{title}");
-    // 已经换成别的歌了就不必再等
-    let mine = || get(|n| format!("{}\n{}", n.artist, n.title) == me);
-    if app.to_lowercase().contains("qqmusic") {
-        let d = crate::qrc::dir()?;
-        for i in 0..8 {
-            if i > 0 { std::thread::sleep(Duration::from_millis(600)); }
-            if mine() == Some(false) { return None; }
-            // 刚切歌时时长可能还是上一首的，每次都取最新的
-            if let Some(v) = crate::qrc::local(&d, artist, title, get(|n| n.dur).filter(|_| mine() == Some(true)).unwrap_or(dur)) { return Some(v); }
-        }
-    } else if crate::ncm::is(app) {
-        for i in 0..8 {
-            if i > 0 { std::thread::sleep(Duration::from_millis(600)); }
-            if mine() == Some(false) { return None; }
-            let Some(s) = crate::ncm::now(title) else { continue };
-            let f = dir().join(format!("ncm-{}.lrc", s.id));
-            if let Ok(l) = std::fs::read_to_string(&f) { return Some(parse_lrc(&l)); }
-            if !ONLINE.load(Relaxed) { return None; }
-            let l = from_ncm(&s.id)?;
-            let _ = std::fs::create_dir_all(dir());
-            let _ = std::fs::write(f, &l);
-            return Some(parse_lrc(&l));
-        }
-    }
-    None
 }
 
 /// 酷狗的公开歌词：同一首歌的各个版本都带时长，挑时长对得上的
@@ -646,12 +697,23 @@ fn tidy(mut v: Vec<(f64, String)>, title: &str) -> Vec<(f64, String)> {
     v
 }
 
-fn lyrics(app: &str, artist: &str, title: &str, dur: f64) -> Vec<(f64, String)> { tidy(find(app, artist, title, dur), title) }
-fn find(app: &str, artist: &str, title: &str, dur: f64) -> Vec<(f64, String)> {
-    if let Some(v) = native(app, artist, title, dur) { return v; }
-    let name: String = format!("{artist} - {title}").chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).take(120).collect();
-    let f = format!("{name}.lrc");
-    if let Some(s) = local(&dir(), &kept(), &f) { return parse_lrc(&s); }
+fn lyrics(app: &str, artist: &str, title: &str, dur: f64, ncm_id: Option<&str>) -> timed::Sheet {
+    let player = player_id(app);
+    if let Some(sheet) = sources::local(&dir(), &player, artist, title) { return sheet; }
+    if player == "sodamusic" {
+        if let Some(sheet) = soda::lookup(artist, title, dur) { return sheet; }
+    }
+    if let Some(sheet) = sources::native(&player, artist, title, dur, ncm_id) {
+        if !sheet.1.is_empty() { return sheet; }
+        return (tidy(sheet.0, title), Default::default());
+    }
+    let lines = players::own_lrc(&dir(), artist, title).unwrap_or_else(|| fallback(artist, title, dur));
+    (tidy(lines, title), Default::default())
+}
+
+fn fallback(artist: &str, title: &str, dur: f64) -> Vec<(f64, String)> {
+    let f = players::lrc_name(&format!("{artist} - {title}"));
+    if let Some(s) = cached(&kept(), &f) { return parse_lrc(&s); }
     if !ONLINE.load(Relaxed) || artist.is_empty() { return vec![]; }
     // 参数全部百分号编码，歌名里的引号等字符不会改变 URL 结构
     let l = from_qq(artist, title, dur).or_else(|| from_kugou(artist, title, dur)).or_else(|| json_str(&text(&format!("https://lrclib.net/api/get?artist_name={}&track_name={}", enc(artist), enc(title)))?, "syncedLyrics"));
@@ -685,15 +747,21 @@ pub fn json_str(s: &str, key: &str) -> Option<String> {
 
 pub fn parse_lrc(s: &str) -> Vec<(f64, String)> {
     let mut v = vec![];
-    for l in s.lines() {
+    let mut offset = 0.;
+    for l in s.trim_start_matches('\u{feff}').lines() {
         let (mut r, mut at) = (l.trim(), vec![]);
+        if let Some(ms) = r.strip_prefix("[offset:").and_then(|x| x.strip_suffix(']')).and_then(|x| x.trim().parse::<i32>().ok()) {
+            offset = ms as f64 / 1000.;
+            continue;
+        }
         while let Some((t, rest)) = r.strip_prefix('[').and_then(|x| x.split_once(']')) {
             let Some(x) = t.split_once(':').and_then(|(m, s)| Some(m.parse::<u32>().ok()? as f64 * 60.0 + s.replace(':', ".").parse::<f64>().ok()?)) else { break };
-            at.push(x);
+            if x.is_finite() { at.push(x); }
             r = rest.trim();
         }
         for t in at { v.push((t, r.to_string())); }
     }
+    for (t, _) in &mut v { *t -= offset; }
     v.sort_by(|a, b| a.0.total_cmp(&b.0));
     v
 }
@@ -702,15 +770,23 @@ pub fn parse_lrc(s: &str) -> Vec<(f64, String)> {
 mod tests {
     use super::*;
     #[test]
+    fn playing_beats_stale_current_and_cover() {
+        assert!(priority(true, false, false, false) > priority(false, true, true, true));
+        assert!(priority(true, true, false, false) > priority(true, false, true, true));
+        assert!(priority(false, true, false, false) > priority(false, false, true, true));
+    }
+    #[test]
     fn own_lyrics_first() {
         let d = std::env::temp_dir().join(format!("deskglaze-lrc-{}", std::process::id()));
         let (own, kept) = (d.join("lyrics"), d.join("lyrics-cache"));
         for p in [&own, &kept] { std::fs::create_dir_all(p).unwrap(); }
-        assert!(local(&own, &kept, "a.lrc").is_none());
-        std::fs::write(kept.join("a.lrc"), "下载的").unwrap();
-        assert_eq!(local(&own, &kept, "a.lrc").as_deref(), Some("下载的"));
-        std::fs::write(own.join("a.lrc"), "自己的").unwrap();
-        assert_eq!(local(&own, &kept, "a.lrc").as_deref(), Some("自己的"));
+        assert!(players::own_lrc(&own, "A", "B").is_none());
+        std::fs::write(kept.join("A - B.lrc"), "缓存").unwrap();
+        assert_eq!(cached(&kept, "A - B.lrc").as_deref(), Some("缓存"));
+        std::fs::write(own.join("B - A.lrc"), "\u{feff}[00:02.00]test-2\n[offset:+500]").unwrap();
+        assert_eq!(players::own_lrc(&own, "A", "B").unwrap()[0].0, 1.5);
+        std::fs::write(own.join("A - B.lrc"), "[00:01.00]test-1").unwrap();
+        assert_eq!(players::own_lrc(&own, "A", "B").unwrap()[0].0, 1.);
         std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
@@ -780,7 +856,7 @@ mod tests {
         println!("酷狗 {:?}", n(from_kugou("王小乱", "一生有你 (DJ小鱼儿版)", 243.85)));
         println!("酷狗（时长对不上） {:?}", n(from_kugou("王小乱", "一生有你 (DJ小鱼儿版)", 300.0)));
         println!("QQ {:?}", n(from_qq("王小乱", "一生有你 (DJ小鱼儿版)", 243.85)));
-        println!("网易云 {:?}", n(from_ncm("316100")));
+        println!("网易云时间行数 {:?}", sources::fetch_ncm("316100").map(|v| v.0.len()));
     }
     #[test]
     fn kugou() {

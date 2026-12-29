@@ -74,6 +74,9 @@ impl Entry {
     /// 对不上的先比版本号；比不出来时，主人改过的不算，不催着盖掉改动，其余的当作旧版
     pub fn newer(&self, mine: &str) -> bool {
         let v = crate::update::ver;
+        // A compatibility feed may temporarily expose only a pre-versioned
+        // manifest. Never offer that as an update to a versioned installation.
+        if self.version.is_empty() && v(mine).is_some() && self.have == Have::Edited { return false; }
         !self.too_new() && match self.have { Have::Differs => true, Have::Edited => match (v(&self.version), v(mine)) { (Some(a), Some(b)) if a != b => a > b, _ => !self.touched }, _ => false }
     }
     /// 源代码在哪个仓库
@@ -644,6 +647,12 @@ mod tests {
         (e.have, e.touched) = (Have::Edited, true);
         assert!(e.newer("1.1.0") && !e.newer("1.2.0") && !e.newer(""));
         e.have = Have::Differs;
+        let mut legacy = e.clone();
+        legacy.version.clear();
+        legacy.have = Have::Edited;
+        legacy.touched = false;
+        assert!(!legacy.newer("1.1.0"));
+        assert!(legacy.newer(""));
         e.old = true;
         assert!(!e.newer("1.0.0"));
         assert_eq!(e.page(), format!("https://github.com/{REPO}/tree/main/plugins/ab"));

@@ -15,15 +15,16 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::TextServices::{CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE, TF_PROFILETYPE_INPUTPROCESSOR};
+use windows::Win32::UI::TextServices::{ITfLangBarItemMgr, ITfLangBarItemButton, CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE, TF_PROFILETYPE_INPUTPROCESSOR};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const THEME: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 const DEVICE_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
 
-fn reg_dw(k: PCWSTR, v: PCWSTR) -> Option<u32> {
+fn reg_dw(k: PCWSTR, v: PCWSTR) -> Option<u32> { reg_dword(HKEY_CURRENT_USER, k, v) }
+fn reg_dword(root: HKEY, k: PCWSTR, v: PCWSTR) -> Option<u32> {
     let (mut x, mut n) = (0u32, 4u32);
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, k, v, RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut n)) }.is_ok().then_some(x)
+    unsafe { RegGetValueW(root, k, v, RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut n)) }.is_ok().then_some(x)
 }
 /// Windows「设置 → 辅助功能 → 文本大小」，1 是没改过
 pub fn text_scale() -> f32 { reg_dw(w!("Software\\Microsoft\\Accessibility"), w!("TextScaleFactor")).unwrap_or(100).clamp(100, 225) as f32 / 100.0 }
@@ -471,10 +472,15 @@ pub fn media_key(c: u8) {
     unsafe { SendInput(&[mk(false), mk(true)], size_of::<INPUT>() as i32); }
 }
 pub fn media_cmd(c: u8) {
-    // 部分播放器不响应 SMTC 的 Skip 接口，但系统媒体键（与键盘媒体键同通道）能正常切歌
-    if c != 1 { media_key(c); return; }
-    let Some(s) = crate::media::session().or_else(session) else { return };
-    let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.join());
+    let Some(s) = crate::media::session().or_else(session) else {
+        if c != 1 { media_key(c); }
+        return;
+    };
+    // 灵动岛选择的播放会话可能不是系统默认会话。仅同一应用可回退到全局媒体键。
+    if !crate::media::command(&s, c) {
+        let app = s.SourceAppUserModelId().unwrap_or_default().to_string();
+        if !app.is_empty() && current_media_for(&app, &app) { media_key(c); }
+    }
 }
 
 // ---------- 输入法 ----------
@@ -482,6 +488,75 @@ pub fn media_cmd(c: u8) {
 /// 正在用的输入法：语言、输入法、它的哪一种方案。键盘布局和老式（IMM）输入法没有后两项，用 hkl 区分
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Tip { pub lang: u16, clsid: GUID, profile: GUID, hkl: u32 }
+
+fn active_tip() -> Option<Tip> {
+    unsafe {
+        let m: ITfInputProcessorProfileMgr = CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut p = TF_INPUTPROCESSORPROFILE::default();
+        m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p).ok()?;
+        let tip = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
+        Some(Tip { lang: p.langid, clsid: if tip { p.clsid } else { GUID::zeroed() }, profile: if tip { p.guidProfile } else { GUID::zeroed() }, hkl: if tip { 0 } else { p.hkl.0 as usize as u32 } })
+    }
+}
+
+fn ime_button(items: &ITfLangBarItemMgr, tip: Tip) -> Option<ITfLangBarItemButton> {
+    use windows::Win32::UI::TextServices::{GUID_LBI_INPUTMODE, TF_LANGBARITEMINFO, TF_LBI_STYLE_BTN_BUTTON};
+    unsafe {
+        let item = items.GetItem(&GUID_LBI_INPUTMODE).ok()?;
+        let mut info = TF_LANGBARITEMINFO::default();
+        item.GetInfo(&mut info).ok()?;
+        if info.clsidService != tip.clsid || info.dwStyle & TF_LBI_STYLE_BTN_BUTTON == 0 { return None; }
+        item.cast().ok()
+    }
+}
+
+/// 部分前台程序不允许跨线程取语言栏（E_FAIL）。用本线程的 TSF 服务时必须核对方案，
+/// 避免按窗口使用不同输入法时打开别的输入法。回调结束后再停用本线程的服务。
+fn with_ime_button(tid: u32, tip: Tip, click: impl FnOnce(&ITfLangBarItemButton) -> Option<()>) -> Option<()> {
+    use windows::Win32::UI::TextServices::{CLSID_TF_LangBarMgr, ITfLangBarMgr, CLSID_TF_ThreadMgr, ITfThreadMgr};
+    unsafe {
+        let remote = (|| {
+            let mgr: ITfLangBarMgr = CoCreateInstance(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER).ok()?;
+            let (mut items, mut actual) = (None, 0);
+            mgr.GetThreadLangBarItemMgr(tid, &mut items, &mut actual).ok()?;
+            ime_button(&items?, tip)
+        })();
+        if let Some(button) = remote { return click(&button); }
+        let tm: ITfThreadMgr = CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER).ok()?;
+        tm.Activate().ok()?;
+        let result = (|| {
+            if active_tip()? != tip { return None; }
+            let items = tm.cast::<ITfLangBarItemMgr>().ok()?;
+            click(&ime_button(&items, tip)?)
+        })();
+        let _ = tm.Deactivate();
+        result
+    }
+}
+
+/// 第三方输入法可能同步弹出菜单，避免阻塞界面。
+pub fn ime_context(bar: isize, fg: isize, tip: Option<Tip>, pt: POINT, area: RECT) {
+    use windows::Win32::UI::TextServices::TF_LBI_CLK_RIGHT;
+    let fallback = move || unsafe { let _ = PostMessageW(Some(HWND(bar as _)), crate::WM_IME_FALLBACK, WPARAM(0), LPARAM(0)); };
+    let Some(tip) = tip.filter(|t| t.clsid != GUID::zeroed()) else { return fallback() };
+    if std::thread::Builder::new().spawn(move || unsafe {
+        let fg = HWND(fg as _);
+        if fg.0.is_null() || !tip_fits(&tip, fg) { return fallback(); }
+        let tid = GetWindowThreadProcessId(focus_of(fg), None);
+        if tid == 0 || CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() { return fallback(); }
+        const WETYPE: GUID = GUID::from_u128(0x86598fb9_66a2_463e_b9c2_aeb906d477ad);
+        let mut place_menu = false;
+        let shown = with_ime_button(tid, tip, |button| {
+            place_menu = tip.clsid == WETYPE && crate::flyout::wetype_menu().is_none();
+            button.OnClick(TF_LBI_CLK_RIGHT, pt, &area).ok()
+        });
+        CoUninitialize();
+        if shown.is_none() { return fallback(); }
+        if place_menu {
+            crate::flyout::place_wetype_menu(area, windows::Win32::UI::HiDpi::GetDpiForWindow(HWND(bar as _)));
+        }
+    }).is_err() { fallback(); }
+}
 
 /// 整个桌面当前的输入法。
 /// 系统按线程记着这个值，线程第一次问过之后，别处按 Win+空格 换了它也不更新；
@@ -492,13 +567,7 @@ pub fn tip() -> Option<Tip> {
     if unsafe { SystemParametersInfoW(SPI_GETTHREADLOCALINPUTSETTINGS, 0, Some(&mut own as *mut _ as _), Default::default()) }.is_ok() && own.as_bool() { return None; }
     std::thread::Builder::new().stack_size(256 * 1024).spawn(|| unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
-        let r = (|| {
-            let m: ITfInputProcessorProfileMgr = CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?;
-            let mut p = TF_INPUTPROCESSORPROFILE::default();
-            m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p).ok()?;
-            let tip = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
-            Some(Tip { lang: p.langid, clsid: if tip { p.clsid } else { GUID::zeroed() }, profile: if tip { p.guidProfile } else { GUID::zeroed() }, hkl: if tip { 0 } else { p.hkl.0 as usize as u32 } })
-        })();
+        let r = active_tip();
         CoUninitialize();
         r
     }).ok()?.join().ok()?
@@ -708,12 +777,28 @@ unsafe fn shutdown_privilege() {
     }
     let _ = CloseHandle(t);
 }
+// 策略启用时强制快速启动，未配置或禁用时遵循电源选项。休眠文件也可能是精简版。
+fn fast_start() -> bool {
+    let mut c = SYSTEM_POWER_CAPABILITIES::default();
+    if !unsafe { GetPwrCapabilities(&mut c) } || !c.Hiberboot || !c.HiberFilePresent { return false; }
+    let enabled = |k| reg_dword(HKEY_LOCAL_MACHINE, k, w!("HiberbootEnabled")) == Some(1);
+    enabled(w!("SOFTWARE\\Policies\\Microsoft\\Windows\\System")) ||
+        enabled(w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power"))
+}
+fn shutdown_args(arg: &'static str, hybrid: bool) -> &'static [&'static str] {
+    match arg {
+        "/l" => &["/l"],
+        "/s" if hybrid => &["/s", "/hybrid", "/t", "0"],
+        "/s" => &["/s", "/t", "0"],
+        "/r" => &["/r", "/t", "0"],
+        _ => &[],
+    }
+}
 /// 走系统自带 shutdown.exe：正常关闭流程，应用仍可提示保存
 pub fn shutdown(arg: &'static str) {
     use std::os::windows::process::CommandExt;
     let mut c = std::process::Command::new("shutdown.exe");
-    c.arg(arg);
-    if arg != "/l" { c.args(["/t", "0"]); }
+    c.args(shutdown_args(arg, arg == "/s" && fast_start()));
     let _ = c.creation_flags(0x0800_0000).spawn();
 }
 
@@ -723,6 +808,14 @@ fn _unused(_: &IUnknown, _: &IUnknown_Vtbl) -> Option<()> { let _ = <IUnknown as
 #[cfg(test)]
 mod tests {
     use super::{nic_ok, nics, octets, parse_hotkey};
+    #[test]
+    fn power_commands() {
+        use super::shutdown_args;
+        assert_eq!(shutdown_args("/s", true), ["/s", "/hybrid", "/t", "0"]);
+        assert_eq!(shutdown_args("/s", false), ["/s", "/t", "0"]);
+        assert_eq!(shutdown_args("/r", true), ["/r", "/t", "0"]);
+        assert_eq!(shutdown_args("/l", true), ["/l"]);
+    }
     #[test]
     fn adapters() {
         assert!(nic_ok("以太网", 6, 5, 2) && nic_ok("WLAN", 71, 5, 1) && nic_ok("wg0", 53, 0, 1));
@@ -749,6 +842,18 @@ mod tests {
 #[cfg(test)]
 mod tip_tests {
     use super::*;
+    #[test]
+    #[ignore = "需要当前桌面已启用支持模式按钮的 TSF 输入法，只查询按钮，不触发点击"]
+    fn ime_active_mode_button() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+            let tip = active_tip().expect("active input profile");
+            let tid = GetWindowThreadProcessId(focus_of(GetForegroundWindow()), None);
+            let found = with_ime_button(tid, tip, |_| Some(()));
+            CoUninitialize();
+            assert!(found.is_some(), "no matching mode button for {tip:?}");
+        }
+    }
     #[test]
     fn ime_names_are_short() {
         for (a, b) in [("搜狗拼音输入法", "搜狗拼音"), ("微信输入法", "微信"), ("中文(简体) - 极品五笔输入法 2019", "极品五笔"), ("Microsoft Pinyin", "Pinyin"), ("微软拼音", "微软拼音"), ("Microsoft IME", "Microsoft"), ("输入法", "输入法"), ("", "")] {

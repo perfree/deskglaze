@@ -14,8 +14,8 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Notifications::INotificationActivationCallback;
-use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, IShellItem2, SHCreateItemFromParsingName, ShellExecuteW, AO_NONE};
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, ASFW_ANY, SW_SHOWNORMAL};
+use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, IShellItem2, SHCreateItemFromParsingName, AO_NONE};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, ASFW_ANY};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note { pub id: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
@@ -112,6 +112,40 @@ static SHOWN: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub const RECENT: usize = 5;
 fn forget(f: impl Fn(&Note) -> bool) { SHOWN.lock().unwrap().retain(|n| !f(n)); }
 pub fn forget_all() { forget(|_| true); }
+pub fn shown_app(id: u32) -> String {
+    SHOWN.lock().unwrap().iter().find(|n| n.id == id).map(|n| n.app.clone()).unwrap_or_default()
+}
+
+/// The desktop app has used both WeChat.exe and Weixin.exe. Match complete
+/// names only, so unrelated apps such as the input method cannot claim its icon.
+fn chat_name(name: &str) -> bool {
+    ["微信","wechat","weixin","wechat.exe","weixin.exe","tencent.wechat","tencent.weixin"].iter().any(|s| name.trim().eq_ignore_ascii_case(s))
+}
+impl Note {
+    pub fn has_chat_alias(&self) -> bool { chat_name(&self.app) || chat_name(&self.aumid) }
+    pub fn matches_icon(&self, exe: &str, app_id: &str) -> bool {
+        if self.plug().is_some() || exe.is_empty() { return false; }
+        if !self.aumid.is_empty() && (self.aumid.eq_ignore_ascii_case(exe) || self.aumid.eq_ignore_ascii_case(app_id)) { return true; }
+        let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+        chat_name(name) && self.has_chat_alias()
+    }
+}
+
+#[test]
+fn notification_icon_aliases_are_exact() {
+    let mut n = Note { id: 77, app: "微信".into(), aumid: "Tencent.WeChat".into(), title: String::new(), body: String::new(), time: 0 };
+    assert!(n.matches_icon(r"D:\Apps\Weixin.exe", ""));
+    assert!(n.matches_icon("WECHAT.EXE", ""));
+    assert!(!n.matches_icon("WeChatAppEx.exe", ""));
+    n.app = "微信输入法".into();
+    n.aumid.clear();
+    assert!(!n.matches_icon("Weixin.exe", ""));
+    n.aumid = "Sample.Publisher".into();
+    assert!(n.matches_icon("demo.exe", "sample.publisher"));
+    n.id = PLUG;
+    assert!(!n.matches_icon("demo.exe", "sample.publisher"));
+}
+
 pub fn remember(n: &Note) {
     let mut n = n.clone();
     // 插件的提醒、本程序的提示没有时间
@@ -426,11 +460,10 @@ pub fn follow(id: u32, link: String, app: String, fallback_win: Option<isize>, f
     // 趁刚收到点击输入先放行前台权限，避免后台应用通过协议拉起窗口时被系统拦截成任务栏闪烁
     unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let r = ShellExecuteW(None, w!("open"), &HSTRING::from(&link), None, None, SW_SHOWNORMAL);
-        if r.0 as isize <= 32 { fallback_open(&app, fallback_win, fallback_tray); }
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if crate::tasks::shell_execute(&link, "", "", "open").is_err() { fallback_open(&app, fallback_win, fallback_tray); }
         send(Cmd::Remove(id));
-        CoUninitialize();
+        if com.is_ok() { CoUninitialize(); }
     });
 }
 

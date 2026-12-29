@@ -37,14 +37,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spot {
     pub x: f32, pub y: f32, pub w: f32,
-    /// Dock 在哪边：0 底边 1 左 2 右。画面朝那边流过去
+    /// Dock 在哪边：0 底边 1 左 2 右 3 顶部。画面朝那边流过去
     pub side: u8,
     /// Dock 收起着：离屏幕边缘还有多远。最小化时 Dock 会探出来接，用不上；关闭、还原时落在屏幕边缘
     pub off: f32,
 }
 impl Spot {
     /// 落到屏幕边缘
-    pub fn sunk(self) -> Spot { match self.side { 1 => Spot { x: self.x - self.off, off: 0.0, ..self }, 2 => Spot { x: self.x + self.off, off: 0.0, ..self }, _ => Spot { y: self.y + self.off, off: 0.0, ..self } } }
+    pub fn sunk(self) -> Spot { match self.side { 3 => Spot { y: self.y - self.off, off: 0.0, ..self }, 1 => Spot { x: self.x - self.off, off: 0.0, ..self }, 2 => Spot { x: self.x + self.off, off: 0.0, ..self }, _ => Spot { y: self.y + self.off, off: 0.0, ..self } } }
 }
 
 pub enum Cmd {
@@ -121,12 +121,23 @@ fn peek(h: isize) { unsafe { let _ = PostMessageW(Some(HWND(EYE.load(Ordering::R
 /// 恢复所有仍处于透明状态、或预先关掉了系统过渡的窗口（上次异常退出留下的也包括在内）
 pub fn rescue() {
     unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> BOOL {
-        if !GetPropW(h, MARK).0.is_null() { fade(h, false); }
-        if calmed(h) { calm(h, false); }
-        else if !GetPropW(h, QUIET).0.is_null() { quiet(h, false); }
+        rescue_window(h);
         true.into()
     }
     unsafe { let _ = EnumWindows(Some(cb), LPARAM(0)); }
+}
+fn rescue_window(h: HWND) {
+    if is_faded(h) {
+        // 去掉 WS_EX_LAYERED 会同步等窗口线程。启动、退出和恢复任务栏都经过这里，
+        // 无响应时保留标记，下次恢复再试。普通窗口无需探测。
+        if !awake(h, 100) {
+            log(&format!("跳过无响应窗口的动画恢复，保留标记以便重试 (hwnd={:X}, pid={})", h.0 as usize, crate::taskbar::pid_of(h)));
+            return;
+        }
+        fade(h, false);
+    }
+    if calmed(h) { calm(h, false); }
+    else if unsafe { !GetPropW(h, QUIET).0.is_null() } { quiet(h, false); }
 }
 
 // ---------- 变形 ----------
@@ -146,11 +157,12 @@ pub fn genie(w: Box4, s: Spot, t: f32, u: f32, v: f32) -> (f32, f32) {
     match s.side {
         1 => { let (x, y) = flow(Box4 { l: w.t, r: w.b, t: -w.r, b: -w.l }, Spot { x: s.y, y: -s.x, ..s }, t, v, 1.0 - u); (-y, x) }
         2 => { let (x, y) = flow(Box4 { l: w.t, r: w.b, t: w.l, b: w.r }, Spot { x: s.y, y: s.x, ..s }, t, v, u); (y, x) }
+        3 => { let (x, y) = flow(Box4 { t: -w.b, b: -w.t, ..w }, Spot { y: -s.y, ..s }, t, u, 1.0 - v); (x, -y) }
         _ => flow(w, s, t, u, v),
     }
 }
 /// 沿流动的方向切得密
-fn mesh(s: Spot) -> (usize, usize) { if s.side == 0 { (3, 100) } else { (100, 3) } }
+fn mesh(s: Spot) -> (usize, usize) { if matches!(s.side, 0 | 3) { (3, 100) } else { (100, 3) } }
 /// 先是两侧向图标弯曲、底边伸向图标，然后整个画面沿着弯曲的通道滑进去
 fn flow(w: Box4, s: Spot, t: f32, u: f32, v: f32) -> (f32, f32) {
     let bend = smooth(t / 0.5);
@@ -1948,7 +1960,7 @@ fn inside(a: RECT, b: RECT) -> bool { a.left >= b.left && a.top >= b.top && a.ri
 /// 窗口和图标之间会画到的范围
 fn path(b: Box4, s: Spot) -> RECT {
     let k = s.w / 2.0;
-    let (x, y) = if s.side == 0 { (k, 4.0) } else { (4.0, k) };
+    let (x, y) = if matches!(s.side, 0 | 3) { (k, 4.0) } else { (4.0, k) };
     RECT { left: b.l.min(s.x - x).floor() as i32, top: b.t.min(s.y - y).floor() as i32, right: b.r.max(s.x + x).ceil() as i32, bottom: b.b.max(s.y + y).ceil() as i32 }
 }
 
@@ -1956,6 +1968,7 @@ fn path(b: Box4, s: Spot) -> RECT {
 fn flight_area(b: Box4, s: Spot) -> RECT {
     let mut r = path(b, s);
     match s.side {
+        3 => r.top = r.top.min(b.b.floor() as i32 - 40),
         1 => r.left = r.left.min(b.r.floor() as i32 - 40),
         2 => r.right = r.right.max(b.l.ceil() as i32 + 40),
         _ => r.bottom = r.bottom.max(b.t.ceil() as i32 + 40),
@@ -3880,6 +3893,36 @@ pub fn live_canvas<T>(h: HWND, look: &dyn Fn() -> T) -> (T, T) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rescue_skips_unresponsive_faded_window_and_retries() {
+        let (ready, window) = channel();
+        let (resume, paused) = channel();
+        let (done, stop) = channel();
+        let owner = std::thread::spawn(move || unsafe {
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, 0, 0, 40, 40, None, None, None, None).unwrap();
+            assert!(fade(h, true));
+            SetPropW(h, CALM, Some(HANDLE(1 as _))).unwrap();
+            ready.send(h.0 as isize).unwrap();
+            // 暂停处理消息。旧的同步恢复会一直等到这里超时，避免回归时挂住测试。
+            let _ = paused.recv_timeout(Duration::from_secs(2));
+            while stop.recv_timeout(Duration::from_millis(2)) == Err(RecvTimeoutError::Timeout) { pump(); }
+            let _ = DestroyWindow(h);
+        });
+        let h = hw(window.recv().unwrap());
+        let start = Instant::now();
+        rescue_window(h);
+        let elapsed = start.elapsed();
+        let preserved = is_faded(h) && layered(h) && calmed(h);
+        let _ = resume.send(());
+        assert!(awake(h, 1000));
+        rescue_window(h);
+        assert!(!is_faded(h) && !layered(h) && !calmed(h));
+        done.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(elapsed < Duration::from_secs(1), "恢复被阻塞了 {elapsed:?}");
+        assert!(preserved);
+    }
+
     /// 用处理器模拟的显卡：缩小后左右两半的颜色还在，尺寸对得上
     #[test]
     fn shrinks_on_the_card() {
@@ -3908,6 +3951,14 @@ mod tests {
         }
     }
     const W: Box4 = Box4 { l: 200.0, t: 100.0, r: 1000.0, b: 700.0 };
+    #[test]
+    fn genie_top_edge() {
+        let s = Spot { side: 3, y: 50.0, off: 50.0, ..S };
+        let b = Box4 { l: 50.0, r: 900.0, t: 100.0, b: 640.0 };
+        assert_eq!(genie(b, s, 0.0, 0.0, 0.0), (b.l, b.t));
+        assert_eq!(genie(b, s, 1.0, 0.5, 1.0), (s.x, s.y));
+        assert_eq!(s.sunk().y, 0.0);
+    }
     const S: Spot = Spot { x: 1300.0, y: 1400.0, w: 60.0, side: 0, off: 0.0 };
 
     #[test]

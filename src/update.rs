@@ -706,7 +706,7 @@ impl Tree {
     }
 }
 /// 解压 deflate 数据；结果必须正好是 size 字节
-fn inflate(s: &[u8], size: usize) -> Option<Vec<u8>> {
+pub(crate) fn inflate(s: &[u8], size: usize) -> Option<Vec<u8>> {
     let mut o = Sink { to: Vec::with_capacity(size.min(MAX_EXE)), buf: vec![], len: 0, err: None };
     inflate_to(s.iter().copied(), size, &mut o)?;
     Some(o.to)

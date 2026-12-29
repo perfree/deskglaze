@@ -22,6 +22,52 @@ const NEAR: f32 = 20.0;
 struct Watch { hook: isize, until: Instant, left: u8, /** 右键点在哪 */ menu: Option<(i32, i32)> }
 thread_local! { static NOW: Cell<Option<Watch>> = const { Cell::new(None) }; }
 
+/// 微信输入法的菜单在独立进程里，忽略传给 TSF 的纵坐标。只认它的配置菜单。
+pub fn wetype_menu() -> Option<HWND> {
+    let mut after = None;
+    unsafe {
+        loop {
+            let h = FindWindowExW(None, after, windows::core::w!("ConfigMenuWindow"), None).ok()?;
+            if h.0.is_null() { return None; }
+            after = Some(h);
+            if IsWindowVisible(h).as_bool() && crate::tasks::exe_of(crate::taskbar::pid_of(h))
+                .is_some_and(|exe| exe.rsplit('\\').next().is_some_and(|name| name.eq_ignore_ascii_case("wetype_update.exe"))) {
+                return Some(h);
+            }
+        }
+    }
+}
+
+fn ime_position(icon: RECT, work: RECT, w: i32, h: i32, gap: i32) -> Option<(i32, i32)> {
+    if w <= 0 || h <= 0 || w > work.right - work.left || h > work.bottom - work.top { return None; }
+    let x = ((icon.left + icon.right - w) / 2).clamp(work.left, work.right - w);
+    let below = icon.bottom.max(work.top);
+    let above = icon.top.min(work.bottom);
+    let y = if work.bottom - below >= h { (below + gap).min(work.bottom - h) }
+        else if above - work.top >= h { (above - gap - h).max(work.top) }
+        else { return None };
+    Some((x, y))
+}
+
+/// TSF 回调返回时菜单可能还没有显示。只在右键的后台线程里短暂等它一次。
+pub fn place_wetype_menu(icon: RECT, dpi: u32) {
+    let Some(work) = crate::view::work_of(crate::view::mon_at((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2)) else { return };
+    let gap = (GAP * dpi.max(96) as f32 / 96.0).round() as i32;
+    let until = Instant::now() + Duration::from_millis(450);
+    while Instant::now() < until {
+        if let Some(h) = wetype_menu() {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(h, &mut r) }.is_ok() {
+                if let Some((x, y)) = ime_position(icon, work, r.right - r.left, r.bottom - r.top, gap) {
+                    unsafe { let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); }
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// 要往下移多少。win 是窗口看得见的范围，work 是屏幕上没被占用的区域
 fn down(win: RECT, bar: RECT, work: RECT, gap: i32) -> Option<i32> {
     let (w, h) = (win.right - win.left, win.bottom - win.top);
@@ -84,6 +130,18 @@ mod tests {
     use super::*;
     use windows::core::w;
     const fn rc(left: i32, top: i32, right: i32, bottom: i32) -> RECT { RECT { left, top, right, bottom } }
+    #[test]
+    fn ime_menu_follows_icon_on_its_monitor() {
+        let icon = rc(2180, 0, 2216, 38);
+        let work = rc(0, 38, 2560, 1600);
+        assert_eq!(ime_position(icon, work, 318, 230, 8), Some((2039, 46)));
+        assert_eq!(ime_position(rc(2520, 0, 2556, 38), work, 318, 230, 8), Some((2242, 46)));
+        let left = rc(-1920, -240, 0, 800);
+        assert_eq!(ime_position(rc(-1920, 800, -1890, 830), left, 300, 200, 6), Some((-1920, 594)));
+        assert_eq!(ime_position(rc(-600, -270, -570, -240), left, 300, 200, 6), Some((-735, -234)));
+        assert_eq!(ime_position(icon, work, 0, 230, 8), None);
+        assert_eq!(ime_position(icon, work, 318, 2000, 8), None);
+    }
     #[test]
     fn only_covered_ones_move() {
         let (bar, work) = (rc(0, 0, 1350, 30), rc(0, 30, 1350, 700));

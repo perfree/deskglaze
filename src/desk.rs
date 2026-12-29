@@ -230,6 +230,17 @@ fn layout() -> String {
 struct Pidl(*mut ITEMIDLIST);
 impl Drop for Pidl { fn drop(&mut self) { unsafe { CoTaskMemFree(Some(self.0 as _)); } } }
 
+/// 取正在运行的 Explorer 的桌面视图，调用线程须已初始化 COM。
+pub(crate) fn shell_view() -> windows::core::Result<IShellView> {
+    unsafe {
+        let w: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
+        let (none, mut h) = (VARIANT::default(), 0);
+        let d = w.FindWindowSW(&none, &none, SWC_DESKTOP, &mut h, SWFO_NEEDDISPATCH)?;
+        let b: IShellBrowser = d.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
+        b.QueryActiveShellView()
+    }
+}
+
 /// 桌面的图标视图；坐标原点是所有屏拼起来的左上角
 struct Desk { view: IFolderView2, org: Pos }
 impl Desk {
@@ -245,11 +256,7 @@ impl Desk {
     }
     fn open() -> windows::core::Result<Desk> {
         unsafe {
-            let w: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
-            let (none, mut h) = (VARIANT::default(), 0);
-            let d = w.FindWindowSW(&none, &none, SWC_DESKTOP, &mut h, SWFO_NEEDDISPATCH)?;
-            let b: IShellBrowser = d.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
-            Ok(Desk { view: b.QueryActiveShellView()?.cast()?, org: (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) })
+            Ok(Desk { view: shell_view()?.cast()?, org: (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) })
         }
     }
     fn auto(&self) -> bool { unsafe { self.view.GetCurrentFolderFlags() }.map_or(true, |f| f & FWF_AUTOARRANGE.0 as u32 != 0) }

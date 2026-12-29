@@ -1,5 +1,5 @@
 //! 首次启动和帮助共用设置的原生窗口、滚动、缩放和键盘处理。
-//! 只记录用户选过的项，在最后一步合入当时的配置，保留中途在完整设置里的修改。
+//! 首次预选项和用户选择都留在引导草稿里，在最后一步合入当时的配置。
 use super::*;
 use crate::layout::LAYOUTS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_RETURN};
@@ -28,7 +28,7 @@ fn mark_read() {
 }
 pub(super) fn init(p: &mut Popup, first: bool) {
     if first {
-        p.guide = Some(Box::new(Guide { layout: Some(0), first: true, ..Guide::default() }));
+        p.guide = Some(Box::new(Guide::first_run()));
         mark_read();
     } else {
         p.new_features = std::fs::read_to_string(seen_path()).ok().as_deref() != Some(FEATURE_VERSION);
@@ -57,6 +57,20 @@ pub struct Guide {
 }
 
 impl Guide {
+    fn first_run() -> Self {
+        Self {
+            first: true,
+            layout: Some(0),
+            flags: vec![("autostart", true), ("admin", true)],
+            ..Self::default()
+        }
+    }
+    /// 完整设置里的修改立即生效，引导不应在最后一步覆盖它。
+    pub(super) fn follow_live(&mut self, key: &str) {
+        if matches!(key, "autostart" | "admin") {
+            self.flags.retain(|&(k, _)| k != key);
+        }
+    }
     fn next(&self) -> Action {
         match self.step {
             NEWS => Action::Skip,
@@ -105,7 +119,12 @@ impl Guide {
     }
     fn toggle(&mut self, k: &'static str, cfg: &Config) {
         if let Some(index) = self.flags.iter().position(|v| v.0 == k) {
-            self.flags.remove(index);
+            // 预选值可能和系统当前值相同，取消时必须明确记录关闭。
+            if self.first && matches!(k, "autostart" | "admin") {
+                self.flags[index].1 ^= true;
+            } else {
+                self.flags.remove(index);
+            }
             return;
         }
         let current = match k {
@@ -532,6 +551,43 @@ pub(super) fn help(k: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_preselects_both_only_in_the_draft() {
+        let mut c = Config::default();
+        prepare(&mut c);
+        let d = Guide::first_run();
+        assert!(d.preview(&c).admin && d.flag("autostart", false));
+        assert!(!c.admin && !Config::parse(&c.text()).admin);
+        assert!(!d.preview(&c).own_toasts);
+        d.apply_to(&mut c);
+        assert!(c.admin);
+        assert_eq!(d.chosen("autostart"), Some(true));
+        let replay = Guide::default();
+        assert_eq!(replay.chosen("admin"), None);
+        assert_eq!(replay.chosen("autostart"), None);
+        assert!(!replay.flag("autostart", false));
+    }
+
+    #[test]
+    fn first_run_switches_can_be_declined_independently() {
+        let mut c = Config::default();
+        prepare(&mut c);
+        let mut d = Guide::first_run();
+        d.toggle("autostart", &c);
+        assert!(!d.flag("autostart", true) && d.preview(&c).admin);
+        d.toggle("admin", &c);
+        assert!(!d.preview(&c).admin);
+        d.toggle("autostart", &c);
+        assert!(d.flag("autostart", false));
+        d.apply_to(&mut c);
+        assert!(!c.admin);
+        d.toggle("admin", &c);
+        assert!(d.preview(&c).admin);
+        d.follow_live("admin");
+        d.follow_live("autostart");
+        assert!(!d.preview(&c).admin && !d.flag("autostart", false));
+    }
 
     #[test]
     fn skip_preserves_windows_and_never_requests_permission() {

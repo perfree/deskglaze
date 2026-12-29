@@ -63,10 +63,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 chinesesimplified.RestoreTaskbar=恢复系统任务栏
 english.RestoreTaskbar=Restore Windows Taskbar
-chinesesimplified.WindowEffects=窗口控制与神奇效果
-english.WindowEffects=Window controls and the Genie effect
-chinesesimplified.EnableAdminHelper=安装完成后启动 DeskGlaze 时启用管理员助手，支持任务管理器等管理员窗口（需 Windows 确认）
-english.EnableAdminHelper=Enable Admin Helper for elevated apps like Task Manager when launching DeskGlaze after setup (requires Windows approval)
 chinesesimplified.UninstallDataTitle=卸载 DeskGlaze
 english.UninstallDataTitle=Uninstall DeskGlaze
 chinesesimplified.UninstallDataHint=配置和插件保存在 %APPDATA%\DeskGlaze，默认保留，重新安装后可继续使用。
@@ -90,7 +86,6 @@ english.UninstallDataDeleteFailed=- Some settings, plugins, or logs could not be
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "adminhelper"; Description: "{cm:EnableAdminHelper}"; GroupDescription: "{cm:WindowEffects}"; Flags: unchecked checkedonce
 
 [Files]
 ; 供安装/覆盖前平滑关闭运行中的旧版或便携版（与下方正式安装文件共享压缩数据，不增加安装包体积）
@@ -110,7 +105,7 @@ Name: "{autoprograms}\DeskGlaze\{cm:UninstallProgram,DeskGlaze}"; Filename: "{un
 Name: "{autodesktop}\DeskGlaze"; Filename: "{app}\deskglaze.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\deskglaze.exe"; Parameters: "{code:LaunchParameters}"; Description: "{cm:LaunchProgram,DeskGlaze}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\deskglaze.exe"; Description: "{cm:LaunchProgram,DeskGlaze}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 ; 兜底清理在线更新可能残留的临时副本与空安装目录
@@ -124,13 +119,6 @@ var
   DataDeleteFailed: Boolean;
   UninstallExecOk: Boolean;
   UninstallExitCode: Integer;
-
-function LaunchParameters(Param: String): String;
-begin
-  Result := '';
-  if WizardIsTaskSelected('adminhelper') then
-    Result := '--enable-admin';
-end;
 
 function PreferArm64Files: Boolean;
 begin

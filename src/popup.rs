@@ -62,7 +62,7 @@ pub enum Act {
     ResetOption(&'static str),
     DockWake(String, isize, u32),
     None, InputFocus, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
-    Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
+    Divider(String), Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     /** 日历里选了哪一天（1970-01-01 起的天数） */ CalDay(i64),
     /** 日历数据源：动作（0 保存、1 同步、2 删除、3 添加 CalDAV、4 添加 ICS、5 开关、6 编辑、7 收起），来源 id */ CalSource(u8, String),
@@ -99,7 +99,7 @@ impl Kind {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum At { Below(f32), BelowRight(f32), /** 以 x 为中心，贴着顶栏 */ Mid(f32), /** 左右两侧的 Dock 旁边：(纵向中心, 离边距离, 右侧) */ Beside(f32, f32, bool), Above(f32, f32), Center, /** 屏幕中上方（Spotlight 式悬浮） */ Spot, /** 通知位置：0 右上 1 中上 2 左上 3 右下 */ Corner(u8), /** 左上角 */ Free(f32, f32), /** 鼠标处，放不下时翻到另一侧 */ Point(f32, f32), /** 级联在父菜单某一行旁边：(父底板左, 父底板右, 该行顶) */ Side(f32, f32, f32) }
+pub enum At { Below(f32), BelowRight(f32), /** 以 x 为中心，贴着顶栏 */ Mid(f32), /** 左右两侧的 Dock 旁边：(纵向中心, 离边距离, 右侧) */ Beside(f32, f32, bool), Above(f32, f32), Under(f32, f32), Center, /** 屏幕中上方（Spotlight 式悬浮） */ Spot, /** 通知位置：0 右上 1 中上 2 左上 3 右下 */ Corner(u8), /** 左上角 */ Free(f32, f32), /** 鼠标处，放不下时翻到另一侧 */ Point(f32, f32), /** 级联在父菜单某一行旁边：(父底板左, 父底板右, 该行顶) */ Side(f32, f32, f32) }
 
 /// 子菜单展开后，鼠标在别的行上停留多久（毫秒）才收起或切换
 const MENU_STAY: u32 = 320;
@@ -173,13 +173,7 @@ pub fn preview_slot(aspect: Option<f32>) -> (f32, f32) {
 
 /// 当前媒体会话是否属于这个窗口所在的应用（桌面应用比 exe 名，打包应用比 AUMID）
 pub(crate) fn media_win_matches(app: &str, exe: &str, aumid: &str) -> bool {
-    if crate::island::same_app(app, exe, aumid) { return true; }
-    let a = app.to_lowercase();
-    let a = a.rsplit(['\\', '/']).next().unwrap_or(&a);
-    let a = a.strip_suffix(".exe").unwrap_or(a);
-    let e = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
-    let e = e.strip_suffix(".exe").unwrap_or(&e);
-    !a.is_empty() && a == e
+    crate::island::same_app(app, exe, aumid)
 }
 
 /// DWM 缩略图源尺寸是否有效；最小化窗口有时只剩极小标题栏占位，此时退回「已最小化」提示
@@ -566,6 +560,12 @@ pub fn edit_menu() -> Vec<Mi> {
 }
 
 fn l(t: &str) -> Act { Act::Launch(t.into(), String::new()) }
+pub fn ime_unavailable_menu() -> Vec<Mi> {
+    vec![Mi { kind: 3, on: false, ..mi(t!("ime.unavailable"), Act::None) }, mi(t!("ime.switch"), Act::Keys(vec![VK_LWIN, VK_SPACE]))]
+}
+pub fn ime_menu() -> Vec<Mi> {
+    vec![mi(t!("ime.languages"), l("ms-settings:regionlanguage")), mi(t!("ime.keyboard"), l("ms-settings:typing"))]
+}
 fn wifi_label(name: &str, fits: impl Fn(&str) -> bool) -> String {
     let mut s = name.to_owned();
     if fits(&s) { return s; }
@@ -652,7 +652,15 @@ impl App {
         v
     }
 
-    pub fn dock_menu(&self, i: usize) -> Vec<Mi> { self.item_menu(&self.dock.items[i]) }
+    pub fn dock_menu(&self, i: usize) -> Vec<Mi> {
+        let it = &self.dock.items[i];
+        let mut m = self.item_menu(it);
+        if self.cfg.dock_on() && it.pinned && matches!(it.k, K::App | K::Group) &&
+            self.dock.items.get(i + 1).is_some_and(|n| n.pinned && matches!(n.k, K::App | K::Group)) {
+            m.extend([sep(), mi(t!("menu.divider.add"), Act::Divider(it.key.clone()))]);
+        }
+        m
+    }
     pub fn item_menu(&self, it: &crate::dock::Item) -> Vec<Mi> {
         match it.k {
             K::Group => {
@@ -688,6 +696,7 @@ impl App {
                     v.push(mi(if it.wins.is_empty() { t!("menu.open") } else { t!("menu.window.new") }, open));
                     v.push(if it.pinned { mi(t!("menu.unpin"), Act::Unpin(it.key.clone())) } else { mi(t!("menu.pin"), Act::Pin(it.key.clone())) });
                 }
+                if it.target == crate::drop::BIN { v.push(Mi { on: self.dock.bin_full, ..mi(t!("menu.bin.empty"), Act::EmptyBin) }); }
                 if !it.group.is_empty() { v.push(mi(t!("menu.eject"), Act::Ungroup(it.key.clone()))); }
                 v.push(mi(t!("menu.icon"), Act::PickIcon(it.key.clone())));
                 if self.icon_own(it) { v.push(mi(t!("menu.icon.reset"), Act::ClearIcon(it.key.clone()))); }
@@ -849,6 +858,7 @@ impl App {
             };
             let Ok(surf) = made else { crate::media::want_preview(self.any_preview_open(), self.ctl); return };
             let h = surf.hwnd;
+            if matches!(kind, Kind::Apps) { crate::drop::watch(h, crate::drop::Accept::Groups); }
             // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
             if !matches!(kind, Kind::Apps) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
             let mut p = Popup::new(kind, surf, at);
@@ -1310,7 +1320,7 @@ impl App {
         let c = &self.cfg;
         let side = |pos: u8| if c.dock_on() && c.dock_pos == pos && !c.autohide { self.dock.reserve(c) } else { 0.0 };
         let (l, r) = (side(1) + gap, sw - side(2) - gap);
-        let t = c.top_reserve(self.bar.blocked) + gap;
+        let t = self.ceiling(true) + gap;
         let b = sh - self.floor(true) - gap;
         (l, t, r, b)
     }
@@ -1399,7 +1409,7 @@ impl App {
             target
         };
         let (fw, fh) = (w + 2.0 * M, h + 2.0 * M);
-        let top = self.cfg.bar_top();
+        let top = self.ceiling(false);
         // 设置窗口可以拖到别的屏，它的菜单也跟着去：位置和边界都按那块屏算，算完再换回来
         let on = |x: f32, y: f32| self.other(crate::view::mon_at(self.screen.left + (x * s) as i32, self.screen.top + (y * s) as i32));
         let there = match p.at { At::Free(..) => self.other(self.prefs_on), At::Point(x, y) => on(x, y), At::Side(l, r, y) => on((l + r) / 2.0, y), _ => None };
@@ -1428,6 +1438,7 @@ impl App {
                 At::Corner(1) => ((sw - fw) / 2.0, top + 6.0 - M),
                 At::Corner(2) => (4.0 - M, top + 6.0 - M),
                 At::Corner(_) => (sw - w - 4.0 - M, sh - self.floor(true) - fh + M - 4.0),
+                At::Under(cx, t) => (cx - fw / 2.0, (t - M).min(sh - fh + M - 6.0)),
                 At::Above(cx, b) => (cx - fw / 2.0, sh - b - fh + M),
                 // 至少留一截标题栏在屏幕内
                 At::Free(x, y) => (x - M, y - M),
@@ -2540,7 +2551,9 @@ impl App {
                 if !t.starts_with(crate::launcher::PREFIX) && self.cfg.groups.iter().any(|g| g.items.contains(&t)) {
                     let mut m = vec![];
                     if !n.is_empty() { m.push(head(&shorten(&n, 36))); }
-                    m.extend([mi(t!("menu.open"), Act::App(t.clone())), mi(t!("menu.reveal"), Act::Launch("explorer.exe".into(), format!("/select,\"{t}\""))), sep()]);
+                    m.push(mi(t!("menu.open"), Act::App(t.clone())));
+                    if crate::drop::shell_label(&t).is_none() { m.push(mi(t!("menu.reveal"), Act::Launch("explorer.exe".into(), format!("/select,\"{t}\"")))); }
+                    m.push(sep());
                     if pinned { m.push(mi(t!("menu.unpin"), Act::Unpin(key))); } else if !t.starts_with("\\\\") && crate::dock::can_pin(&t) { m.push(mi(t!("menu.pin"), Act::PinApp(n, t.clone()))); }
                     m.push(mi(t!("menu.icon"), Act::PickIcon(t.clone())));
                     if self.cfg.image(&t).is_some() { m.push(mi(t!("menu.icon.reset"), Act::ClearIcon(t.clone()))); }
@@ -3228,6 +3241,7 @@ impl App {
                 }
             }
             Act::Cmd(h, id) => unsafe { let _ = PostMessageW(Some(tasks::hw(h)), WM_COMMAND, WPARAM(id as usize), LPARAM(0)); },
+            Act::Divider(k) => self.add_divider(&k),
             Act::Pin(k) => {
                 if let Some(i) = self.dock.items.iter_mut().find(|i| i.key == k) { i.pinned = true; }
                 self.save_pins();
@@ -3893,6 +3907,24 @@ impl App {
     }
 
     /// 松手提交分组拖拽结果（组内重排、跨组移动、分组重排）
+    pub fn apps_shell_drop(&mut self, targets: Vec<&str>, x: i32, y: i32) {
+        use crate::launcher::{compute_apps_drop, AppsDragKind, AppsDrop, Item};
+        let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Apps)) else { return };
+        let pos = p.surf.to_logical(x, y);
+        let mut changed = false;
+        for t in targets.into_iter().rev() {
+            if crate::drop::shell_label(t).is_none() { continue; }
+            let kind = AppsDragKind::Item { group: String::new(), item: Item::file(t), rows: false, ic: 0.0, size: (0.0, 0.0) };
+            let AppsDrop::ItemAt { group, idx, .. } = compute_apps_drop(&kind, pos, &self.apps_geo.borrow(), &self.cfg.groups) else { continue };
+            let Some(g) = self.cfg.groups.iter().find(|g| g.name == group) else { continue };
+            let peers = g.items.iter().filter(|i| *i != t).cloned().collect::<Vec<_>>();
+            self.cfg.group_put(&group, t);
+            self.cfg.group_transfer_item(&group, &group, t, &peers, Some(idx));
+            changed = true;
+        }
+        if changed { self.cfg.save(); self.draw_pop(); }
+    }
+
     fn commit_apps_drag(&mut self, d: crate::launcher::AppsDrag) {
         use crate::launcher::{compute_apps_drop, AppsDragKind, AppsDrop};
         let drop = compute_apps_drop(&d.kind, d.pos, &self.apps_geo.borrow(), &self.cfg.groups);
@@ -4030,6 +4062,19 @@ fn _i(_: Instant) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ime_unavailable_offers_switch() {
+        let menu = super::ime_unavailable_menu();
+        assert!(!menu[0].on);
+        assert!(menu.iter().any(|entry| entry.on && matches!(&entry.act, super::Act::Keys(keys) if keys == &[super::VK_LWIN, super::VK_SPACE])));
+    }
+    #[test]
+    fn ime_system_has_settings() {
+        let menu = super::ime_menu();
+        for target in ["ms-settings:regionlanguage", "ms-settings:typing"] {
+            assert!(menu.iter().any(|entry| entry.on && matches!(&entry.act, super::Act::Launch(uri, _) if uri == target)));
+        }
+    }
     #[test]
     fn winx_tools_exist() {
         let v = super::winx_menu(true);

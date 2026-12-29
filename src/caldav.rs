@@ -379,7 +379,6 @@ fn origin_of(url: &str) -> String {
     format!("{scheme}://{host}")
 }
 fn vault_write(id: &str, v: &Vault) -> Result<(), String> { vault_write_at(&vault(id), v) }
-fn vault_read(id: &str) -> Option<Vault> { vault_read_at(&vault(id)) }
 fn vault_write_at(path: &std::path::Path, v: &Vault) -> Result<(), String> {
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     let plain = serde_json::to_vec(v).map_err(|e| e.to_string())?;

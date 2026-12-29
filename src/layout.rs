@@ -123,12 +123,12 @@ impl Layout {
             let n = 6;
             let q = c.icon * 0.27;
             let (step, t) = (q + 2.6, q + 5.6);
-            let (span, top) = if c.dock_pos == 0 { (b.w, 0.0) } else { (b.h - h, h) };
+            let (span, top) = if matches!(c.dock_pos, 0 | 3) { (b.w, 0.0) } else { (b.h - h, h) };
             let n = n.min(((span - 6.0) / step) as usize);
             let len = (n as f32 * step + 4.0).max(span * c.dock_w / 100.0);
             // 会自动隐藏的平时只露一条边，指着时滑出来
-            let m = c.margin * 0.5 + if c.low() { h } else { 0.0 } - if c.autohide { (t - 3.0) * (1.0 - k) } else { 0.0 };
-            let d = match c.dock_pos { 0 => R::new(b.x + (b.w - len) / 2.0, b.y + b.h - t - m, len, t), 1 => R::new(b.x + m, b.y + top + (span - len) / 2.0, t, len), _ => R::new(b.x + b.w - t - m, b.y + top + (span - len) / 2.0, t, len) };
+            let m = c.margin * 0.5 + if c.low() != (c.dock_pos == 3) { h } else { 0.0 } - if c.autohide { (t - 3.0) * (1.0 - k) } else { 0.0 };
+            let d = match c.dock_pos { 3 => R::new(b.x + (b.w - len) / 2.0, b.y + m, len, t), 0 => R::new(b.x + (b.w - len) / 2.0, b.y + b.h - t - m, len, t), 1 => R::new(b.x + m, b.y + top + (span - len) / 2.0, t, len), _ => R::new(b.x + b.w - t - m, b.y + top + (span - len) / 2.0, t, len) };
             let rad = t * c.radius;
             back.frost(g, d, rad, 1.0);
             g.fill(d, rad, plate);
@@ -136,7 +136,7 @@ impl Layout {
             for i in 0..n {
                 let o = 3.3 + i as f32 * step + if c.align == 0 { 0.0 } else { (len - n as f32 * step - 4.0) / 2.0 };
                 let up = if c.autohide { 0.0 } else { q * 0.35 * hop(k, i) };
-                let r = match c.dock_pos { 0 => R::new(d.x + o, d.y + 2.8 - up, q, q), 1 => R::new(d.x + 2.8 + up, d.y + o, q, q), _ => R::new(d.x + 2.8 - up, d.y + o, q, q) };
+                let r = match c.dock_pos { 3 => R::new(d.x + o, d.y + 2.8 + up, q, q), 0 => R::new(d.x + o, d.y + 2.8 - up, q, q), 1 => R::new(d.x + 2.8 + up, d.y + o, q, q), _ => R::new(d.x + 2.8 - up, d.y + o, q, q) };
                 card_icon(g, pics, i, r, 1.0);
             }
         }

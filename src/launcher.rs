@@ -331,9 +331,10 @@ impl Item {
     /// 开始菜单里固定的、应用列表里没有的快捷方式
     pub fn link(name: &str, path: &str) -> Item { Item { name: name.into(), py: initials(name), full: crate::pinyin::read(name), ..Item::file(path) } }
     /// 分组里的文件或文件夹。只看路径，不访问磁盘：网络位置可能很慢
-    fn file(path: &str) -> Item {
+    pub(crate) fn file(path: &str) -> Item {
         let f = path.trim_end_matches('\\').rsplit('\\').next().filter(|f| !f.is_empty() && !f.ends_with(':')).unwrap_or(path);
         let name = f.rsplit_once('.').filter(|x| ["lnk", "url", "exe"].contains(&x.1.to_lowercase().as_str())).map_or(f, |x| x.0);
+        let name = crate::drop::shell_label(path).unwrap_or(name);
         Item { name: name.into(), target: path.into(), tier: 3, kind: 8, py: initials(name), full: crate::pinyin::read(name), exe: exe(path) }
     }
     pub fn pack(&self) -> [String; 3] { [self.name.clone(), self.target.clone(), format!("{}{}{}|{}|{}", self.tier, self.kind, self.py, self.exe, self.full)] }
@@ -1616,7 +1617,7 @@ impl App {
     }
     fn app_room(&self) -> (f32, f32) {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
-        let (mut rw, mut rh) = (sw - 24.0, (sh - self.cfg.bar_top() - self.floor(false) - 48.0).max(300.0));
+        let (mut rw, mut rh) = (sw - 24.0, (sh - self.ceiling(false) - self.floor(false) - 48.0).max(300.0));
         if self.cfg.apps_pos > 0 && self.view() != 2 {
             let (l, t, r, b) = self.apps_bounds();
             rw = rw.min((r - l).max(200.0));
@@ -1648,7 +1649,7 @@ impl App {
         let full = self.view() == 2;
         let (w, h) = if full { ((self.screen.right - self.screen.left) as f32 / self.scale - 2.0 * M, (self.screen.bottom - self.screen.top) as f32 / self.scale - 2.0 * M) } else { (match self.view() { 3 => 640.0, 5 => 340.0, 6 => 620.0, _ => 760.0f32 }.min(room.0), 560.0f32.min(room.1)) };
         let pad = if full { (w * 0.12).max(24.0) } else { 20.0 };
-        let (x0, iw, y0) = (M + pad, w - 2.0 * pad, M + if full { (h * 0.06).max(self.cfg.bar_top()) } else { 16.0 });
+        let (x0, iw, y0) = (M + pad, w - 2.0 * pad, M + if full { (h * 0.06).max(self.ceiling(false)) } else { 16.0 });
         self.app_search(g, p, hits, geo, R::new(x0, y0, iw - 84.0, 34.0), false);
         let b = R::new(x0 + iw - 74.0, y0 + 1.0, 74.0, 32.0);
         g.fill(b, 16.0, g.accent);
@@ -2035,7 +2036,7 @@ impl App {
         if full { hits.push((R::new(0.0, 0.0, sw, sh), Act::Keys(vec![]))); }
         let pad = if full { (w * 0.12).max(24.0) } else { 20.0 };
         let (x0, iw) = (M + pad, w - 2.0 * pad);
-        let y0 = M + if full { (h * 0.06).max(c.bar_top()) } else { 16.0 };
+        let y0 = M + if full { (h * 0.06).max(self.ceiling(false)) } else { 16.0 };
 
         // 搜索框与分类；窄面板分两行
         let tw = 320.0f32.min(iw);

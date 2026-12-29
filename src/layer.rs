@@ -850,7 +850,7 @@ mod tests {
         let pic = |n: f32| vec![Op::Sprite([0.0, 0.0, 9.0, 9.0, 8.0, 6.0, n], "a.png".into(), 0.0)];
         let size = (2, 1);
         assert!(Reel::fits(&pic(0.0), size) && !Reel::fits(&[], size) && !Reel::fits(&pic(0.0), (0, 5)) && !Reel::fits(&pic(0.0), (400, 400)));
-        assert!(!Reel::fits(&[pic(0.0), vec![Op::Text([0.0; 5], canvas::Side::L, canvas::Ink::Fg, "字".into())]].concat(), size));
+        assert!(!Reel::fits(&[pic(0.0), vec![Op::Text([0.0; 5], canvas::Side::L, canvas::Ink::Fg, "字".into(), false)]].concat(), size));
         let mut r = Reel::default();
         r.put(&pic(1.0), vec![7], size, vec![1; 8]);
         assert_eq!(r.get(&pic(1.0), &[7], size), Some(&[1u8; 8][..]));
