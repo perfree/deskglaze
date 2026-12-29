@@ -1,7 +1,7 @@
-//! 显示桌面时只避开还原中的窗口。应用的层级由界面线程在同一次最小化、还原之间核对。
+//! 界面线程跟踪同一次最小化、还原，外部窗口的同步降层交给独立线程。
 use crate::{gfx::on_top, tasks::{self, hw}};
 use std::cell::Cell;
-use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc::{sync_channel, SyncSender}};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -78,9 +78,15 @@ const DESKTOP_SETTLE: u32 = 250;
 const EXPIRE: u32 = 2000;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Phase { Pinned, Skipped, Starting, Minimized, Restoring(u32), Flipped(u32) }
+enum Phase { Pinned, Skipped, Starting, Minimized, Restoring(u32), Flipped(u32), Demoting(u32, usize) }
 impl Phase {
-    fn pending(self) -> bool { matches!(self, Self::Restoring(_) | Self::Flipped(_)) }
+    fn since(self) -> Option<u32> {
+        match self {
+            Self::Restoring(at) | Self::Flipped(at) | Self::Demoting(at, _) => Some(at),
+            _ => None,
+        }
+    }
+    fn pending(self) -> bool { self.since().is_some() }
     fn exempt(self) -> bool { matches!(self, Self::Pinned | Self::Skipped) }
 }
 
@@ -158,7 +164,7 @@ pub fn sweep() {
     update(|v| v.retain_mut(|r| {
         let h = hw(r.win.id);
         if identity(h) != r.win { return false; }
-        if let Phase::Restoring(at) | Phase::Flipped(at) = r.phase { return now.wrapping_sub(at) <= EXPIRE; }
+        if let Some(at) = r.phase.since() { return now.wrapping_sub(at) <= EXPIRE; }
         if !unsafe { IsIconic(h) }.as_bool() { return now.wrapping_sub(r.start) <= EXPIRE; }
         if r.phase == Phase::Starting {
             r.phase = if r.carried || ordinary(h) { Phase::Minimized } else { Phase::Pinned };
@@ -237,21 +243,77 @@ fn decide(phase: Phase, now: u32, iconic: bool, top: bool, faded: bool, busy: bo
         _ => return Action::Finish,
     };
     let age = now.wrapping_sub(at);
+    if age > EXPIRE { return Action::Finish; }
     if iconic {
         if top { return Action::Wait(Phase::Flipped(at)); }
         if age <= FIRST_FRAME { return Action::Wait(phase); }
         return Action::Finish;
     }
     if !top || matches!(phase, Phase::Restoring(_)) && age > FIRST_FRAME { return Action::Finish; }
-    if faded || desk_top {
-        return if age > EXPIRE { Action::Finish } else { Action::Wait(Phase::Flipped(at)) };
-    }
-    if busy && age < DESKTOP_SETTLE { Action::Wait(Phase::Flipped(at)) } else { Action::Demote }
+    if faded || desk_top || busy && age < DESKTOP_SETTLE { Action::Wait(Phase::Flipped(at)) } else { Action::Demote }
 }
 
 thread_local! { static TIMER: Cell<usize> = const { Cell::new(0) }; }
 
+// 只修改派发时的那条记录。新一轮最小化或窗口销毁后，迟到的结果直接作废。
+fn transition(r: Restore, next: Option<Phase>) -> bool {
+    update(|v| {
+        let Some(i) = v.iter().position(|x| *x == r) else { return false };
+        if let Some(phase) = next { v[i].phase = phase; } else { v.swap_remove(i); }
+        true
+    })
+}
+
+fn demote(r: Restore) {
+    let Phase::Demoting(at, _) = r.phase else { return };
+    let h = hw(r.win.id);
+    let current = || unsafe { GetTickCount() }.wrapping_sub(at) <= EXPIRE && record(h) == Some(r);
+    if current() {
+        // 探测返回时可能已换窗、重新最小化或进入新一轮还原。不能持锁等待外部消息。
+        let awake = crate::fx::awake(h, 5);
+        let blocked = !awake || desktop_topmost() || crate::fx::is_faded(h);
+        if identity(h) == r.win && application(h) && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+            && tasks::cloaked(h) == 0 && on_top(h) && current()
+        {
+            if blocked {
+                transition(r, Some(Phase::Flipped(at)));
+                return;
+            }
+            // 同步等待附属窗一起降层，不让异步请求滞留到下一次手动置顶。
+            if unsafe { SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, KEEP) }.is_err() || on_top(h) {
+                crate::config::log("还原窗口未能退回普通层");
+            }
+        }
+    }
+    transition(r, None);
+}
+
+fn dispatch(r: Restore, at: u32) {
+    static QUEUE: OnceLock<Option<SyncSender<Restore>>> = OnceLock::new();
+    static SERIAL: AtomicUsize = AtomicUsize::new(0);
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = sync_channel(16);
+        std::thread::Builder::new().name("zorder".into()).spawn(move || {
+            for job in rx { demote(job); }
+        }).ok()?;
+        Some(tx)
+    });
+    // 同一毫秒内也可能开始新的一轮。先标记再投递，队满时留给界面下一拍重试。
+    let phase = Phase::Demoting(at, SERIAL.fetch_add(1, Ordering::Relaxed));
+    if !transition(r, Some(phase)) { return; }
+    let job = Restore { phase, ..r };
+    if !queue.as_ref().is_some_and(|q| q.try_send(job).is_ok()) {
+        transition(job, Some(Phase::Flipped(at)));
+    }
+}
+
 fn check(r: Restore) {
+    let Some(at) = r.phase.since() else { return };
+    if unsafe { GetTickCount() }.wrapping_sub(at) > EXPIRE {
+        transition(r, None);
+        return;
+    }
+    if matches!(r.phase, Phase::Demoting(..)) { return; }
     let h = hw(r.win.id);
     let valid = || identity(h) == r.win && application(h) && unsafe { IsWindowVisible(h).as_bool() };
     let mut action = Action::Finish;
@@ -261,29 +323,16 @@ fn check(r: Restore) {
             let now = unsafe { GetTickCount() };
             let busy = !iconic && top && busy_except(h);
             action = decide(r.phase, now, iconic, top, crate::fx::is_faded(h), busy, busy && desktop_topmost());
-            if action == Action::Demote {
-                // 不排异步降层请求，免得它拖到下一次手动置顶才执行。
-                if !crate::fx::awake(h, 5) || desktop_topmost() || crate::fx::is_faded(h) {
-                    action = decide(r.phase, unsafe { GetTickCount() }, false, true, true, false, false);
-                }
-            }
         }
     }
-    if let Action::Wait(next) = action {
-        if TIMER.get() == 0 { TIMER.set(unsafe { SetTimer(None, 0, 10, Some(recheck)) }); }
-        if TIMER.get() != 0 {
-            update(|v| { if let Some(x) = v.iter_mut().find(|x| **x == r) { x.phase = next; } });
-            return;
-        }
+    // 定时器属于界面线程。派发期间也保留它，后台退回 Flipped 时无需跨线程唤醒。
+    if action != Action::Finish && TIMER.get() == 0 {
+        TIMER.set(unsafe { SetTimer(None, 0, 10, Some(recheck)) });
     }
-    let current = update(|v| v.iter().position(|x| *x == r).map(|i| v.swap_remove(i)).is_some());
-    if current && action == Action::Demote && valid() && !unsafe { IsIconic(h) }.as_bool() && on_top(h) {
-        // 不指定其他应用为前驱，也让本轮被一并带上去的附属窗口自然跟随。
-        unsafe {
-            if SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, KEEP).is_err() || on_top(h) {
-                crate::config::log("还原窗口未能退回普通层");
-            }
-        }
+    match action {
+        Action::Wait(next) if TIMER.get() != 0 => { transition(r, Some(next)); }
+        Action::Demote if TIMER.get() != 0 => dispatch(r, at),
+        _ => { transition(r, None); }
     }
 }
 
@@ -349,9 +398,10 @@ mod tests {
         assert_eq!(decide(start, 251, true, true, false, false, false), Action::Wait(flipped));
         assert_eq!(decide(start, 101, true, true, false, false, false), Action::Wait(flipped));
         assert_eq!(decide(start, 115, false, true, false, true, false), Action::Wait(flipped));
-        for now in [350, 1101, 2001, 2500] {
+        for now in [350, 1101, 2001, 2100] {
             assert_eq!(decide(flipped, now, false, true, false, true, false), Action::Demote);
         }
+        assert_eq!(decide(flipped, 2101, false, true, false, false, false), Action::Finish);
         for (faded, top) in [(true, false), (false, true)] {
             assert_eq!(decide(flipped, 1400, false, true, faded, true, top), Action::Wait(flipped));
             assert_eq!(decide(flipped, 2101, false, true, faded, true, top), Action::Finish);
@@ -398,7 +448,9 @@ mod tests {
             unsafe {
                 let id = TIMER.replace(0);
                 if id != 0 { let _ = KillTimer(None, id); }
-                let _ = DestroyWindow(self.0);
+                if identity(self.0).tid == windows::Win32::System::Threading::GetCurrentThreadId() {
+                    let _ = DestroyWindow(self.0);
+                }
             }
         }
     }
@@ -413,13 +465,84 @@ mod tests {
     unsafe fn assert_demoted(h: HWND) {
         let start = GetTickCount();
         while TIMER.get() != 0 {
+            // 这些夹具的目标窗就在当前线程，必须泵送后台探测和同步定位发来的消息。
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
             recheck(HWND::default(), WM_TIMER, TIMER.get(), 0);
             if TIMER.get() == 0 { break; }
             assert!(GetTickCount().wrapping_sub(start) <= EXPIRE, "还原未结束 {:?}", record(h));
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = MsgWaitForMultipleObjectsEx(None, 10, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
         }
         assert!(ordinary(h), "还原后仍置顶 {h:?} ex={:#x}", GetWindowLongW(h, GWL_EXSTYLE));
         assert!(record(h).is_none());
+    }
+
+    #[test]
+    fn blocked_window_position_does_not_block_restore_or_timer() {
+        let _lock = crate::fx::z_test_lock();
+        use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+        use std::time::Duration;
+        // 仅在子线程完成显示和置顶后拦截一次。超时只为让同步调用回归时也能退出测试。
+        type Gate = (Sender<()>, Receiver<()>);
+        thread_local! { static GATE: Cell<Option<Gate>> = const { Cell::new(None) }; }
+        unsafe extern "system" fn block(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == WM_WINDOWPOSCHANGING {
+                if let Some((entered, release)) = GATE.take() {
+                    let _ = entered.send(());
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            DefWindowProcW(h, m, w, l)
+        }
+        std::thread::scope(|scope| unsafe {
+            let (ready, window) = channel();
+            let (entered, blocked) = channel();
+            let (release, resume) = channel();
+            let (stop, done) = channel::<()>();
+            let target = scope.spawn(move || {
+                let name = windows::core::HSTRING::from(module_path!());
+                let class = windows::core::PCWSTR(name.as_ptr());
+                let hi = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().into();
+                RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(block), hInstance: hi, lpszClassName: class, ..Default::default() });
+                let h = CreateWindowExW(Default::default(), class, None, WS_POPUP, -28000, -28000, 12, 12, None, None, Some(hi), None).unwrap();
+                let _fixture = Fixture(h);
+                show_normal(h, HWND_TOP);
+                track_minimize(identity(h), Some(GetTickCount()), 2048);
+                pin_for_test(h);
+                GATE.set(Some((entered, resume)));
+                ready.send(h.0 as isize).unwrap();
+                // 断言失败时发送端随作用域释放，阻塞和消息循环都能退出，scope 负责 join。
+                while done.try_recv() == Err(TryRecvError::Empty) {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&msg); }
+                    let _ = MsgWaitForMultipleObjectsEx(None, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+            });
+            let h = hw(window.recv_timeout(Duration::from_secs(5)).unwrap());
+            let _fixture = Fixture(h);
+            let start = GetTickCount();
+            restored(h, start, false);
+            loop {
+                match blocked.try_recv() {
+                    Ok(()) => break,
+                    Err(TryRecvError::Disconnected) => panic!("目标窗口已退出"),
+                    Err(TryRecvError::Empty) => (),
+                }
+                assert!(GetTickCount().wrapping_sub(start) <= EXPIRE);
+                assert_ne!(TIMER.get(), 0, "降层没有进入目标窗口");
+                recheck(HWND::default(), WM_TIMER, TIMER.get(), 0);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let job = record(h).unwrap();
+            assert!(matches!(job.phase, Phase::Demoting(..)));
+            restored(h, GetTickCount(), false);
+            recheck(HWND::default(), WM_TIMER, TIMER.get(), 0);
+            assert_eq!(record(h), Some(job));
+            assert_ne!(TIMER.get(), 0);
+            release.send(()).expect("调用方等到了目标窗口超时才返回");
+            assert_demoted(h);
+            drop(stop);
+            target.join().unwrap();
+        });
     }
 
     #[test]
@@ -549,8 +672,18 @@ mod tests {
             update(|v| remember(v, win, GetTickCount(), true, true, Some(false)));
             restored(h, GetTickCount(), true);
             assert!(on_top(h));
-            assert!(matches!(record(h).unwrap().phase, Phase::Flipped(_)));
+            let waiting = record(h).unwrap();
+            let Phase::Flipped(at) = waiting.phase else { panic!("没有等待淡出结束") };
             assert_ne!(TIMER.get(), 0);
+            // 模拟投递后才出现遮罩。工作线程须把原时间交还给仍在运行的定时器。
+            dispatch(waiting, at);
+            while matches!(record(h).map(|r| r.phase), Some(Phase::Demoting(..))) {
+                assert!(GetTickCount().wrapping_sub(at) <= EXPIRE);
+                let _ = MsgWaitForMultipleObjectsEx(None, 10, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+                let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+            }
+            assert_eq!(record(h), Some(waiting));
+            assert!(on_top(h));
             RemovePropW(h, mark).unwrap();
             assert_demoted(h);
             assert_ne!(GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0, 0);
