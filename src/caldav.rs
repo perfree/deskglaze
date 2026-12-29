@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::HWND;
@@ -416,7 +416,7 @@ fn fetch_caldav(s: &Source, account: &str, pass: &str, full_history: bool, gen: 
         if !alive(&s.id, gen) { return Err("来源已变更".into()); }
         if got.is_empty() {
             let r = url_checked(&target, "REPORT", &query_all_xml(), "1", account, pass, home.as_deref())?;
-            got.extend(parse_events_into(&unfold(&xml_unescape(&r.body)), &name, &mut budget)?);
+            got.extend(parse_events_into(&unfold(&xml_unescape(&r.body)), &name, &mut budget, None)?);
         }
         // 任何必要查询失败都整体判失败，不把半个窗口当成完整结果
         if !failed.is_empty() { return Err(failed); }
@@ -437,12 +437,12 @@ fn fetch_caldav(s: &Source, account: &str, pass: &str, full_history: bool, gen: 
 /// 由客户端自己展开 RRULE。钉钉只接受后者。
 fn query_range(target: &str, name: &str, from: i64, to: i64, account: &str, pass: &str, home: Option<&str>, job: Option<(&str, u64)>, budget: &mut Budget) -> Result<Vec<Event>, String> {
     match url_checked(target, "REPORT", &query_xml(from, to), "1", account, pass, home) {
-        Ok(r) => parse_events_into(&unfold(&xml_unescape(&r.body)), name, budget),
+        Ok(r) => parse_events_into(&unfold(&xml_unescape(&r.body)), name, budget, Some((from, to))),
         Err(first) => {
             // 第一次请求期间来源被关掉/改了：不要再发备用的第二个请求
             if job.is_some_and(|(id, gen)| !alive(id, gen)) { return Err("来源已变更".into()); }
             match url_checked(target, "REPORT", &query_plain_xml(from, to), "1", account, pass, home) {
-                Ok(r) => parse_events_into(&unfold(&xml_unescape(&r.body)), name, budget),
+                Ok(r) => parse_events_into(&unfold(&xml_unescape(&r.body)), name, budget, Some((from, to))),
                 Err(_) => Err(first),
             }
         }
@@ -712,10 +712,17 @@ fn civil(z: i64) -> (i64, u32, u32) {
 /// 单次解析最多展开这么多实例、这么多标题字节，防止异常或恶意规则把内存吃光
 const MAX_EVENTS: usize = 20_000;
 const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+/// 整个来源共享的一份预算：同一个实例出现在多次查询的结果里只能算一次
 #[derive(Default)]
-struct Budget { events: usize, bytes: usize }
+struct Budget { events: usize, bytes: usize, seen: HashSet<EventKey> }
+/// 去重键：有 UID 时按 UID + 开始时间 + 日历，否则退回 标题 + 时间 + 日历
+type EventKey = (i64, i64, String, String);
+fn event_key(e: &Event) -> EventKey {
+    if e.uid.is_empty() { (e.start, e.end, e.title.clone(), e.calendar.clone()) } else { (e.start, 0, e.uid.clone(), e.calendar.clone()) }
+}
 impl Budget {
     fn add(&mut self, e: &Event) -> Result<(), String> {
+        if !self.seen.insert(event_key(e)) { return Ok(()); }
         self.events += 1;
         self.bytes += e.title.len() + e.calendar.len() + e.uid.len();
         if self.events > MAX_EVENTS || self.bytes > MAX_TEXT_BYTES { return Err("日历重复规则展开的事件过多，已跳过这次同步".into()); }
@@ -723,10 +730,11 @@ impl Budget {
     }
 }
 fn parse_events(xml: &str, calendar: &str) -> Result<Vec<Event>, String> {
-    parse_events_into(xml, calendar, &mut Budget::default())
+    parse_events_into(xml, calendar, &mut Budget::default(), None)
 }
-/// 同一个来源的多次查询共用一个预算，避免每个窗口各自 20000 条再累加
-fn parse_events_into(xml: &str, calendar: &str, budget: &mut Budget) -> Result<Vec<Event>, String> {
+/// 同一个来源的多次查询共用一个预算，避免每个窗口各自 20000 条再累加。
+/// `window` 是这次查询覆盖的时间范围：重复事件只在这个范围内展开，别把整个显示窗口都算进来
+fn parse_events_into(xml: &str, calendar: &str, budget: &mut Budget, window: Option<(i64, i64)>) -> Result<Vec<Event>, String> {
     let mut out = vec![];
     let mut at = 0;
     while let Some(p) = xml[at..].find("BEGIN:VEVENT") {
@@ -737,7 +745,7 @@ fn parse_events_into(xml: &str, calendar: &str, budget: &mut Budget) -> Result<V
         at = end;
         if let Some(e) = parse_event(&block, calendar) {
             if let Some(rule) = field(&block, "RRULE") {
-                for x in expand_rule(&e, &rule, &exdates(&block)) { budget.add(&x)?; out.push(x); }
+                for x in expand_rule(&e, &rule, &exdates(&block), window) { budget.add(&x)?; out.push(x); }
             } else {
                 budget.add(&e)?;
                 out.push(e);
@@ -757,12 +765,12 @@ fn wday_code(s: &str) -> Option<u32> {
 fn wday_of(day: i64) -> u32 { (day + 4).rem_euclid(7) as u32 }
 /// 一个「墙上时间」在该事件自己时区里的 UTC 偏移：Z 是 0，空是浮动（按本机时区规则），
 /// 其余按 TZID 查（含夏令时）。
-fn offset_for_wall(wall: i64, zone: &str) -> i64 {
-    if zone == "Z" { return 0; }
+fn offset_for_wall(wall: i64, zone: &str) -> Option<i64> {
+    if zone == "Z" { return Some(0); }
     if zone.is_empty() {
         let mut off = offset_at(wall);
         for _ in 0..2 { off = offset_at(wall - off); }
-        return off;
+        return Some(off);
     }
     zone_offset(zone, wall)
 }
@@ -770,7 +778,7 @@ fn offset_for_wall(wall: i64, zone: &str) -> i64 {
 /// 否则邮件客户端里最常见的“每周例会”只会显示第一次。
 /// 递推在事件自己的本地日历上做（墙上时间加天/周/月），再逐次换算成 UTC，
 /// 这样跨夏令时切换的重复日程仍然落在同一个本地钟点。
-fn expand_rule(base: &Event, rule: &str, ex: &[i64]) -> Vec<Event> {
+fn expand_rule(base: &Event, rule: &str, ex: &[i64], window: Option<(i64, i64)>) -> Vec<Event> {
     let mut freq = ""; let mut interval = 1i64; let mut count: Option<usize> = None; let mut until = i64::MAX;
     let mut byday: Vec<u32> = vec![];
     for part in rule.split(';') {
@@ -788,7 +796,8 @@ fn expand_rule(base: &Event, rule: &str, ex: &[i64]) -> Vec<Event> {
     let duration = (base.end - base.start).max(1);
     // 只展开日历会显示的窗口：大约近十年到未来一年半，既覆盖历史查询也避免无谓实例
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let (lo, hi) = (now - 3700 * 86400, now + 600 * 86400);
+    // 查询结果只在这个窗口里用：有查询范围就按它展开，没有（ICS 订阅/兜底全量）才按显示窗口
+    let (lo, hi) = window.unwrap_or((now - 3700 * 86400, now + 600 * 86400));
     let max = count.unwrap_or(usize::MAX);
     let zone = base.zone.as_str();
     // 从 DTSTART 的本地墙上时间开始递推；周规则以所在周（周一首日）为第 0 周
@@ -800,7 +809,8 @@ fn expand_rule(base: &Event, rule: &str, ex: &[i64]) -> Vec<Event> {
     loop {
         guard += 1;
         if guard > 2_000_000 { break; }
-        let t = wall - offset_for_wall(wall, zone);
+        let Some(off) = offset_for_wall(wall, zone) else { break; };
+        let t = wall - off;
         if t > hi || t > until { break; }
         if n < max && t >= lo && !ex.contains(&t) {
             out.push(Event { start: t, end: t + duration, ..base.clone() });
@@ -811,14 +821,19 @@ fn expand_rule(base: &Event, rule: &str, ex: &[i64]) -> Vec<Event> {
         wall = match freq {
             "DAILY" => wall + 86400 * interval,
             "WEEKLY" if !byday.is_empty() => {
-                // 按天推进，只留下 BYDAY 列出的星期几；间隔按日历周算
+                // 按天推进，只留下 BYDAY 列出的星期几；间隔按日历周算。
+                // 边界用候选自己的本地偏移换算成 UTC 再比，不能沿用 DTSTART 的固定偏移
                 let mut next = wall + 86400;
+                let mut picked = None;
                 loop {
                     let d = next.div_euclid(86400);
-                    if next > hi + base.tz || next > until.saturating_add(base.tz) { break; }
-                    if byday.contains(&wday_of(d)) && (d - week0).div_euclid(7).rem_euclid(interval) == 0 { break; }
+                    let Some(off) = offset_for_wall(next, zone) else { break; };
+                    let t = next - off;
+                    if t > hi || t > until { picked = Some(next); break; }
+                    if byday.contains(&wday_of(d)) && (d - week0).div_euclid(7).rem_euclid(interval) == 0 { picked = Some(next); break; }
                     next += 86400;
                 }
+                let Some(next) = picked else { break; };
                 next
             }
             "WEEKLY" => wall + 7 * 86400 * interval,
@@ -845,9 +860,9 @@ fn exdates(block: &str) -> Vec<i64> {
                 utc(p.trim_end_matches('Z'))
             } else {
                 // 与 DTSTART 同一套规则：带 TZID 按该时区，浮动的按本机时区换算
-                local_utc(p).map(|l| match tzid {
-                    Some(tz) => l - zone_offset(tz, l),
-                    None => { let mut off = offset_at(l); for _ in 0..2 { off = offset_at(l - off); } l - off }
+                local_utc(p).and_then(|l| match tzid {
+                    Some(tz) => zone_offset(tz, l).map(|off| l - off),
+                    None => { let mut off = offset_at(l); for _ in 0..2 { off = offset_at(l - off); } Some(l - off) }
                 })
             };
             if let Some(t) = t { v.push(t); }
@@ -899,7 +914,11 @@ fn parse_time(block: &str, name: &str, value: &str, all_day: bool) -> Option<(i6
     let tzid = params.split(';').find_map(|x| x.strip_prefix("TZID=")).map(|x| x.trim_matches('"'));
     if value.ends_with('Z') { return utc(value.trim_end_matches('Z')).map(|t| (t, 0, "Z".into())); }
     let local = local_utc(value)?;
-    if let Some(tz) = tzid { let off = zone_offset(tz, local); return Some((local - off, off, tz.to_string())); }
+    if let Some(tz) = tzid {
+        // 时区映射不到时不能用本机偏移硬算，否则会把事件放到完全错误的时间；记日志后跳过这条
+        let Some(off) = zone_offset(tz, local) else { crate::config::log(&format!("日历：无法识别的时区 {tz}，已跳过该事件")); return None; };
+        return Some((local - off, off, tz.to_string()));
+    }
     // 浮动时间（没有 Z 也没有 TZID）：表示它所在时区的墙上时间，按本机在该时刻的偏移换算成 UTC
     let mut off = offset_at(local);
     for _ in 0..2 { off = offset_at(local - off); }
@@ -928,33 +947,33 @@ fn date_utc(s: &str) -> Option<i64> {
     Some(days_from_civil(y, m, d) * 86400)
 }
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 { let y = y - if m <= 2 { 1 } else { 0 }; let era = if y >= 0 { y } else { y - 399 } / 400; let yoe = y - era * 400; let mp = m + if m > 2 { -3 } else { 9 }; let doy = (153 * mp + 2) / 5 + d - 1; let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; era * 146097 + doe - 719468 }
-fn zone_offset(tzid: &str, local: i64) -> i64 {
+fn zone_offset(tzid: &str, local: i64) -> Option<i64> {
     // POSIX 风格：Etc/GMT-8 表示 UTC+8（符号与常见写法相反）
     if let Some(rest) = tzid.strip_prefix("Etc/GMT") {
         if let Ok(hours) = rest.trim().parse::<i64>() {
-            if (-14..=14).contains(&hours) { return -hours * 3600; }
+            if (-14..=14).contains(&hours) { return Some(-hours * 3600); }
         }
     }
     for prefix in ["GMT", "UTC"] {
         if let Some(rest) = tzid.strip_prefix(prefix) {
-            if rest.is_empty() { return 0; }
+            if rest.is_empty() { return Some(0); }
             let sign = if rest.starts_with('-') { -1 } else { 1 };
             let body = rest.trim_start_matches(['+', '-']).replace(':', "");
             if let Ok(v) = body.parse::<i64>() {
                 let (h, m) = if body.len() <= 2 { (v, 0) } else { (v / 100, v % 100) };
-                if h <= 14 && m < 60 { return sign * (h * 3600 + m * 60); }
+                if h <= 14 && m < 60 { return Some(sign * (h * 3600 + m * 60)); }
             }
         }
     }
     // 固定偏移的常见时区直接查表；带夏令时的交给 Windows 按日期算，不再手写月份规则
     match tzid {
-        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Chongqing" | "Asia/Harbin" => 8 * 3600,
-        "Asia/Tokyo" | "Asia/Seoul" => 9 * 3600,
-        "Asia/Singapore" | "Asia/Kuala_Lumpur" | "Asia/Taipei" => 8 * 3600,
-        "Asia/Kolkata" | "Asia/Calcutta" => 5 * 3600 + 1800,
-        "Asia/Dubai" => 4 * 3600,
-        "Australia/Sydney" | "Australia/Melbourne" => tz_windows(tzid, local).unwrap_or(local_offset()),
-        _ => tz_windows(tzid, local).unwrap_or(local_offset()),
+        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Chongqing" | "Asia/Harbin" | "Asia/Urumqi" => Some(8 * 3600),
+        "Asia/Tokyo" | "Asia/Seoul" => Some(9 * 3600),
+        "Asia/Singapore" | "Asia/Kuala_Lumpur" | "Asia/Taipei" | "Asia/Manila" => Some(8 * 3600),
+        "Asia/Kolkata" | "Asia/Calcutta" => Some(5 * 3600 + 1800),
+        "Asia/Dubai" => Some(4 * 3600),
+        "Australia/Sydney" | "Australia/Melbourne" => tz_windows(tzid, local),
+        _ => tz_windows(tzid, local),
     }
 }
 /// 用 Windows 的时区规则把某个本地墙上时间换算成 UTC 偏移。
@@ -973,7 +992,7 @@ fn tz_windows(tzid: &str, local: i64) -> Option<i64> {
     let utc_ts = days_from_civil(utc.wYear as i64, utc.wMonth as i64, utc.wDay as i64) * 86400 + utc.wHour as i64 * 3600 + utc.wMinute as i64 * 60 + utc.wSecond as i64;
     Some(local - utc_ts)
 }
-/// 常见 IANA 时区 → Windows 时区键名；未收录的返回 None（按本机时区兜底）
+/// 常见 IANA 时区 → Windows 时区键名；未收录的返回 None（由调用方跳过该事件）
 fn windows_key(tzid: &str) -> Option<&'static str> {
     Some(match tzid {
         "Europe/London" => "GMT Standard Time",
@@ -982,7 +1001,7 @@ fn windows_key(tzid: &str) -> Option<&'static str> {
         "Europe/Moscow" | "Europe/Istanbul" | "Europe/Minsk" => "Russian Standard Time",
         "Europe/Lisbon" => "GMT Standard Time",
         "America/New_York" | "America/Toronto" | "America/Detroit" => "Eastern Standard Time",
-        "America/Chicago" | "America/Mexico_City" | "America/Winnipeg" => "Central Standard Time",
+        "America/Chicago" | "America/Winnipeg" => "Central Standard Time",
         "America/Denver" | "America/Edmonton" => "Mountain Standard Time",
         "America/Los_Angeles" | "America/Vancouver" => "Pacific Standard Time",
         "America/Phoenix" => "US Mountain Standard Time",
@@ -1003,6 +1022,52 @@ fn windows_key(tzid: &str) -> Option<&'static str> {
         "Australia/Brisbane" => "E. Australia Standard Time",
         "Australia/Perth" => "W. Australia Standard Time",
         "Pacific/Auckland" => "New Zealand Standard Time",
+        "America/Bogota" | "America/Lima" | "America/Panama" | "America/Cayman" | "America/Jamaica" | "America/Guayaquil" => "SA Pacific Standard Time",
+        "America/Santiago" => "Pacific SA Standard Time",
+        "America/La_Paz" | "America/Manaus" | "America/Cuiaba" | "America/Campo_Grande" | "America/Porto_Velho" | "America/Rio_Branco" => "SA Western Standard Time",
+        "America/Asuncion" => "Paraguay Standard Time",
+        "America/Montevideo" => "Montevideo Standard Time",
+        "America/Caracas" => "Venezuela Standard Time",
+        "America/Argentina/Buenos_Aires" | "America/Argentina/Cordoba" | "America/Argentina/Salta" | "America/Argentina/Jujuy" | "America/Argentina/Tucuman" | "America/Argentina/Catamarca" | "America/Argentina/La_Rioja" | "America/Argentina/San_Juan" | "America/Argentina/Mendoza" | "America/Argentina/San_Luis" | "America/Argentina/Rio_Gallegos" | "America/Argentina/Ushuaia" => "Argentina Standard Time",
+        "America/Mexico_City" | "America/Monterrey" | "America/Tijuana" | "America/Cancun" | "America/Merida" | "America/Chihuahua" | "America/Hermosillo" | "America/Mazatlan" | "America/Bahia_Banderas" => "Central Standard Time (Mexico)",
+        "America/Puerto_Rico" => "Atlantic Standard Time",
+        "America/St_Johns" => "Newfoundland Standard Time",
+        "America/Regina" | "America/Rankin_Inlet" | "America/Swift_Current" => "Canada Central Standard Time",
+        "America/Whitehorse" | "America/Dawson" | "America/Dawson_Creek" | "America/Fort_Nelson" => "Yukon Standard Time",
+        "Africa/Lagos" | "Africa/Brazzaville" | "Africa/Douala" | "Africa/Kinshasa" | "Africa/Libreville" | "Africa/Luanda" | "Africa/Porto-Novo" | "Africa/Algiers" | "Africa/Tunis" => "W. Central Africa Standard Time",
+        "Africa/Nairobi" | "Africa/Addis_Ababa" | "Africa/Kampala" | "Africa/Dar_es_Salaam" | "Africa/Asmara" | "Africa/Mogadishu" | "Africa/Kigali" | "Africa/Bujumbura" | "Africa/Juba" => "E. Africa Standard Time",
+        "Africa/Abidjan" | "Africa/Accra" | "Africa/Lome" | "Africa/Bamako" | "Africa/Dakar" | "Africa/Conakry" | "Africa/Freetown" | "Africa/Monrovia" | "Africa/Nouakchott" | "Africa/Ouagadougou" | "Africa/Bissau" => "Greenwich Standard Time",
+        "Africa/Casablanca" => "Morocco Standard Time",
+        "Africa/Tripoli" => "Libya Standard Time",
+        "Africa/Khartoum" | "Africa/Windhoek" => "Namibia Standard Time",
+        "Africa/Maputo" | "Africa/Harare" | "Africa/Lusaka" | "Africa/Blantyre" | "Africa/Lubumbashi" | "Africa/Maseru" | "Africa/Mbabane" | "Africa/Gaborone" => "South Africa Standard Time",
+        "Asia/Kathmandu" => "Nepal Standard Time",
+        "Asia/Dhaka" => "Bangladesh Standard Time",
+        "Asia/Colombo" => "Sri Lanka Standard Time",
+        "Asia/Yangon" => "Myanmar Standard Time",
+        "Asia/Kabul" => "Afghanistan Standard Time",
+        "Asia/Almaty" | "Asia/Bishkek" | "Asia/Aqtobe" | "Asia/Atyrau" => "Central Asia Standard Time",
+        "Asia/Tashkent" | "Asia/Dushanbe" | "Asia/Ashgabat" | "Asia/Samarkand" => "West Asia Standard Time",
+        "Asia/Baku" => "Azerbaijan Standard Time",
+        "Asia/Tbilisi" => "Georgian Standard Time",
+        "Asia/Yerevan" => "Armenian Standard Time",
+        "Asia/Ulaanbaatar" => "Ulaanbaatar Standard Time",
+        "Asia/Vladivostok" => "Vladivostok Standard Time",
+        "Asia/Yakutsk" => "Yakutsk Standard Time",
+        "Asia/Irkutsk" => "North Asia East Standard Time",
+        "Asia/Krasnoyarsk" | "Asia/Novokuznetsk" => "North Asia Standard Time",
+        "Asia/Novosibirsk" | "Asia/Barnaul" | "Asia/Tomsk" => "N. Central Asia Standard Time",
+        "Asia/Omsk" => "Omsk Standard Time",
+        "Asia/Yekaterinburg" => "Ekaterinburg Standard Time",
+        "Europe/Kaliningrad" => "Kaliningrad Standard Time",
+        "Europe/Samara" => "Russia Time Zone 3",
+        "Europe/Volgograd" | "Europe/Saratov" => "Volgograd Standard Time",
+        "Europe/Astrakhan" | "Europe/Ulyanovsk" => "Astrakhan Standard Time",
+        "Pacific/Fiji" => "Fiji Standard Time",
+        "Pacific/Port_Moresby" | "Pacific/Bougainville" => "West Pacific Standard Time",
+        "Pacific/Noumea" | "Pacific/Guadalcanal" | "Pacific/Efate" => "Central Pacific Standard Time",
+        "Pacific/Apia" => "Samoa Standard Time",
+        "Pacific/Tongatapu" => "Tonga Standard Time",
         _ if tzid.starts_with("America/Indiana/") => "US Eastern Standard Time",
         _ => return None,
     })
@@ -1169,6 +1234,24 @@ mod tests {
         let off = offset_at(now);
         assert!(off.abs() <= 14 * 3600);
         assert_eq!(offset_at(0), offset_at(0));
+    }
+    #[test]
+    fn unmapped_zone_is_not_guessed_from_local_offset() {
+        // 未收录的 IANA 时区不能再静默按本机偏移换算，否则事件会落在完全错误的时间
+        assert_eq!(zone_offset("America/Bogota", utc("20260701T120000").unwrap()), Some(-5 * 3600));
+        assert_eq!(zone_offset("Africa/Lagos", utc("20260701T120000").unwrap()), Some(3600));
+        assert_eq!(zone_offset("Mars/Olympus", utc("20260701T120000").unwrap()), None);
+        let ics = "BEGIN:VEVENT\r\nDTSTART;TZID=Mars/Olympus:20260701T120000\r\nDTEND;TZID=Mars/Olympus:20260701T130000\r\nSUMMARY:未知时区\r\nEND:VEVENT";
+        assert!(parse_events(ics, "x").unwrap().is_empty(), "无法识别时区的事件应跳过而不是用本机偏移硬算");
+    }
+    #[test]
+    fn byday_until_uses_candidate_offset_across_dst() {
+        // 巴黎 2026-06-01（UTC+2）每周一 12:00，UNTIL 是 7 月 5 日 UTC；
+        // 7 月 6 日那期虽已越过 UNTIL，但旧逻辑按 DTSTART 的 +1 偏移换算会误算到 7 月 5 日而多出一条
+        let ics = "BEGIN:VEVENT\r\nDTSTART;TZID=Europe/Paris:20260601T120000\r\nDTEND;TZID=Europe/Paris:20260601T130000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260705T000000Z\r\nSUMMARY:周会\r\nEND:VEVENT";
+        let e = parse_events(ics, "工作").unwrap();
+        assert_eq!(e.len(), 5, "6/1、6/8、6/15、6/22、6/29 共 5 次，7/6 已超过 UNTIL");
+        assert!(e.iter().all(|x| wday_of((x.start + x.tz).div_euclid(86400)) == 1));
     }
     #[test]
     fn dst_is_decided_by_date_not_month() {

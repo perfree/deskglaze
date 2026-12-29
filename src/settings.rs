@@ -3369,8 +3369,9 @@ impl App {
 
     pub fn setting(&mut self, a: Act) {
         self.glide.wheel.set(None);
-        // 正在编辑的字段先提交；保存失败就停在这里，别把草稿带去别的页
-        if !self.commit() { return; }
+        // 正在编辑的字段先提交；保存失败就停在这里，别把草稿带去别的页。
+        // 同一个输入框再点一下不提交，否则全选后按 Ctrl+Z 就撤不回去了
+        if !matches!(&a, Act::PlugFocus(k) if self.prefs_ref().is_some_and(|p| p.focus.as_deref() == Some(k.as_str()))) && !self.commit() { return; }
         let old = self.cfg.clone();
         let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
         match a {
