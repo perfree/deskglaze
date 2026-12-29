@@ -30,7 +30,8 @@ fn event_days(e: &crate::caldav::Event) -> (i64, i64) {
     }
     let offset = crate::caldav::offset_at(e.start);
     let start = crate::caldav::day_of_at(e.start, offset);
-    let end = crate::caldav::day_of_at(e.end - 1, offset).max(start);
+    // 结束时刻可能跨过夏令时切换，要用它自己的偏移
+    let end = crate::caldav::day_of_at(e.end - 1, crate::caldav::offset_at(e.end - 1)).max(start);
     (start, end)
 }
 fn prev_month(y: i32, m: i32) -> (i32, i32) { if m == 1 { (y - 1, 12) } else { (y, m - 1) } }

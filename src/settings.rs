@@ -3178,7 +3178,7 @@ impl App {
         }
     }
     fn win(&mut self, k: u8) {
-        self.commit();
+        if !self.commit() { return; }
         self.pop_fx();
         let at = self.prefs_room().0;
         let Some(p) = &mut self.pop else { return };
@@ -3198,10 +3198,12 @@ impl App {
             }
         }
     }
-    /// 文字输入结束，保存并让插件用上新值
-    pub fn commit(&mut self) {
-        let Some(p) = self.prefs_mut() else { return };
-        let Some(k) = p.focus.take() else { return };
+    /// 文字输入结束，保存并让插件用上新值。返回 false 表示没存上：草稿仍归原来的输入框，
+    /// 调用方不能继续切字段、切页，否则草稿里的密码会漏进别的输入框
+    pub fn commit(&mut self) -> bool {
+        let Some(p) = self.prefs_mut() else { return true };
+        let Some(k) = p.focus.take() else { return true };
+        let saved_hist = (p.hist.clone(), p.hist_key.clone(), p.hist_at);
         p.sel_all = false;
         p.hist.clear();
         p.hist_key.clear();
@@ -3211,22 +3213,20 @@ impl App {
             let src = crate::caldav::sources().into_iter().find(|s| s.id == id);
             let mut changed = false;
             if field == "pass" {
-                let pass = p.draft.clone().unwrap_or_default();
-                if pass.is_empty() || pass == cal_value(id, "pass") { return self.draw_prefs_now(); }
+                let pass = p.draft.take().unwrap_or_default();
+                if pass.is_empty() || pass == cal_value(id, "pass") { self.draw_prefs_now(); return true; }
                 let account = src.as_ref().map(|s| s.account.as_str()).unwrap_or("");
                 match crate::caldav::save_source(id, src.as_ref().map(|s| s.name.as_str()).unwrap_or(""), src.as_ref().map(|s| s.url.as_str()).unwrap_or(""), account, &pass) {
                     Ok(()) => changed = true,
                     Err(e) => {
-                        // 保存失败：草稿留着让用户重试，并告诉用户为什么没存上
-                        if let Some(p) = self.prefs_mut() { p.draft = Some(pass); p.focus = Some(k.clone()); }
+                        // 保存失败：草稿、焦点和撤销历史都留着让用户重试，并告诉用户为什么没存上
                         crate::caldav::report_error(id, format!("保存失败：{e}"));
                         crate::config::log(&format!("日历：保存密码失败 {e}"));
-                        self.draw_prefs_now();
-                        return;
+                        return self.commit_failed(&k, Some(pass), saved_hist);
                     }
                 }
-            } else if let (Some(s), Some(v)) = (src.clone(), p.draft.clone()) {
-                if v == cal_value(id, field) { return self.draw_prefs_now(); }
+            } else if let (Some(s), Some(v)) = (src.clone(), p.draft.take()) {
+                if v == cal_value(id, field) { self.draw_prefs_now(); return true; }
                 let mut s = s;
                 match field {
                     "name" => s.name = v.trim().into(),
@@ -3237,11 +3237,9 @@ impl App {
                 // 地址或账户变了，保存后立刻同步，不用再找同步按钮
                 changed = matches!(field, "url" | "account");
                 if let Err(e) = crate::caldav::save_source(id, &s.name, &s.url, &s.account, "") {
-                    if let Some(p) = self.prefs_mut() { p.draft = Some(v); p.focus = Some(k.clone()); }
                     crate::caldav::report_error(id, format!("保存失败：{e}"));
                     crate::config::log(&format!("日历：保存来源失败 {e}"));
-                    self.draw_prefs_now();
-                    return;
+                    return self.commit_failed(&k, Some(v), saved_hist);
                 }
             }
             crate::caldav::report_error(id, String::new());
@@ -3249,16 +3247,30 @@ impl App {
                 crate::caldav::refresh(self.ctl.0 as isize);
                 crate::caldav::sync(self.ctl.0 as isize);
             }
-            return self.draw_prefs_now();
+            self.draw_prefs_now();
+            return true;
         }
         // 搜索不改设置，只收起光标
-        if k == FIND || k == feedback::FOCUS { return self.draw_prefs_now(); }
-        if crate::dav::mine(&k) { crate::dav::save(); return self.draw_prefs_now(); }
+        if k == FIND || k == feedback::FOCUS { self.draw_prefs_now(); return true; }
+        if crate::dav::mine(&k) { crate::dav::save(); self.draw_prefs_now(); return true; }
         if let (Some(id), Some(v)) = (p.page.clone(), p.draft.take()) {
             self.cfg.put(&id, &k, v);
         }
         let c = self.cfg.clone();
         self.apply(&c);
+        true
+    }
+    /// 日历字段保存失败：把草稿和焦点还给原来的输入框，撤销历史也恢复，返回 false 阻止调用方继续操作
+    fn commit_failed(&mut self, k: &str, draft: Option<String>, hist: (Vec<String>, String, usize)) -> bool {
+        if let Some(p) = self.prefs_mut() {
+            p.draft = draft;
+            p.focus = Some(k.to_string());
+            p.hist = hist.0;
+            p.hist_key = hist.1;
+            p.hist_at = hist.2;
+        }
+        self.draw_prefs_now();
+        false
     }
     /// 编辑当前文本框
     pub fn edit(&mut self, f: impl FnOnce(&mut String)) {
@@ -3357,6 +3369,8 @@ impl App {
 
     pub fn setting(&mut self, a: Act) {
         self.glide.wheel.set(None);
+        // 正在编辑的字段先提交；保存失败就停在这里，别把草稿带去别的页
+        if !self.commit() { return; }
         let old = self.cfg.clone();
         let page = self.prefs_mut().and_then(|p| p.page.clone()).unwrap_or_default();
         match a {
@@ -3419,7 +3433,8 @@ impl App {
             }
             Act::PlugFocus(k) => {
                 // 同一个框再点一下不清历史，否则全选后按 Ctrl+Z 就撤不回去了
-                if self.prefs_mut().is_some_and(|p| p.focus.as_deref() != Some(k.as_str())) { self.commit(); self.hist_clear(); }
+                // 上一个框保存失败时草稿还归它：不能切走，否则密码会漏进新字段
+                if self.prefs_mut().is_some_and(|p| p.focus.as_deref() != Some(k.as_str())) { if !self.commit() { return self.draw_pop(); } self.hist_clear(); }
                 if let Some(p) = self.prefs_mut() {
                     if k == FIND { (p.finding, p.sel) = (true, 0); if !p.find.is_empty() { p.scroll = 0.0; } }
                     // 点进输入框：原值先放进草稿再全选，接着打字就是替换，不会看不见原来的内容

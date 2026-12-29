@@ -2334,7 +2334,10 @@ impl App {
         let is_apps = !toast && matches!(p.kind, Kind::Apps);
         let m = p.mouse;
         let a = p.hit().map(|i| p.hits[i].1.clone());
-        if p.focus.is_some() && !matches!(&a, Some(Act::PlugFocus(k) | Act::PlugFieldDrop(k)) if Some(k) == p.focus.as_ref()) { self.commit(); }
+        // 保存失败时草稿还属于原输入框：这次点击不能继续把焦点切走，否则密码会漏进别的字段
+        if p.focus.is_some() && !matches!(&a, Some(Act::PlugFocus(k) | Act::PlugFieldDrop(k)) if Some(k) == p.focus.as_ref()) {
+            if !self.commit() { return self.draw_pop(); }
+        }
         if is_apps && b == 1 {
             if let Some(p) = &mut self.pop { p.tip_key.clear(); p.tip_ready = false; }
             self.untimer(T_APPS_TIP);
@@ -2478,7 +2481,7 @@ impl App {
         let mut clear_tip = false;
         if let Some(p) = &mut self.pop {
             // 日历：滚轮翻月
-            if matches!(p.kind, Kind::Clock) { p.month -= d.signum(); return self.pop_soon(); }
+            if matches!(p.kind, Kind::Clock) { p.month -= d.signum(); p.cal_day = None; return self.pop_soon(); }
             if matches!(p.kind, Kind::Apps) { clear_tip = true; p.tip_key.clear(); p.tip_ready = false; }
             let step = 80.0;
             // 设置窗口平滑滚过去
@@ -2503,7 +2506,7 @@ impl App {
         let Some(p) = &mut self.pop else { return };
         match (VIRTUAL_KEY(k), &p.kind) {
             (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_DELETE | VK_RETURN | VK_ESCAPE | VK_TAB, Kind::Switcher) => self.switcher_key(k),
-            (VK_RETURN, Kind::Settings) if p.focus.as_deref() == Some(crate::settings::FIND) => { if !p.found.is_empty() { let i = p.sel; self.commit(); self.setting(Act::Jump(i)); } }
+            (VK_RETURN, Kind::Settings) if p.focus.as_deref() == Some(crate::settings::FIND) => { if !p.found.is_empty() { let i = p.sel; if self.commit() { self.setting(Act::Jump(i)); } } }
             (VK_ESCAPE, Kind::Settings) if p.focus.as_deref() == Some(crate::settings::FIND) => { p.unfind(); p.scroll = 0.0; self.commit(); }
             (VK_DOWN | VK_UP, Kind::Settings) if p.finding && !p.found.is_empty() => {
                 let n = p.found.len();
@@ -2512,7 +2515,7 @@ impl App {
             }
             (VK_RETURN, Kind::Settings) if p.focus.as_deref() == Some(crate::feedback::FOCUS) => self.edit(|s| s.push('\n')),
             (VK_BACK, Kind::Settings) => self.edit(|s| { s.pop(); }),
-            (VK_RETURN | VK_ESCAPE, Kind::Settings) => self.commit(),
+            (VK_RETURN | VK_ESCAPE, Kind::Settings) => { self.commit(); }
             (VK_LEFT | VK_RIGHT, Kind::Settings) if p.sel_all => { p.sel_all = false; self.draw_pop(); }
             // 输入框处于全选时，按左右方向键取消全选保留原文字
             (VK_LEFT | VK_RIGHT, Kind::Apps) if p.sel_all => { p.sel_all = false; self.draw_pop(); }
