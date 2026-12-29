@@ -78,13 +78,19 @@ pub fn child(size: i32, tile: bool, list: bool) {
 
 /// 子进程由工作线程启动，界面线程不等待。(已关闭, 进程)
 type Slot = Arc<Mutex<(bool, Option<Child>)>>;
-/// 选择图标文件的子进程：文件对话框会把 Shell 和扩展加载进来，用完即退出。结果写到标准输出
-pub fn pick_file() {
+pub const MANAGER: &str = "#pick-task-manager";
+/// 选择程序或图标文件的子进程：文件对话框会把 Shell 和扩展加载进来，用完即退出。结果写到标准输出
+pub fn pick_file(manager: bool) {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::*;
     let wide = |s: String| s.encode_utf16().collect::<Vec<u16>>();
-    let kinds = wide(format!("{}\0*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.exe\0\0", t!("pick.kinds")));
-    let title = wide(format!("{}\0", t!("pick.title")));
+    let (filter, title) = if manager {
+        ("*.exe\0*.exe".to_owned(), t!("set.manager.choose"))
+    } else {
+        (format!("{}\0*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.exe", t!("pick.kinds")), t!("pick.title"))
+    };
+    let kinds = wide(format!("{filter}\0\0"));
+    let title = wide(format!("{title}\0"));
     let mut b = [0u16; 1024];
     let mut o = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32, lpstrFile: PWSTR(b.as_mut_ptr()), nMaxFile: b.len() as u32,

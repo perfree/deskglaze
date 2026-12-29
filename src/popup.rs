@@ -65,7 +65,7 @@ pub enum Act {
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
     Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), PlugFieldDrop(String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
-    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), Reload,
+    Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, /** 清理旧插件：0 不清了，1 先问，2 确认 */ PlugOld(u8), PlugDir, /** 导出（真）/ 导入（假）全部设置，见 backup.rs */ Backup(bool), /** WebDAV：0 上传，1 恢复（先问一次），2 确认恢复，3 不恢复了 */ Dav(u8), PickIcon(String), ClearIcon(String), PickManager, ResetManager, Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
@@ -567,7 +567,7 @@ fn winx_menu(can_hibernate: bool) -> Vec<Mi> {
         mi(t!("winx.apps"), l("ms-settings:appsfeatures")), mi(t!("winx.power"), l("ms-settings:powersleep")), mi(t!("winx.events"), l("eventvwr.msc")), mi(t!("winx.system"), l("ms-settings:about")),
         mi(t!("winx.devices"), l("devmgmt.msc")), mi(t!("winx.network"), l("ms-settings:network")), mi(t!("winx.disks"), l("diskmgmt.msc")), mi(t!("winx.computer"), l("compmgmt.msc")),
         mi(t!("menu.terminal"), l(tasks::terminal())), mi(t!("menu.terminal.admin"), l(&format!("runas:{}", tasks::terminal()))), sep(),
-        mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi(t!("winx.settings"), l("ms-settings:")).hint("Win+I"), mi(t!("winx.explorer"), l("explorer.exe")).hint("Win+E"),
+        mi(t!("monitor.taskmgr"), l(":taskmgr")).hint("Ctrl+Shift+Esc"), mi(t!("winx.settings"), l("ms-settings:")).hint("Win+I"), mi(t!("winx.explorer"), l("explorer.exe")).hint("Win+E"),
         mi(t!("winx.search"), Act::Keys(vec![VK_LWIN, VK_S])).hint("Win+S"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), sep(),
         ask(t!("menu.signout"), t!("ask.signout"), "/l"), mi(t!("menu.sleep"), Act::Sleep), ask(t!("menu.shutdown"), t!("ask.shutdown"), "/s"), ask(t!("menu.restart"), t!("ask.restart"), "/r"), sep(),
         mi(t!("winx.desktop"), l(":desktop")).hint("Win+D"),
@@ -580,7 +580,7 @@ impl App {
     pub fn system_menu(&self) -> Vec<Mi> {
         with_hibernate(vec![
             mi(t!("menu.about"), l("ms-settings:about")), sep(), mi(t!("menu.system"), l("ms-settings:")), mi(t!("menu.store"), l("ms-windows-store:")), mi(t!("menu.settings"), Act::Settings), sep(),
-            mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi(t!("menu.terminal"), l(tasks::terminal())),
+            mi(t!("monitor.taskmgr"), l(":taskmgr")).hint("Ctrl+Shift+Esc"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi(t!("menu.terminal"), l(tasks::terminal())),
             mi(t!("menu.terminal.admin"), l(&format!("runas:{}", tasks::terminal()))), sep(),
             mi(t!("menu.sleep"), Act::Sleep), mi(t!("menu.restart"), Act::Confirm(t!("ask.restart").into(), Box::new(Act::Shut("/r")))), mi(t!("menu.shutdown"), Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s")))), sep(),
             mi(t!("menu.lock"), Act::Lock).hint("Win+L"), mi(t!("menu.signout"), Act::Confirm(t!("ask.signout").into(), Box::new(Act::Shut("/l")))), sep(),
@@ -815,7 +815,10 @@ impl App {
             p
         } else {
             // 应用面板图标多、常滚动：直接上屏，不等显卡读回内存
-            let made = if matches!(kind, Kind::Apps) { Surface::swift(&self.g, SURF_CLASS, true, self.scale) } else { Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale) };
+            let made = match kind {
+                Kind::Apps | Kind::Notes => Surface::panel(&self.g, SURF_CLASS, self.scale, matches!(kind, Kind::Apps)),
+                _ => Surface::new(&self.g, SURF_CLASS, !passive && !quiet, self.scale),
+            };
             let Ok(surf) = made else { crate::media::want_preview(self.any_preview_open(), self.ctl); return };
             let h = surf.hwnd;
             // 只有应用搜索需要打字；其余面板不加载输入法，省下约 10-20 MB
@@ -1940,7 +1943,7 @@ impl App {
                     let a = match id {
                         _ if own.is_some() => own.as_ref().unwrap().2.clone(),
                         "shot" => l(":shot"), "record" => l(":record"), "cast" => l(":cast"), "clip" => win(&[VK_V]), "desk" => l(":desktop"), "emoji" => win(&[VK_OEM_PERIOD]),
-                        "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l("taskmgr.exe"), "term" => l(tasks::terminal()), "files" => l("explorer.exe"),
+                        "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l(":taskmgr"), "term" => l(tasks::terminal()), "files" => l("explorer.exe"),
                         "monitor" => Act::Monitor, "lock" => Act::Lock, "sleep" => Act::Sleep, "shut" => Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s"))), _ => l("ms-settings:"),
                     };
                     g.fill(b, g.soft(13.0), g.card());
@@ -3199,6 +3202,19 @@ impl App {
                 let _ = std::fs::create_dir_all(&d);
                 tasks::launch(&d.to_string_lossy(), "");
             }
+            Act::ResetManager => {
+                self.cfg.task_manager.clear();
+                self.save_cfg();
+                self.draw_prefs();
+            }
+            Act::PickManager => {
+                let ui = self.ctl.0 as isize;
+                std::thread::spawn(move || {
+                    let Some(path) = crate::helper::ask(&["--pick", "task-manager"]) else { return };
+                    PICKED.lock().unwrap().push((crate::helper::MANAGER.into(), path));
+                    unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_PICKED), LPARAM(0)); }
+                });
+            }
             Act::PickIcon(k) => {
                 let ui = self.ctl.0 as isize;
                 std::thread::spawn(move || {
@@ -3953,6 +3969,7 @@ mod tests {
     #[test]
     fn winx_tools_exist() {
         let v = super::winx_menu(true);
+        assert!(v.iter().any(|m| matches!(&m.act, super::Act::Launch(t, _) if t == ":taskmgr")));
         let dir = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let tools: Vec<_> = v.iter().filter_map(|m| if let super::Act::Launch(t, _) = &m.act { t.ends_with(".msc").then_some(t) } else { None }).collect();
         assert_eq!(tools.len(), 4);

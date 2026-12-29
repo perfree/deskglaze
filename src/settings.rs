@@ -1766,6 +1766,13 @@ impl App {
             r.btns(vec![(t!("set.admin.drop"), fg, Act::Launch(me, "--admin-remove".into()))]);
         }
         r.switch(t!("set.autostart"), t!("help.login"), crate::autostart::on(), Act::Toggle("autostart"));
+        r.head(t!("monitor.taskmgr"));
+        let mut buttons = vec![(t!("set.manager.choose"), r.g.fg(), Act::PickManager)];
+        if !self.cfg.task_manager.is_empty() {
+            buttons.push((t!("set.reset"), r.g.fg(), Act::ResetManager));
+        }
+        r.btns(buttons);
+        r.note(if self.cfg.task_manager.is_empty() { t!("set.manager.default") } else { &self.cfg.task_manager });
         r.head(t!("set.config"));
         let (fg, red) = (r.g.fg(), rgba(0xFF3B30, 1.0));
         let ini = dir().join("config.ini").to_string_lossy().to_string();

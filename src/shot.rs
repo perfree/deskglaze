@@ -2031,6 +2031,22 @@ pub fn run() {
                 pump(500);
             }
             "tray" => for i in tray::ICONS.lock().unwrap().iter() { say(format!("托盘 {} 隐藏={} 始终显示={} 有图={}", i.exe.rsplit('\\').next().unwrap_or(""), i.hidden, i.promoted, i.px.is_some())); },
+            // 在隔离配置里点资源监视的任务管理器按钮。只启动显式配置的测试程序。
+            "manager" => {
+                let mut button = None;
+                with(|a| {
+                    let Some(p) = a.pop.as_ref().filter(|p| matches!(p.kind, popup::Kind::Monitor)) else { return };
+                    if a.cfg.task_manager_target() == "taskmgr.exe" { return; }
+                    if let Some(r) = p.find(&|act| matches!(act, popup::Act::Launch(t, _) if t == ":taskmgr")) {
+                        button = Some((p.surf.hwnd.0 as isize, ((r.x + r.w / 2.) * a.scale) as i32, ((r.y + r.h / 2.) * a.scale) as i32));
+                    }
+                });
+                let Some((h, x, y)) = button else { say("未配置测试程序或找不到任务管理器按钮".into()); continue };
+                emit(Ev::Move(h, x, y));
+                emit(Ev::Down(h, 0, x, y));
+                emit(Ev::Up(h, 0, x, y));
+                pump(500);
+            }
             "wait" => { pump(v.parse().unwrap_or(1000)); }
             // 鼠标移到面板里的某处：popat:横,竖（逻辑像素）
             "popat" => {

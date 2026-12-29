@@ -359,7 +359,7 @@ impl app::App {
         }
         if turn < 1.0 { g.unlayer(); }
         y += list.h + 8.0;
-        for (i, (t, e)) in [(t!("monitor.taskmgr"), "taskmgr.exe"), (t!("monitor.resmon"), "resmon.exe")].into_iter().enumerate() {
+        for (i, (t, e)) in [(t!("monitor.taskmgr"), ":taskmgr"), (t!("monitor.resmon"), "resmon.exe")].into_iter().enumerate() {
             let q = R::new(x0 + i as f32 * (half + 8.0), y, half, 30.0);
             g.fill(q, 15.0, g.card());
             p.hover(g, q, 15.0, over(q));

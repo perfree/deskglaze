@@ -399,6 +399,7 @@ unsafe extern "system" fn on_window(_: HWINEVENTHOOK, ev: u32, h: HWND, _: i32, 
 }
 /// 窗口动画需要的系统事件；关掉对应开关就不监听
 pub fn watch_windows(genie: bool, wobble: bool) {
+    if taskbar::safe_graphics() { return; }
     thread_local! { static HOOKS: std::cell::Cell<[isize; 2]> = const { std::cell::Cell::new([0; 2]) }; }
     let mut v = HOOKS.get();
     for (h, (on, ev)) in v.iter_mut().zip([(genie, EVENT_SYSTEM_CAPTURESTART), (wobble, EVENT_SYSTEM_MOVESIZESTART)]) {
@@ -429,7 +430,7 @@ fn main() {
     std::panic::set_hook(Box::new(|i| config::log(&format!("崩溃: {i}"))));
     match args.first().map(|s| s.as_str()) {
         Some("--plugin-host") => { jshost::main(); return; }
-        Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).is_some_and(|a| a == taskbar::AGAIN)); } return; }
+        Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).map(String::as_str)); } return; }
         Some("--apps" | "--app-icons") => {
             unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
             helper::child(app::APP_ICON, args.get(1).is_some_and(|a| a == "1"), args[0] == "--apps");
@@ -443,7 +444,7 @@ fn main() {
         Some("--restore-plugin") => { lang::set(config::Config::pick_lang()); catalog::restore(args.get(1).map(String::as_str)); return; }
         Some("--admin-remove") => { admin::remove(); return; }
         Some("--admin-update") => { admin::update(); return; }
-        Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) if k.starts_with("backup-") => helper::pick_backup(k == "backup-save"), Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file() } return; }
+        Some("--pick") => { lang::set(config::Config::pick_lang()); match args.get(1) { Some(k) if k.starts_with("backup-") => helper::pick_backup(k == "backup-save"), Some(k) if k == "task-manager" => helper::pick_file(true), Some(k) => helper::pick_many(k == "folder"), None => helper::pick_file(false) } return; }
         #[cfg(feature = "shot")]
         Some("--shot") => { if let Err(e) = unsafe { run() } { config::log(&format!("自检失败: {e}")); } return; }
         Some("--restore") => { install::restore(); return; }
@@ -461,7 +462,12 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
         if !migrate::run() { return; }
         install::sync_version();
-        if args.first().is_some_and(|a| a == autostart::ARG) { autostart::wait_shell(); }
+        if args.first().is_some_and(|a| a == autostart::ARG) {
+            autostart::wait_shell();
+            // 登录时在创建图形设备前就开始守护，覆盖初始化期间的驱动异常。
+            taskbar::spawn_watchdog();
+        }
+        if taskbar::safe_graphics() { config::log("登录启动遇到访问冲突，本次使用软件绘制，暂停窗口动画"); }
         config::log(&format!("启动 {}", feedback::versions()));
         if let Err(e) = run() {
             config::log(&format!("启动失败: {e}"));

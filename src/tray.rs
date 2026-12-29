@@ -69,6 +69,8 @@ pub struct Icon {
     pub rect: RECT,
     /// 图像被应用清空了（闪烁时的「灭」）
     pub blank: bool,
+    /// 企业微信闪烁期间暂存上一张图。只在托盘线程持有，不复制到绘制快照。
+    pub before_blank: Option<(Instant, (u32, Vec<u8>))>,
     /// 最近一次「灭」的时间和连续次数
     pub blink: Option<(Instant, u32)>,
     pub seat: Seat,
@@ -905,7 +907,7 @@ unsafe fn sync_slots(h: HWND) {
 pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
     ICONS.lock().unwrap().iter().map(|i| Icon {
         hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), hidden: i.hidden, promoted: i.promoted,
-        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, blink: i.blink, seat: i.seat, since: i.since, wont: i.wont,
+        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, before_blank: None, blink: i.blink, seat: i.seat, since: i.since, wont: i.wont,
     }).collect()
 }
 /// 托盘图标是否对应某个 Dock 固定项（按完整 exe 路径或打包应用 AUMID 精确匹配，排除浏览器 PWA）
@@ -1253,6 +1255,27 @@ impl Icon {
                 .iter().any(|name| self.tip.trim().eq_ignore_ascii_case(name))
     }
     fn needs_version(&self) -> bool { self.version < 3 && !self.intel_graphics() }
+    fn wxwork(&self) -> bool { self.exe.rsplit('\\').next().is_some_and(|e| e.eq_ignore_ascii_case("WXWork.exe")) }
+
+    fn update_image(&mut self, p: (u32, Vec<u8>), now: Instant) {
+        let blank = p.1.iter().skip(3).step_by(4).all(|&alpha| alpha == 0);
+        if !blank {
+            self.before_blank = None;
+        } else if !self.blank && self.wxwork() {
+            self.before_blank = self.px.take().map(|old| (now, old));
+        }
+        self.blank = blank;
+        self.show(p);
+    }
+
+    fn recover_image(&mut self, now: Instant) -> bool {
+        let Some((since, _)) = &self.before_blank else { return false };
+        if self.hidden || !self.blank || now.duration_since(*since) < Duration::from_secs(5) { return false; }
+        let (_, p) = self.before_blank.take().unwrap();
+        self.blank = false;
+        self.show(p);
+        true
+    }
 
     /// 应用给了一张图
     pub fn show(&mut self, p: (u32, Vec<u8>)) {
@@ -1371,13 +1394,15 @@ fn record(d: &TrayData) -> bool {
                 // 必须立即拷贝像素，应用返回后可能销毁句柄
                 // 图标句柄为空是要求清空：微信这类应用靠「有图、没图」来回切换来闪烁
                 let px = if n.hicon == 0 { (i.rev != 0).then(|| (16, vec![0; 16 * 16 * 4])) } else { crate::gfx::hicon_pixels(HICON(n.hicon as i32 as isize as _)) };
-                if let Some(p) = px {
-                    i.blank = p.1.iter().all(|b| *b == 0);
-                    i.show(p);
-                }
+                if let Some(p) = px { i.update_image(p, Instant::now()); }
             }
             if n.flags & 4 != 0 { i.tip = wstr(&n.tip); }
-            if n.flags & 8 != 0 && n.state_mask & 1 != 0 { i.hidden = n.state & 1 != 0; }
+            if n.flags & 8 != 0 && n.state_mask & 1 != 0 {
+                i.hidden = n.state & 1 != 0;
+            } else if d.msg == 0 && i.hidden && !i.blank && i.wxwork() {
+                // 重新登记时没声明隐藏，不再沿用旧图标的隐藏位。普通更新仍保留原状态。
+                i.hidden = false;
+            }
             if lit && i.rev != 0 && (i.hidden || i.blank) && blink(&mut i.blink, Instant::now()) { ALERT.lock().unwrap().push(i.exe.clone()); }
         }
         2 => l.retain(|i| !same(i)),
@@ -1566,8 +1591,16 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     Some(v) => for x in v { let _ = SendNotifyMessageW(HWND(x as _), created(), WPARAM(0), LPARAM(0)); },
                     None => {
                         SetTimer(Some(h), 1, 2500, None);
-                        if prune_orphans(&mut ICONS.lock().unwrap()) {
-                            SEATED.store(true, Ordering::Relaxed);
+                        let (pruned, restored) = {
+                            let mut icons = ICONS.lock().unwrap();
+                            let pruned = prune_orphans(&mut icons);
+                            let now = Instant::now();
+                            let mut restored = false;
+                            for i in &mut *icons { restored |= i.recover_image(now); }
+                            (pruned, restored)
+                        };
+                        if pruned { SEATED.store(true, Ordering::Relaxed); }
+                        if pruned || restored {
                             tell_ui(crate::NOTE_TRAY);
                         }
                     }
@@ -2173,6 +2206,60 @@ mod tests {
         let (t, mut s) = (Instant::now(), None);
         assert!(!blink(&mut s, t) && !blink(&mut s, t + Duration::from_secs(9)) && blink(&mut s, t + Duration::from_secs(10)));
         ICONS.lock().unwrap().retain(|i| i.uid != 77);
+    }
+    #[test]
+    fn wxwork_reregister_and_blank_messages() {
+        let _one = ONE.lock().unwrap();
+        let hwnd = unsafe { GetDesktopWindow() }.0 as isize;
+        let uid = 1077;
+        ICONS.lock().unwrap().push(Icon { hwnd, uid, exe: "wxwork.EXE".into(), hidden: true, ..Default::default() });
+        let hicon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap().0 as u32;
+        let send = |msg, icon, hide| {
+            let mut d: TrayData = unsafe { std::mem::zeroed() };
+            (d.msg, d.nid.hwnd, d.nid.uid, d.nid.hicon) = (msg, hwnd as u32, uid, icon);
+            d.nid.flags = 2;
+            if hide { d.nid.flags |= 8; d.nid.state_mask = 1; d.nid.state = 1; }
+            record(&d);
+            snap(|_| false).into_iter().find(|i| i.uid == uid).unwrap()
+        };
+        assert!(send(0, hicon, true).hidden);
+        assert!(send(1, hicon, false).hidden);
+        let visible = send(0, hicon, false);
+        assert!(crate::bar::shown(&visible));
+        let off = send(1, 0, false);
+        assert!(off.blank && off.before_blank.is_none());
+        let mut icons = ICONS.lock().unwrap();
+        let k = icons.iter().position(|i| i.uid == uid).unwrap();
+        let mut icon = icons.remove(k);
+        drop(icons);
+        assert!(icon.recover_image(Instant::now() + Duration::from_secs(6)));
+        assert_eq!(icon.px, visible.px);
+        assert!(crate::bar::shown(&icon));
+    }
+    #[test]
+    fn wxwork_restores_only_a_stalled_blink() {
+        let t = Instant::now();
+        let at = |secs| t + Duration::from_secs(secs);
+        let on = (1, vec![10, 20, 30, 255]);
+        let off = (1, vec![0; 4]);
+        let mut i = Icon { exe: r"C:\App\WXWork.exe".into(), ..Default::default() };
+        i.update_image(on.clone(), t);
+        i.update_image(off.clone(), t);
+        let blank_rev = i.rev;
+        assert!(i.blank && !i.recover_image(at(1)));
+        i.update_image(off.clone(), at(3));
+        assert!(i.recover_image(at(5)) && !i.blank && i.rev != blank_rev);
+        assert_eq!(i.px.as_ref(), Some(&on));
+        assert!(!i.recover_image(at(6)));
+        i.update_image(off.clone(), at(7));
+        i.hidden = true;
+        assert!(!i.recover_image(at(15)) && i.hidden);
+        i.hidden = false;
+        i.update_image(on.clone(), at(16));
+        assert!(!i.recover_image(at(22)));
+        i.exe = "OtherWXWork.exe".into();
+        i.update_image(off, at(23));
+        assert!(!i.recover_image(at(33)) && i.blank);
     }
     #[test]
     fn usual_picture() {

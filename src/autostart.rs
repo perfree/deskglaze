@@ -28,7 +28,11 @@ static LOCK: Mutex<()> = Mutex::new(());
 pub fn on() -> bool {
     let mut s = SEEN.lock().unwrap();
     if let Some((t, v)) = *s { if t.elapsed() < Duration::from_secs(3) { return v; } }
-    let v = run_on(NAME) || task_on();
+    let v = std::env::current_exe().is_ok_and(|p| {
+        let cur = p.to_string_lossy();
+        (run_on(NAME) && run_get(NAME).as_deref().and_then(exe_of).is_some_and(|e| crate::install::same_path(e, &cur)))
+            || task_on(&cur)
+    });
     *s = Some((Instant::now(), v));
     v
 }
@@ -72,9 +76,11 @@ pub fn migrate() {
             if run_on(OLD) {
                 if let Some(e) = &cur_s { if enable(e) { run_del(OLD); } }
             } else if run_on(NAME) {
-                let old = run_get(NAME).as_deref().and_then(exe_of).map(String::from);
-                // 安装版切到当前安装路径；便携版或开发版沿用原登记路径
-                let target = if installed {
+                let command = run_get(NAME);
+                let old = command.as_deref().and_then(exe_of).map(String::from);
+                // 便携版移动过且旧文件确实已不存在时才接管，开发版不抢占登记。
+                let repair = old.as_deref().zip(cur_s.as_deref()).is_some_and(|(old, cur)| orphaned(old, cur));
+                let target = if installed || repair {
                     cur_s.clone()
                 } else {
                     old.clone().filter(|e| std::path::Path::new(e).exists())
@@ -83,9 +89,12 @@ pub fn migrate() {
                     match task_add(&target) {
                         Ok(()) => { run_del(NAME); log("自启动已改用计划任务"); }
                         Err(e) => {
-                            if installed && !old.as_deref().is_some_and(|o| crate::install::same_path(o, &target)) {
-                                if run_set(NAME, &format!("\"{target}\"")) {
-                                    log("自启动已切换到当前安装路径");
+                            let moved = (installed || repair) && !old.as_deref().is_some_and(|o| crate::install::same_path(o, &target));
+                            let legacy = cur_s.as_deref().is_some_and(|cur| crate::install::same_path(cur, &target))
+                                && command.as_deref().is_some_and(|cmd| cmd == format!("\"{target}\""));
+                            if moved || legacy {
+                                if run_fallback(&target) {
+                                    log("已更新注册表登录启动命令");
                                 }
                             } else {
                                 log(&format!("自启动无法改用计划任务，继续用注册表: {e}"));
@@ -94,7 +103,8 @@ pub fn migrate() {
                     }
                 }
             } else if let (Some(cur), Some((true, xml))) = (&cur_s, task_info()) {
-                if let Some(updated) = update_task_xml(&xml, cur, installed) {
+                let repair = command_from_xml(&xml).is_some_and(|old| orphaned(&old, cur));
+                if let Some(updated) = update_task_xml(&xml, cur, installed || repair) {
                     match sid().and_then(|sid| register(&sid, &updated, TASK_UPDATE)) {
                         Ok(()) => log("已更新登录自启动任务"),
                         Err(e) => log(&format!("更新自启动任务失败: {e}")),
@@ -125,12 +135,27 @@ fn enable(exe: &str) -> bool {
         Ok(()) => { run_del(NAME); true }
         Err(e) => {
             log(&format!("创建自启动任务失败，改用注册表: {e}"));
-            run_set(NAME, &format!("\"{exe}\""))
+            run_fallback(exe)
         }
     }
 }
 
 // ---------- 注册表 ----------
+
+fn orphaned(old: &str, cur: &str) -> bool {
+    !cfg!(debug_assertions) && repairable(old, cur, |p| std::path::Path::new(p).try_exists())
+}
+fn repairable(old: &str, cur: &str, exists: impl Fn(&str) -> std::io::Result<bool>) -> bool {
+    let named = |p: &str| std::path::Path::new(p).file_name().is_some_and(|n| n.eq_ignore_ascii_case("deskglaze.exe"));
+    named(old) && named(cur) && !crate::install::same_path(old, cur) && matches!(exists(old), Ok(false))
+}
+
+fn run_command(exe: &str) -> String { format!("\"{exe}\" {ARG}") }
+fn run_fallback(exe: &str) -> bool {
+    let ok = run_set(NAME, &run_command(exe));
+    if !ok { log("写入注册表自启动失败"); }
+    ok
+}
 
 fn run_get(name: PCWSTR) -> Option<String> {
     let mut b = [0u16; 1024];
@@ -180,9 +205,12 @@ fn folder() -> windows::core::Result<ITaskFolder> {
 }
 fn sid() -> windows::core::Result<String> { crate::admin::user_sid().ok_or_else(windows::core::Error::from_thread) }
 
-fn task_on() -> bool {
-    let f = || unsafe { folder()?.GetTask(&task_name(&sid()?))?.Enabled() };
-    f().is_ok_and(|v: windows::Win32::Foundation::VARIANT_BOOL| v.as_bool())
+fn task_on(cur: &str) -> bool {
+    task_info().is_some_and(|(enabled, xml)| task_matches(enabled, &xml, cur))
+}
+fn task_matches(enabled: bool, xml: &str, cur: &str) -> bool {
+    enabled && enabled_logon(xml).is_some()
+        && command_from_xml(xml).is_some_and(|e| crate::install::same_path(&e, cur))
 }
 /// 自启动任务是否启用，以及完整定义。迁移时保留用户调整过的设置。
 fn task_info() -> Option<(bool, String)> {
@@ -343,18 +371,56 @@ mod tests {
         assert!(moved.contains("<Delay>PT15S</Delay>"));
         assert_eq!(command_from_xml(&moved).as_deref(), Some(other));
     }
-    /// 真的登记再删掉，不碰注册表。会动到真实的自启动任务，已经有了就不测
+    #[test]
+    fn portable_repair_requires_a_missing_copy() {
+        let (old, cur) = (r"D:\Old\DeskGlaze.exe", r"D:\New\deskglaze.exe");
+        assert!(repairable(old, cur, |_| Ok(false)));
+        assert!(!repairable(old, cur, |_| Ok(true)));
+        assert!(!repairable(old, cur, |_| Err(std::io::ErrorKind::PermissionDenied.into())));
+        assert!(!repairable(old, old, |_| Ok(false)));
+        assert!(!repairable(old, r"C:\Other.exe", |_| Ok(false)));
+        let disabled = task_xml("S-1-5-21-1", old).replace("<Enabled>true", "<Enabled>false");
+        assert_eq!(update_task_xml(&disabled, cur, true), None);
+    }
+    #[test]
+    fn only_current_enabled_logon_counts() {
+        let exe = r"C:\Desk & Glaze\deskglaze.exe";
+        let xml = task_xml("S-1-5-21-1", exe);
+        assert!(task_matches(true, &xml, &exe.to_uppercase()));
+        assert!(!task_matches(false, &xml, exe));
+        assert!(!task_matches(true, &xml.replace("LogonTrigger", "BootTrigger"), exe));
+        assert!(!task_matches(true, &xml.replace("<Enabled>true", "<Enabled>false"), exe));
+        assert!(!task_matches(true, &xml, r"D:\old\deskglaze.exe"));
+        assert_eq!(run_command(exe), format!("\"{exe}\" --logon"));
+        assert_eq!(exe_of(&run_command(exe)), Some(exe));
+    }
+    /// 使用独立任务名、仅按需运行，不触碰用户的登录触发器和注册表。
     #[test]
     #[ignore]
     fn live() {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-        assert!(!task_on(), "已有自启动任务");
-        task_add(&std::env::current_exe().unwrap().to_string_lossy()).unwrap();
-        let on = task_on();
-        task_del().unwrap();
-        assert!(on && !task_on());
-        task_del().unwrap();
-        assert!(crate::taskbar::ready(false));
+        let sid = sid().unwrap();
+        let name = BSTR::from(format!("DeskGlaze Test {}", std::process::id()));
+        let path = std::env::var("ComSpec").unwrap();
+        let xml = task_xml(&sid, &path);
+        let xml = format!("{}{}", xml.split_once("<Triggers>").unwrap().0, xml.split_once("</Triggers>").unwrap().1)
+            .replace(ARG, "/d /c exit 42");
+        let no = VARIANT::default();
+        unsafe {
+            let f = folder().unwrap();
+            let task = f.RegisterTask(&name, &BSTR::from(xml), TASK_CREATE.0, &no, &no, TASK_LOGON_INTERACTIVE_TOKEN, &no).unwrap();
+            struct Cleanup(ITaskFolder, BSTR);
+            impl Drop for Cleanup {
+                fn drop(&mut self) { unsafe { self.0.DeleteTask(&self.1, 0).unwrap(); } }
+            }
+            let _cleanup = Cleanup(f, name);
+            task.Run(&no).unwrap();
+            for _ in 0..100 {
+                if task.LastTaskResult().unwrap() == 42 { return; }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("计划任务未返回预期结果: {:08X}", task.LastTaskResult().unwrap());
+        }
     }
     /// 只让系统校验格式，不真的登记
     #[test]

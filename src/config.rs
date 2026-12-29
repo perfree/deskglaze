@@ -287,6 +287,8 @@ pub struct Config {
     /// 各显示器：(标识, 显示顶栏, 显示 Dock)，只记关掉过的；以及托盘、灵动岛、通知放在哪块屏，空是跟随系统主屏
     pub screens: Vec<(String, bool, bool)>,
     pub home: String,
+    /// 任务管理器替代程序。空值沿用系统的 taskmgr.exe 入口。
+    pub task_manager: String,
     /// 原生托盘插槽所在的显示器设备路径。空串表示在所有可见顶栏上显示。
     pub slot_screen: String,
     /// 主题插件盖住的选项：(插件, 选项, 主人自己的值, 主题的值)。不存盘，存盘时写主人自己的
@@ -359,12 +361,25 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
 
+pub fn task_manager_path(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    matches!(p.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+        && p.is_absolute() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && !path.contains(['"', '\n', '\r', '\0'])
+}
+
 impl Config {
+    pub fn task_manager_target(&self) -> &str {
+        if task_manager_path(&self.task_manager) && std::path::Path::new(&self.task_manager).is_file() {
+            &self.task_manager
+        } else { "taskmgr.exe" }
+    }
+
     pub fn view_bar_opts(&self, id: &str) -> Opts {
         Opts { no_bar: !self.on_screen(id).0, ..self.o }
     }
@@ -459,6 +474,7 @@ impl Config {
                 "image" => if let Some((k, f)) = v.rsplit_once('|') { if !k.is_empty() && !f.is_empty() { c.set_image(k, f); } },
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
+                "task_manager" if task_manager_path(v) => c.task_manager = v.into(),
                 "slot_screen" => c.slot_screen = v.into(),
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
                 "kind" => if let Some((t, k)) = v.rsplit_once('|') { if let Ok(k) = k.parse() { c.kinds.push((t.into(), k)); } },
@@ -510,6 +526,7 @@ impl Config {
         for (k, f) in &self.icons { s += &format!("image={k}|{f}\n"); }
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
+        if !self.task_manager.is_empty() { s += &format!("task_manager={}\n", self.task_manager); }
         if !self.slot_screen.is_empty() { s += &format!("slot_screen={}\n", self.slot_screen); }
         if self.win.0 > 0.0 { s += &format!("prefs_size={:.0}x{:.0}\n", self.win.0, self.win.1); }
         for p in &self.pins {
@@ -853,6 +870,21 @@ mod tests {
         assert_eq!(std::fs::metadata(&now).unwrap().len(), LOG_BYTES);
         assert!(std::fs::read_to_string(&old).unwrap().ends_with("next\n"));
         std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn task_manager_round_trip() {
+        let path = r"C:\Program Files\任务管理器\Argus.EXE";
+        let c = Config::parse(&format!("task_manager={path}"));
+        assert_eq!(Config::parse(&c.text()).task_manager, path);
+        assert_eq!(c.task_manager_target(), "taskmgr.exe");
+        let local = std::env::current_exe().unwrap();
+        let c = Config::parse(&format!("task_manager={}", local.display()));
+        assert_eq!(c.task_manager_target(), local.to_str().unwrap());
+        for bad in ["Argus.exe", "runas:Argus.exe", r"\\host\dir\App.exe", r"C:\a.cmd", r"C:\a.exe --flag"] {
+            let c = Config::parse(&format!("task_manager={bad}"));
+            assert!(c.task_manager.is_empty());
+            assert_eq!(c.task_manager_target(), "taskmgr.exe");
+        }
     }
     #[test]
     fn alt_tab_defaults() {

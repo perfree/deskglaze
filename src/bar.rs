@@ -930,7 +930,7 @@ impl App {
                     1 => { let f = self.front(); if f != 0 { tasks::zoom(f); } }
                     2 => { let w = (self.screen.right - self.screen.left) as f32 / self.scale; self.open(Kind::Apps, At::Mid(w / 2.0)); }
                     3 => tasks::system(":desktop"),
-                    4 => tasks::launch("taskmgr.exe", ""),
+                    4 => self.command(":taskmgr", ""),
                     _ => {}
                 }
                 return;
