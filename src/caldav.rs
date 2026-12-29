@@ -264,8 +264,21 @@ fn load_cache(id: &str) -> Vec<Event> {
     // 旧版本留下的明文 JSON：读出来立刻加密写回；写不回去就把明文删掉，不能留一份明文在磁盘上
     if legacy {
         if let Err(e) = save_cache(id, &events) {
-            crate::config::log(&format!("日历：明文缓存迁移失败 {e}，已删除该明文缓存，下次同步会重建"));
+            // 写回失败（例如文件是只读的）：先去掉只读属性再删，删掉才敢说已清理
             let _ = std::fs::remove_file(&path);
+            if path.exists() {
+                if let Ok(m) = std::fs::metadata(&path) {
+                    let mut perm = m.permissions();
+                    perm.set_readonly(false);
+                    let _ = std::fs::set_permissions(&path, perm);
+                }
+                let _ = std::fs::remove_file(&path);
+            }
+            if path.exists() {
+                crate::config::log(&format!("日历：明文缓存迁移失败 {e}，且无法删除明文缓存 {}，它仍留在磁盘上", path.display()));
+            } else {
+                crate::config::log(&format!("日历：明文缓存迁移失败 {e}，已删除该明文缓存，下次同步会重建"));
+            }
             return vec![];
         }
     }
@@ -564,26 +577,19 @@ fn host_of(address: &str) -> Option<String> {
     let host = host.trim_matches('.').to_ascii_lowercase();
     (!host.is_empty()).then_some(host)
 }
-/// 是否允许把配置站点的凭据发给这个地址：同主机，或同一可注册域下的子域（iCloud 的
-/// caldav.icloud.com → pXX-caldav.icloud.com 这类发现流程），其余一律视为第三方。
+/// 是否允许把配置站点的凭据发给这个地址。默认只信同主机；
+/// 只有 iCloud 的发现流程（caldav.icloud.com → pXX-caldav.icloud.com）才允许同域兄弟，
+/// 其余目标一律要求同主机。不依赖公共后缀表，避免列表不全时把凭据送给别的注册域。
 fn trusted(target: &str, home: Option<&str>) -> bool {
     let Some(t) = host_of(target) else { return false };
     let Some(home) = home else { return false };
     if home.is_empty() { return false; }
     if t == home { return true; }
-    let (a, b) = (reg_domain(&t), reg_domain(home));
-    !a.is_empty() && a == b
+    // iCloud：配置的是 caldav.icloud.com，发现结果可能是 pXX-caldav.icloud.com / pXX-caldav.icloud.com.cn
+    let is_icloud = |h: &str| h == "caldav.icloud.com" || h == "caldav.icloud.com.cn" || h.ends_with("-caldav.icloud.com") || h.ends_with("-caldav.icloud.com.cn");
+    is_icloud(home) && is_icloud(&t)
 }
-/// 双级公共后缀（co.uk、com.cn 之类）：计算可注册域要跳过它们，否则会把别人的站点当成同域
-const MULTI_SUFFIX: [&str; 48] = ["co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "co.jp", "ne.jp", "or.jp", "go.jp", "com.cn", "net.cn", "org.cn", "gov.cn", "com.au", "net.au", "org.au", "com.br", "com.tw", "com.hk", "co.in", "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz", "co.za", "org.za", "com.mx", "com.ar", "com.tr", "com.sg", "com.my", "com.ph", "com.vn", "co.th", "co.id", "co.kr", "or.kr", "com.ua", "com.pl", "co.il", "com.co", "com.pe", "com.ve", "com.do", "com.ec", "com.gt", "com.uy"];
-fn reg_domain(host: &str) -> String {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() < 2 { return String::new(); }
-    let last2 = parts[parts.len() - 2..].join(".");
-    let take = if MULTI_SUFFIX.contains(&last2.as_str()) && parts.len() >= 3 { 3 } else { 2 };
-    if parts.len() < take { return String::new(); }
-    parts[parts.len() - take..].join(".")
-}
+
 fn well_known(address: &str) -> String {
     let mut base = address.to_string();
     if let Some(p) = base.find("://").map(|i| i + 3) {
@@ -1386,15 +1392,20 @@ mod tests {
         assert!(host_of("https://caldav.icloud.com\\@evil.com/x").is_none());
     }
     #[test]
-    fn public_suffix_is_not_a_registrable_domain() {
+    fn credentials_only_go_to_the_configured_host_or_icloud_siblings() {
+        // 默认只信同主机；不再靠公共后缀表猜「同一可注册域」，避免表不全时跨注册域发凭据
+        let home = Some("cal.victim.com.ru");
+        assert!(trusted("https://cal.victim.com.ru/x", home));
+        assert!(!trusted("https://attacker.com.ru/x", home));
         let home = Some("cal.victim.co.uk");
         assert!(trusted("https://cal.victim.co.uk/x", home));
         assert!(!trusted("https://attacker.co.uk/x", home));
+        assert!(!trusted("https://sub.cal.victim.co.uk/x", home));
+        // iCloud 的发现流程是唯一允许的同域兄弟
         assert!(trusted("https://p01-caldav.icloud.com/x", Some("caldav.icloud.com")));
-        // co.nz 也是公共后缀，不能让不同注册人的主机互相带凭据
-        let home = Some("cal.victim.co.nz");
-        assert!(trusted("https://cal.victim.co.nz/x", home));
-        assert!(!trusted("https://attacker.co.nz/x", home));
+        assert!(trusted("https://caldav.icloud.com/x", Some("caldav.icloud.com")));
+        assert!(!trusted("https://p01-caldav.icloud.com.evil.com/x", Some("caldav.icloud.com")));
+        assert!(!trusted("https://evilcaldav.icloud.com/x", Some("caldav.icloud.com")));
     }
     #[test]
     fn expansion_keeps_instances_overlapping_the_left_edge() {
