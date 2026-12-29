@@ -14,6 +14,14 @@ impl Drop for Glance {
     fn drop(&mut self) { unsafe { if self.thumb != 0 { let _ = DwmUnregisterThumbnail(self.thumb); } let _ = DestroyWindow(self.hwnd); } }
 }
 impl Glance {
+    pub fn hwnd(&self) -> HWND { self.hwnd }
+    pub fn contains_hwnd(&self, h: HWND) -> bool { self.hwnd() == h }
+    pub fn follow(&self, under: HWND) {
+        if !crate::zorder::safe_anchor(under, true) || !crate::gfx::on_top(self.hwnd) { return; }
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(under), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
     /// under：放在哪个窗口下面
     pub fn new(win: isize, under: HWND) -> Result<Glance> {
         let h = hw(win);
@@ -21,6 +29,10 @@ impl Glance {
             let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST;
             let host = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 1, 1, None, None, None, None)?;
             let mut g = Glance { win, hwnd: host, thumb: 0 };
+            let on = 1i32;
+            for k in [DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_EXCLUDED_FROM_PEEK] {
+                let _ = DwmSetWindowAttribute(host, k, &on as *const _ as _, 4);
+            }
             SetLayeredWindowAttributes(host, COLORREF(0), 255, LWA_ALPHA)?;
             g.thumb = DwmRegisterThumbnail(host, h)?;
             let z = DwmQueryThumbnailSourceSize(g.thumb)?;
@@ -28,7 +40,9 @@ impl Glance {
             let b = if IsIconic(h).as_bool() { crate::fx::rest_box(h, None, (z.cx, z.cy)) } else { crate::fx::frame(h) }.ok_or_else(windows::core::Error::empty)?;
             let (l, t, w, d) = (b.l as i32, b.t as i32, (b.r - b.l) as i32, (b.b - b.t) as i32);
             DwmUpdateThumbnailProperties(g.thumb, &DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY, rcDestination: RECT { left: 0, top: 0, right: w, bottom: d }, opacity: 255, fVisible: true.into(), ..Default::default() })?;
-            SetWindowPos(host, Some(under), l, t, w, d, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+            if !crate::zorder::safe_anchor(under, true) { return Err(windows::core::Error::empty()); }
+            SetWindowPos(host, Some(under), l, t, w, d, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)?;
+            if !crate::gfx::on_top(host) { return Err(windows::core::Error::empty()); }
             Ok(g)
         }
     }

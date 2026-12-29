@@ -15,6 +15,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Shell::{SHAllocShared, SHFreeShared, SHLockShared, SHUnlockShared};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[repr(C)]
@@ -181,6 +182,7 @@ static BOOST: AtomicUsize = AtomicUsize::new(0);
 const WM_BOOST: u32 = WM_APP + 9;
 const WM_RESYNC: u32 = WM_APP + 10;
 const WM_SLOTS: u32 = WM_APP + 12;
+const WM_SLOT_Z: u32 = WM_APP + 13;
 /// 避开 timer 1（托盘收集/置顶）与 timer 2（WM_AUDIT 对账）
 const SLOT_TIMER: usize = 3;
 static SELF_CAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -256,15 +258,27 @@ pub fn set_slot_host(h: Option<SlotHost>) {
 /// 读取当前插槽汇总状态
 pub fn slot_snap() -> SlotState { SLOT_STATE.lock().unwrap().clone() }
 
-/// 判断目标窗口 o 是否已经位于 bar 上方（最多检查 64 层）
-unsafe fn is_above(o: HWND, bar: HWND) -> bool {
-    let mut p = GetWindow(bar, GW_HWNDPREV).ok();
+unsafe fn slot_top(o: HWND) -> bool {
+    crate::gfx::on_top(o) || !crate::zorder::desktop_busy()
+        && SetWindowPos(o, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP).is_ok() && crate::gfx::on_top(o)
+}
+
+/// 只跟随置顶前驱。顶栏刚掉层时等它自愈，不能让托盘也跟着掉进普通层。
+unsafe fn slot_after(o: HWND, bar: HWND, open: bool) -> Option<HWND> {
+    if !crate::gfx::on_top(o) { return None; }
+    if bar.0.is_null() { return Some(HWND_TOPMOST); }
+    if !crate::gfx::on_top(bar) || crate::taskbar::pid_of(bar) != std::process::id() { return None; }
+    if open { return Some(bar); }
+    let mut cur = bar;
     for _ in 0..64 {
-        let Some(cur) = p else { return false };
-        if cur == o { return true; }
-        p = GetWindow(cur, GW_HWNDPREV).ok();
+        cur = match crate::gfx::prev_window_checked(cur) {
+            Ok(Some(w)) if crate::gfx::on_top(w) => w,
+            Ok(None) => return Some(HWND_TOPMOST),
+            _ => return None,
+        };
+        if cur != o && crate::zorder::safe_anchor(cur, true) { return Some(cur); }
     }
-    false
+    None
 }
 
 /// 确保托管插槽位于顶栏 bar 之上，且不盖过已打开的菜单 / 灵动岛 / 横幅；异步调用避免阻塞界面线程
@@ -272,17 +286,23 @@ pub fn raise_bar(bar: HWND) {
     SLOT_BAR.store(bar.0 as isize, Ordering::Relaxed);
     let o = own();
     if o.0.is_null() || bar.0.is_null() || DIRECT.load(Ordering::SeqCst) > 0 { return; }
+    // 排队的只是一条通知。前驱到执行时再查，免得它在排队期间已还原或换层。
+    unsafe { let _ = PostMessageW(Some(o), WM_SLOT_Z, WPARAM(0), LPARAM(0)); }
+}
+
+fn align_slot(o: HWND) {
+    let bar = HWND(SLOT_BAR.load(Ordering::Relaxed) as _);
+    if bar.0.is_null() || DIRECT.load(Ordering::SeqCst) > 0 { return; }
     let has_slots = !SLOTS.lock().unwrap().is_empty();
     let vis = has_slots && SLOT_HOST.lock().unwrap().is_some_and(|h| h.visible);
     if !vis { return; }
     unsafe {
-        if SLOT_OPEN.load(Ordering::Relaxed) {
-            if is_above(o, bar) { let _ = SetWindowPos(o, Some(bar), 0, 0, 0, 0, KEEP | SWP_ASYNCWINDOWPOS); }
-            return;
+        if !slot_top(o) { return; }
+        if let Some(after) = slot_after(o, bar, SLOT_OPEN.load(Ordering::Relaxed)) {
+            if GetWindow(o, GW_HWNDPREV).ok().unwrap_or(HWND_TOPMOST) != after {
+                let _ = SetWindowPos(o, Some(after), 0, 0, 0, 0, KEEP);
+            }
         }
-        if is_above(o, bar) { return; }
-        let after = GetWindow(bar, GW_HWNDPREV).ok().filter(|p| !p.0.is_null() && *p != o).unwrap_or(HWND_TOPMOST);
-        let _ = SetWindowPos(o, Some(after), 0, 0, 0, 0, KEEP | SWP_ASYNCWINDOWPOS);
     }
 }
 
@@ -844,19 +864,17 @@ unsafe fn sync_slots(h: HWND) {
         SLOT_RGN.with(|r| apply_rgn(h, &r.borrow()));
     }
     let bar = HWND(SLOT_BAR.load(Ordering::Relaxed) as _);
-    if SLOT_OPEN.swap(open, Ordering::Relaxed) != open && rt.visible && !bar.0.is_null() { raise_bar(bar); }
+    let direct = DIRECT.load(Ordering::SeqCst) != 0;
+    let lost = !crate::gfx::on_top(h);
+    let ready = !direct && slot_top(h);
+    if (SLOT_OPEN.swap(open, Ordering::Relaxed) != open || lost && ready) && rt.visible && !bar.0.is_null() { raise_bar(bar); }
     if !rt.visible {
         if !rgn_changed {
             SLOT_RGN.with(|r| apply_rgn(h, &r.borrow()));
         }
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        if DIRECT.load(Ordering::SeqCst) == 0 {
-            let after = unsafe {
-                if open && !bar.0.is_null() { bar } else if !bar.0.is_null() { GetWindow(bar, GW_HWNDPREV).ok().filter(|p| !p.0.is_null() && *p != h).unwrap_or(HWND_TOPMOST) } else { HWND_TOPMOST }
-            };
-            let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, KEEP);
-        }
-        rt.visible = true;
+        let after = if ready { slot_after(h, bar, open) } else { None };
+        let flags = if after.is_some() { KEEP } else { KEEP | SWP_NOZORDER };
+        rt.visible = SetWindowPos(h, after, 0, 0, 0, 0, flags | SWP_SHOWWINDOW).is_ok();
     }
     let overlap_now = plan.state.overlap;
     let should_log = overlap_now && !rt.last_overlap;
@@ -953,16 +971,15 @@ fn tell_ui(what: usize) {
     unsafe { let _ = PostMessageW(Some(HWND(UI.load(Ordering::Relaxed) as _)), crate::WM_NOTE, WPARAM(what), LPARAM(0)); }
 }
 
-const KEEP: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0);
+const KEEP: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0);
 
-/// 临时让位，使 f 中的 AppBar 调用直达 Explorer（转发的 ABM_SETPOS 不生效）
+/// 同层时让 AppBar 直达 Explorer，跨层时由托盘窗口转发共享块。
 pub fn direct<R>(f: impl FnOnce() -> R) -> R {
     let o = own();
     if o.0.is_null() { return f(); }
     DIRECT.fetch_add(1, Ordering::SeqCst);
-    unsafe {
-        let _ = SetWindowPos(o, Some(HWND_NOTOPMOST), 0, 0, 0, 0, KEEP);
-        let _ = SetWindowPos(o, Some(HWND_BOTTOM), 0, 0, 0, 0, KEEP);
+    if let Some(ex) = crate::taskbar::explorer_tray().filter(|h| unsafe { IsWindow(Some(*h)).as_bool() } && crate::gfx::on_top(o) == crate::gfx::on_top(*h)) {
+        unsafe { let _ = SetWindowPos(o, Some(ex), 0, 0, 0, 0, KEEP); }
     }
     let r = f();
     if DIRECT.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -978,7 +995,7 @@ fn raise() {
     let o = own();
     if o.0.is_null() || DIRECT.load(Ordering::SeqCst) > 0 { return; }
     unsafe {
-        if FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default() != o {
+        if FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default() != o && (crate::gfx::on_top(o) || !crate::zorder::desktop_busy()) {
             let _ = SetWindowPos(o, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP);
             // 第一位被占走过：这期间应用发的消息我们没看到，稍后和 Explorer 对一遍
             audit_soon(1200);
@@ -1061,7 +1078,7 @@ unsafe fn host() {
     // 防止缩放/移动后未绘制的 GDI 重定向表面在 WS_EX_LAYERED 子窗口背后露出白/黑条带
     let glass = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
     let _ = DwmExtendFrameIntoClientArea(h, &glass);
-    if let Ok(b) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("DeskGlazeBand"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None) {
+    if let Ok(b) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("DeskGlazeBand"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None).and_then(crate::zorder::park_new) {
         for m in WM_USER..WM_USER + 100 { let _ = ChangeWindowMessageFilterEx(b, m, MSGFLT_ALLOW, None); }
         BAND.store(b.0 as isize, Ordering::SeqCst);
         // ITaskbarList 通过托盘窗口上的这个属性找到接收者
@@ -1345,6 +1362,33 @@ unsafe fn forward(to: Option<HWND>, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     LRESULT(r as isize)
 }
 
+/// AppBar 线上的 APPBARDATA 为 40 字节，不能用本机结构的对齐方式读它。
+/// 句柄只在分配时指定的进程中有效。原块归调用方，转发副本归我们释放。
+unsafe fn relay_appbar(b: &[u8; 64], pid: u32, send: impl FnOnce(&[u8; 64]) -> LRESULT) -> LRESULT {
+    let handle = HANDLE(u64::from_le_bytes(b[48..56].try_into().unwrap()) as _);
+    if handle.0.is_null() { return send(b); }
+    let src_pid = u32::from_le_bytes(b[56..60].try_into().unwrap());
+    if pid == 0 || src_pid == 0 || handle.is_invalid() { return LRESULT(0); }
+    let src = SHLockShared(handle, src_pid);
+    if src.is_null() { return LRESULT(0); }
+    let shared = SHAllocShared(Some(src), 40, pid);
+    let mut result = LRESULT(0);
+    if !shared.is_invalid() {
+        let dst = SHLockShared(shared, pid);
+        if !dst.is_null() {
+            let mut packet = *b;
+            packet[48..56].copy_from_slice(&(shared.0 as u64).to_le_bytes());
+            packet[56..60].copy_from_slice(&std::process::id().to_le_bytes());
+            result = send(&packet);
+            std::ptr::copy_nonoverlapping(dst.cast::<u8>(), src.cast::<u8>(), 40);
+            let _ = SHUnlockShared(dst);
+        }
+        let _ = SHFreeShared(shared, pid);
+    }
+    let _ = SHUnlockShared(src);
+    result
+}
+
 /// Shell_NotifyIconGetRect 分两次问：第一次要左上角，第二次要宽和高（不是右下角）
 fn corner(r: RECT, what: u32) -> isize {
     let (x, y) = if what == 1 { (r.left, r.top) } else { (r.right - r.left, r.bottom - r.top) };
@@ -1396,11 +1440,17 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 // 我们不认得的图标才问 Explorer：它答的是藏起来的任务栏上的位置，在屏幕外面
                 if let Some(r) = known.and_then(|(k, r)| place(spot(k), r, *MORE.lock().unwrap())) { return LRESULT(corner(r, what)); }
             }
-            let r = forward(crate::taskbar::explorer_tray(), m, w, l);
+            let ex = crate::taskbar::explorer_tray();
+            let appbar = (c.dwData == 0 && c.cbData == 64 && !c.lpData.is_null()).then(|| &*c.lpData.cast::<[u8; 64]>());
+            let r = if let (Some(b), Some(to)) = (appbar, ex) {
+                relay_appbar(b, crate::taskbar::pid_of(to), |packet| {
+                    let copy = COPYDATASTRUCT { dwData: 0, cbData: 64, lpData: packet.as_ptr() as _ };
+                    forward(Some(to), m, w, LPARAM(&copy as *const _ as isize))
+                })
+            } else { forward(ex, m, w, l) };
             // 转发时任务栏可能弹了出来，而等它回话期间听不到事件。应用收到回复就会接着发下一条，先回到第一位再答复
             if noted { raise(); }
-            if c.dwData == 0 && c.cbData == 64 && !c.lpData.is_null() {
-                let b = std::slice::from_raw_parts(c.lpData as *const u8, 64);
+            if let Some(b) = appbar {
                 place_bar(b);
                 // 藏起来的任务栏在 Explorer 那里是「自动隐藏」。VS Code、Chrome 这类程序最大化时会在那条边
                 // 空出几像素好让鼠标把它叫出来，露出窗口的浅色底，像一条白线。它已经叫不出来了，就答没有
@@ -1433,6 +1483,7 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             LRESULT(0)
         }
         WM_SLOTS => { sync_slots(h); LRESULT(0) }
+        WM_SLOT_Z => { align_slot(h); LRESULT(0) }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -2091,6 +2142,63 @@ mod tests {
         assert_eq!(msgs(0, Phase::Dbl, 4), [WM_LBUTTONDBLCLK]);
     }
     #[test]
+    fn appbar_relay_copies_back_the_entire_reply_across_processes() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+        unsafe {
+            let pid = std::process::id();
+            let data = [42u8; 40];
+            let reply = [99u8; 40];
+            let mut b = [0u8; 64];
+            // 子进程代替 Explorer，只在接收方的句柄表里打开转发的共享块。
+            if let Ok(sender) = std::env::var("DESKGLAZE_TEST_APPBAR") {
+                std::io::stdin().read_exact(&mut b).unwrap();
+                assert_eq!(u32::from_le_bytes(b[56..60].try_into().unwrap()), sender.parse::<u32>().unwrap());
+                let copy = HANDLE(u64::from_le_bytes(b[48..56].try_into().unwrap()) as _);
+                let p = SHLockShared(copy, pid);
+                assert!(!p.is_null());
+                assert_eq!(*p.cast::<[u8; 40]>(), data);
+                p.cast::<[u8; 40]>().write(reply);
+                SHUnlockShared(p).unwrap();
+                println!("appbar-replied");
+                // 等转发方回写并释放句柄再退出。
+                assert_eq!(std::io::stdin().read(&mut b).unwrap(), 0);
+                return;
+            }
+            let src = SHAllocShared(Some(data.as_ptr().cast()), 40, pid);
+            assert!(!src.is_invalid());
+            b[..4].copy_from_slice(&40u32.to_le_bytes());
+            b[40..44].copy_from_slice(&windows::Win32::UI::Shell::ABM_SETPOS.to_le_bytes());
+            assert_eq!(relay_appbar(&b, pid, |req| { assert_eq!(req, &b); LRESULT(7) }), LRESULT(7));
+            b[48..56].copy_from_slice(&(src.0 as u64).to_le_bytes());
+            b[56..60].copy_from_slice(&pid.to_le_bytes());
+            let original = b;
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tray::tests::appbar_relay_copies_back_the_entire_reply_across_processes", "--nocapture"])
+                .env("DESKGLAZE_TEST_APPBAR", pid.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let r = relay_appbar(&b, child.id(), |packet| {
+                assert_eq!(packet[..48], b[..48]);
+                assert_eq!(packet[56..], b[56..]);
+                child.stdin.as_mut().unwrap().write_all(packet).unwrap();
+                let stdout = BufReader::new(child.stdout.as_mut().unwrap());
+                assert!(stdout.lines().any(|line| line.unwrap().ends_with("appbar-replied")));
+                let p = SHLockShared(src, pid);
+                assert!(!p.is_null());
+                assert_eq!(*p.cast::<[u8; 40]>(), data);
+                SHUnlockShared(p).unwrap();
+                LRESULT(123)
+            });
+            assert!(child.wait().unwrap().success());
+            assert_eq!(r, LRESULT(123));
+            assert_eq!(b, original);
+            let p = SHLockShared(src, pid);
+            assert!(!p.is_null());
+            assert_eq!(*p.cast::<[u8; 40]>(), reply);
+            SHUnlockShared(p).unwrap();
+            SHFreeShared(src, pid).unwrap();
+        }
+    }
+    #[test]
     fn spots_autohide_questions() {
         let ask = |m: u32| { let mut b = [0u8; 64]; b[40..44].copy_from_slice(&m.to_le_bytes()); asks_autohide(&b) };
         assert!(ask(7) && ask(11));
@@ -2257,6 +2365,25 @@ mod tests {
     fn spec(id: &str, max_w: f32) -> SlotSpec {
         SlotSpec { id: id.into(), class: id.into(), title: String::new(), classic: None, max_w, seek: false }
     }
+    #[test]
+    fn slot_does_not_follow_a_demoted_bar() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            let make = || CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP, -28000, -28000, 4, 4, None, None, None, None).unwrap();
+            let (bar, slot, busy, panel) = (make(), make(), make(), make());
+            SetPropW(busy, w!("DeskGlaze.Fade"), Some(HANDLE(1 as _))).unwrap();
+            for h in [bar, slot, busy, panel] { SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, KEEP).unwrap(); }
+            let after = slot_after(slot, bar, false).unwrap();
+            assert!(after != busy && after != slot && after != bar);
+            assert!(crate::zorder::safe_anchor(after, true));
+            assert_eq!(slot_after(slot, bar, true), Some(bar));
+            SetWindowPos(bar, Some(HWND_BOTTOM), 0, 0, 0, 0, KEEP).unwrap();
+            assert_eq!(slot_after(slot, bar, false), None);
+            assert_eq!(slot_after(slot, bar, true), None);
+            for h in [bar, slot, busy, panel] { let _ = DestroyWindow(h); }
+        }
+    }
+
     #[test]
     fn slot_layout_single() {
         let host = SlotHost { bar: RECT { left: 0, top: 0, right: 1920, bottom: 30 }, slot_right: 1580, scale: 1.0, visible: true };

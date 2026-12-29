@@ -305,7 +305,7 @@ impl Drop for Fade { fn drop(&mut self) { fade(self.0, false); } }
 
 /// 藏起画布，放到所有窗口的最底下。不能只取消置顶：那样它会停在普通窗口的最前面，紧挨着主人刚用的窗口。
 /// Win+D 收起时系统记下「这个窗口排在画布后面」，恢复时照着放回去，而画布正置顶播动画，窗口就跟着变成置顶，别的窗口再也盖不住它
-fn park(h: HWND) { unsafe { let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW); } }
+fn park(h: HWND) { unsafe { let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_HIDEWINDOW); } }
 
 /// 看得见的边框（不含阴影），与捕获的画面一致
 pub fn frame(h: HWND) -> Option<Box4> {
@@ -558,7 +558,7 @@ pub fn shield_after(sh: HWND, target: isize) -> HWND {
     // 遍历途中层级可能变化，限制次数以免兜圈
     for _ in 0..1000 {
         let Some(w) = h.filter(|w| top(*w)) else { break };
-        if w != sh { at = w; }
+        if w != sh && crate::zorder::safe_anchor(w, true) { at = w; }
         h = unsafe { GetWindow(w, GW_HWNDNEXT) }.ok();
     }
     at
@@ -733,6 +733,9 @@ fn plate_tick() -> bool {
     if old == Some(true) { plate_swap(None); }
     old == Some(false)
 }
+unsafe fn hide_shield(sh: HWND) {
+    if topmost(sh) { let _ = ShowWindow(sh, SW_HIDE); } else { park(sh); }
+}
 unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_SHIELD_SHOW => {
@@ -759,9 +762,10 @@ unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     SelectObject(mdc, old);
                     if ulw {
                         let target = SHIELD.lock().unwrap().target;
-                        let put = |z| SetWindowPos(sh, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok();
-                        // 找到的那个窗口可能刚好关了，或者刚取消置顶
-                        ok = put(shield_after(sh, target)) && style(sh) as u32 & WS_EX_TOPMOST.0 != 0 || put(HWND_TOPMOST);
+                        let put = |z| SetWindowPos(sh, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW).is_ok();
+                        // 前驱失效可以重试，遮罩自身掉层则放弃，不原地跨层。
+                        let after = shield_after(sh, target);
+                        ok = topmost(sh) && (put(after) || topmost(sh) && put(HWND_TOPMOST)) && topmost(sh);
                     }
                 }
                 if !mdc.0.is_null() { let _ = DeleteDC(mdc); }
@@ -774,9 +778,9 @@ unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         st.visible = true;
                     } else {
                         drop(st);
-                        let _ = ShowWindow(sh, SW_HIDE);
+                        hide_shield(sh);
                     }
-                }
+                } else { hide_shield(sh); }
             }
             LRESULT(0)
         }
@@ -790,7 +794,7 @@ unsafe extern "system" fn shield_proc(sh: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     true
                 }
             };
-            if hide { let _ = ShowWindow(sh, SW_HIDE); }
+            if hide { hide_shield(sh); }
             LRESULT(0)
         }
         _ => DefWindowProcW(sh, msg, wp, lp),
@@ -1121,7 +1125,7 @@ fn prep_pid(pid: u32) -> bool {
     touched
 }
 /// 对方线程此刻能马上处理消息
-fn awake(h: HWND, ms: u32) -> bool { unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, ms, None).0 != 0 } }
+pub(crate) fn awake(h: HWND, ms: u32) -> bool { unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, ms, None).0 != 0 } }
 /// 趁窗口还没显示、应用又恰好在处理消息，提前藏好；返回还有没有要等的
 fn early() -> bool {
     // 没等到「销毁了」的通知就消失的窗口不再留着
@@ -1184,6 +1188,7 @@ fn soon_main(h: HWND) -> bool {
 fn shown(h: HWND) -> bool { unsafe { IsWindowVisible(h) }.as_bool() && tasks::cloaked(h) == 0 }
 unsafe extern "system" fn born(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, at: u32) {
     if obj != 0 || child != 0 || h.0.is_null() { return; }
+    if ev == EVENT_SYSTEM_MINIMIZEEND { crate::zorder::settling(h, at); }
     let id = h.0 as isize;
     if ev != EVENT_OBJECT_SHOW && ev != EVENT_OBJECT_UNCLOAKED && ev != EVENT_SYSTEM_MINIMIZEEND {
         if ev == EVENT_OBJECT_DESTROY {
@@ -1345,7 +1350,13 @@ pub fn tend(wins: &[isize]) {
     drop(c);
     // 已经最小化、还没藏好的（我们启动前就收着的、收起时没赶上的）：补上
     if ARMED.load(Ordering::Relaxed) {
-        for h in wins { if unsafe { IsIconic(hw(*h)) }.as_bool() { stow(hw(*h), false); } }
+        for h in wins {
+            let w = hw(*h);
+            if unsafe { IsIconic(w) }.as_bool() {
+                crate::zorder::minimized(w, None);
+                stow(w, false);
+            }
+        }
     }
     DULL.lock().unwrap().retain(|x| unsafe { IsIconic(hw(*x)) }.as_bool());
 }
@@ -1524,7 +1535,7 @@ unsafe extern "system" fn shrunk(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _:
         let r = (|| {
             let z = DwmQueryThumbnailSourceSize(t)?;
             let b = pick_box(&near, (z.cx, z.cy)).ok_or_else(windows::core::Error::empty)?;
-            let _ = SetWindowPos(host, Some(HWND_TOPMOST), b.l as i32, b.t as i32, b.w() as i32, b.h() as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(host, Some(HWND_TOPMOST), b.l as i32, b.t as i32, b.w() as i32, b.h() as i32, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)?;
             DwmUpdateThumbnailProperties(t, &DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY, rcDestination: RECT { left: 0, top: 0, right: b.w() as i32, bottom: b.h() as i32 }, opacity: 255, fVisible: true.into(), ..Default::default() })?;
             Ok((t, b))
         })();
@@ -1707,11 +1718,10 @@ impl Stage {
             let (w, h) = (area.right - area.left, area.bottom - area.top);
             let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
             if top { ex |= WS_EX_TOPMOST; }
-            let hwnd = OwnedHwnd(CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, area.left, area.top, w, h, None, None, None, None)?);
+            let h = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, area.left, area.top, w, h, None, None, None, None)?;
+            let hwnd = OwnedHwnd(if top { h } else { crate::zorder::park_new(h)? });
             let on = BOOL::from(true);
             let _ = DwmSetWindowAttribute(hwnd.0, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
-            // 普通层画布建出来就沉到底部，不能悬在应用窗口前面
-            if !top { park(hwnd.0); }
             let _target = comp.CreateTargetForHwnd(hwnd.0, true)?;
             let vis = comp.CreateVisual()?;
             _target.SetRoot(&vis)?;
@@ -2074,9 +2084,9 @@ impl Gpu {
     }
     fn layer_target_valid(layer: Layer) -> bool {
         match layer {
-            Layer::Top(None) | Layer::Mid(HWND_TOP) => true,
-            Layer::Top(Some(h)) => topmost(h),
-            Layer::Mid(z) => unsafe { IsWindow(Some(z)) }.as_bool() && !topmost(z),
+            Layer::Top(None) => true,
+            Layer::Top(Some(h)) => !crate::zorder::desktop_busy() && crate::zorder::safe_anchor(h, true),
+            Layer::Mid(z) => (z == HWND_TOP || crate::zorder::safe_anchor(z, false)) && !crate::zorder::desktop_busy(),
         }
     }
     fn cache_key(layer: Layer) -> (bool, isize) {
@@ -2092,11 +2102,12 @@ impl Gpu {
     fn show_top(&self, after: Option<HWND>) -> std::result::Result<(), PlaceErr> {
         // 置顶画布绝不插到普通窗口后面，避免掉进普通层；
         // 相对置顶（Some(h)）在目标取消置顶/失效/UIPI 拒绝时返回可恢复定位错误，绝不静默升级为绝对 HWND_TOPMOST 盖住其他置顶窗口；
-        // 仅在调用方显式请求绝对置顶（None）时，针对隐藏 IME 窗口导致的偶发置顶失效做 HWND_TOP -> HWND_TOPMOST 重试
+        // 自己掉层时交给上层重建，不复用这个句柄。
+        if !topmost(self.top.hwnd.0) { return Err(PlaceErr::Fatal(windows::core::Error::empty())); }
         let swp = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let switched = !self.on_top.get();
         if let Some(h) = after {
-            if h == self.top.hwnd.0 || !topmost(h) {
+            if h == self.top.hwnd.0 || !Self::layer_target_valid(Layer::Top(after)) {
                 if !switched && self.up.replace(false) {
                     unsafe { let _ = ShowWindow(self.top.hwnd.0, SW_HIDE); }
                 }
@@ -2119,21 +2130,13 @@ impl Gpu {
         let placed: std::result::Result<HWND, PlaceErr> = unsafe {
             match after {
                 None => {
-                    let ok = SetWindowPos(self.top.hwnd.0, Some(HWND_TOPMOST), 0, 0, 0, 0, swp | SWP_SHOWWINDOW).is_ok()
-                        && topmost(self.top.hwnd.0)
-                        && IsWindowVisible(self.top.hwnd.0).as_bool();
-                    if ok {
-                        Ok(HWND_TOPMOST)
-                    } else {
-                        // 隐藏 IME 窗口导致系统偶发未置顶/未显示：先提到前再置顶重试一次
-                        let _ = SetWindowPos(self.top.hwnd.0, Some(HWND_TOP), 0, 0, 0, 0, swp | SWP_SHOWWINDOW);
-                        match SetWindowPos(self.top.hwnd.0, Some(HWND_TOPMOST), 0, 0, 0, 0, swp | SWP_SHOWWINDOW) {
-                            Ok(()) if topmost(self.top.hwnd.0) && IsWindowVisible(self.top.hwnd.0).as_bool() => Ok(HWND_TOPMOST),
-                            Ok(()) => Err(PlaceErr::Fatal(windows::core::Error::empty())),
-                            Err(e) => Err(PlaceErr::Fatal(e)),
-                        }
+                    match SetWindowPos(self.top.hwnd.0, Some(HWND_TOPMOST), 0, 0, 0, 0, swp | SWP_SHOWWINDOW) {
+                        Ok(()) if topmost(self.top.hwnd.0) && IsWindowVisible(self.top.hwnd.0).as_bool() => Ok(HWND_TOPMOST),
+                        Ok(()) => Err(PlaceErr::Fatal(windows::core::Error::empty())),
+                        Err(e) => Err(PlaceErr::Fatal(e)),
                     }
                 }
+                Some(_) if switched && !Self::layer_target_valid(Layer::Top(after)) => Err(PlaceErr::TargetGone),
                 Some(h) => {
                     let res = SetWindowPos(self.top.hwnd.0, Some(h), 0, 0, 0, 0, swp | SWP_SHOWWINDOW);
                     let still_top = topmost(self.top.hwnd.0);
@@ -2192,7 +2195,7 @@ impl Gpu {
         match layer {
             Layer::Top(after) => self.show_top(after),
             Layer::Mid(raw_z) => {
-                if raw_z != HWND_TOP && (topmost(raw_z) || !unsafe { IsWindow(Some(raw_z)) }.as_bool()) {
+                if !Self::layer_target_valid(layer) {
                     if !self.on_top.get() && self.up.replace(false) {
                         if let Some(m) = self.mid.borrow().as_ref() { park(m.hwnd.0); }
                     }
@@ -2222,8 +2225,10 @@ impl Gpu {
                         return Err(PlaceErr::Fatal(e));
                     }
                 }
-                let placed = unsafe {
-                    SetWindowPos(m.hwnd.0, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)
+                // 创建、绑定画布可能花掉几帧，定位前再核对一次。
+                let stale = needs_bind && !Self::layer_target_valid(layer);
+                let placed = if stale { Err(windows::core::Error::empty()) } else {
+                    unsafe { SetWindowPos(m.hwnd.0, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW) }
                 };
                 // 定位失败（含 UIPI 拒绝访问、目标句柄已失效）或极窄竞态下被带进置顶层：回滚绑定/销毁受污染句柄并返回对应错误
                 let tainted = topmost(m.hwnd.0);
@@ -2240,6 +2245,7 @@ impl Gpu {
                     }
                     if tainted { *slot = None; } else { park(m.hwnd.0); }
                     return Err(match placed {
+                        _ if stale => PlaceErr::TargetGone,
                         Err(e) if !tainted && is_uipi_denied(&e) => PlaceErr::UipiDenied,
                         Err(e) if !tainted && (is_target_invalid(&e) || (z != HWND_TOP && !unsafe { IsWindow(Some(z)) }.as_bool())) => PlaceErr::TargetGone,
                         Err(e) => PlaceErr::Fatal(e),
@@ -2268,20 +2274,23 @@ impl Gpu {
     fn place(&self, layer: Layer) -> std::result::Result<(), PlaceErr> {
         let norm = Self::normalize_layer(layer, self.mid_hwnd());
         let (want_top, z) = Self::cache_key(norm);
-        if self.up.get() && self.on_top.get() == want_top && self.z.get() == z && Self::layer_target_valid(norm) {
+        if self.up.get() && self.on_top.get() == want_top && self.z.get() == z && Self::layer_target_valid(norm)
+            && (if want_top { topmost(self.top.hwnd.0) } else { self.mid_hwnd().is_some_and(|h| !topmost(h)) }) {
             return Ok(());
         }
         self.show(norm)
     }
     /// 拖动专用定位：先确认目标窗口仍有效，再除缓存键外核验普通层画布当前实际紧贴在 target 正前方，避免重排后误命中缓存
     fn place_drag(&self, target: HWND, above: HWND) -> std::result::Result<(), PlaceErr> {
-        if !unsafe { IsWindow(Some(target)) }.as_bool() {
+        // 拖动第二帧起目标由自己打了 MARK，它不是插入前驱。
+        if !there(target) || topmost(target) || crate::zorder::restoring(target) {
             return Err(PlaceErr::TargetGone);
         }
         let own_mid = self.mid_hwnd();
         let norm = if own_mid == Some(above) { HWND_TOP } else { above };
         let target_prev = unsafe { GetWindow(target, GW_HWNDPREV) }.ok();
-        if Self::drag_cache_valid(self.up.get(), self.on_top.get(), self.z.get(), norm, target_prev, own_mid) {
+        if Self::drag_cache_valid(self.up.get(), self.on_top.get(), self.z.get(), norm, target_prev, own_mid)
+            && own_mid.is_some_and(|h| !topmost(h)) && Self::layer_target_valid(Layer::Mid(norm)) {
             return Ok(());
         }
         self.show(Layer::Mid(norm))
@@ -2469,15 +2478,16 @@ impl Studio {
             let mut peek = None;
             d3d.CreateTexture2D(&d, None, Some(&mut peek))?;
             let peek = peek.ok_or_else(windows::core::Error::empty)?;
-            let host = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, desk.left, desk.top, size.0, size.1 + DOT, None, None, None, None)?;
-            let dot = match CreateWindowExW(ex & !WS_EX_NOREDIRECTIONBITMAP, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, desk.left, desk.top, DOT, DOT, None, None, None, None) { Ok(h) => h, Err(e) => { let _ = DestroyWindow(host); return Err(e); } };
+            let make_host = |style, w, h| CreateWindowExW(style, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, desk.left, desk.top, w, h, None, None, None, None).and_then(crate::zorder::park_new);
+            let host = make_host(ex, size.0, size.1 + DOT)?;
+            let dot = make_host(ex & !WS_EX_NOREDIRECTIONBITMAP, DOT, DOT).inspect_err(|_| { let _ = DestroyWindow(host); })?;
             let make = || -> Result<(isize, Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
                 // 先藏好再显示：合成器照样画它们，只是不上屏幕
                 let on = BOOL::from(true);
                 for h in [host, dot] {
                     SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA)?;
                     DwmSetWindowAttribute(h, DWMWA_CLOAK, &on as *const _ as _, 4)?;
-                    let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
                 }
                 // 涂黑，不然是透明的
                 let dc = GetDC(Some(dot));
@@ -3158,7 +3168,8 @@ impl Fx {
             pending.0.retain(|x| *x != host.0 as isize);
             if crate::sys::win10() {
                 // 先把它的替身提到最前，免得拍到别的替身
-                unsafe { let _ = SetWindowPos(host, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); let _ = DwmFlush(); let _ = DwmFlush(); }
+                if !topmost(host) { continue; }
+                unsafe { let _ = SetWindowPos(host, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS); let _ = DwmFlush(); let _ = DwmFlush(); }
                 let shot = blit(b);
                 let Some((w, t, px)) = shot else {
                     // f 离开作用域自动按 host 撤掉对应替身

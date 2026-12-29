@@ -22,7 +22,7 @@ pub struct Leaf { name: String, /** 图标缓存键、来源、窗口 */ key: St
 pub struct Fan { leaves: Vec<Leaf>, grid: bool, born: Option<Instant> }
 
 /// 按住了展开的分组里的一个。拖开一点才算拖，图标浮在鼠标上，拖进 Dock 才落进去
-pub struct Pull { pub key: String, from: (f32, f32), pub on: bool, ghost: Option<Surface> }
+pub struct Pull { pub key: String, from: (f32, f32), pub on: bool, pub(crate) ghost: Option<Surface> }
 impl Pull { pub fn new(key: String, from: (f32, f32)) -> Pull { Pull { key, from, on: false, ghost: None } } }
 /// 浮着的图标的窗口多大
 const FLOAT: f32 = 64.0;

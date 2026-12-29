@@ -836,9 +836,15 @@ fn prev_match_color(over: Option<(u8, u32)>) -> Option<u32> {
     over.filter(|o| o.0 == 2).map(|o| o.1)
 }
 
-fn is_desktop_window(p: HWND) -> bool {
-    is_desktop(&tasks::class_of(p))
-        && crate::layer::desktop_shell().is_some_and(|(shell, pid)| p == shell || crate::layer::hosts_desktop(p, pid))
+pub(crate) fn is_desktop_window(p: HWND) -> bool {
+    let Some((shell, pid)) = crate::layer::desktop_shell() else { return false };
+    if p == shell { return true; }
+    if taskbar::pid_of(p) != pid { return false; }
+    let mut name = [0u16; 32];
+    let n = unsafe { GetClassNameW(p, &mut name) } as usize;
+    let class = &name[..n];
+    (class.iter().copied().eq("WorkerW".encode_utf16()) || class.iter().copied().eq("Progman".encode_utf16()))
+        && crate::layer::hosts_desktop(p, pid)
 }
 
 /// 异常遮挡判定：仅在被普通非置顶窗口（含桌面）或 Win+D 升起的系统桌面壳盖住时触发恢复；
@@ -907,7 +913,7 @@ fn bar_window_exposure(h: HWND, win: RECT, screen: RECT, y: i32, own: &BarOwn) -
 
 /// 新提顶的窗口，或定时检查时确实遮住感应条的窗口（后者只影响该屏）。
 pub(crate) struct Obstruction {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     bounds: RECT,
     monitor: Option<isize>,
 }
@@ -1017,6 +1023,10 @@ impl App {
         if a.cfg.previews && !cfg!(feature = "shot") { tasks::load_shots(); }
         a.fg = unsafe { GetForegroundWindow().0 as isize };
         a.refresh();
+        for w in &a.wins {
+            let h = tasks::hw(w.hwnd);
+            if unsafe { IsIconic(h) }.as_bool() { crate::zorder::minimized(h, None); }
+        }
         a.bar_status();
         a.isle_output();
         sys::watch_net(ctl);
@@ -2291,6 +2301,7 @@ impl App {
             Ev::Born(h) => match self.refresh_soon() { Some(n) => self.born_wait.push((h, n)), None => self.born_open(h) },
             Ev::Drag(h) => if self.cfg.wobble && self.fx_ok() { let _ = fx::send(fx::Cmd::Drag(h)); },
             Ev::Shell(c, h) => {
+                if c & 0xFFFF == 2 { crate::zorder::forget(tasks::hw(h)); }
                 if c & 0xFFFF == 1 {
                     self.no_fx.retain(|x| *x != h);
                     if self.tray_at.is_some_and(|t| t.elapsed().as_millis() < 1500) { self.no_fx.truncate(31); self.no_fx.insert(0, h); }
@@ -2351,6 +2362,7 @@ impl App {
             }
             Ev::Timer(T_IME) => {
                 crate::winkey::ui_heartbeat();
+                crate::zorder::sweep();
                 self.check_full();
                 self.heal_z_order();
                 crate::seam::check();
@@ -2683,7 +2695,26 @@ impl App {
     // at_view 只交换当前视图与 rest 中的一项。窗口 Z 序属于整个桌面，
     // 因此在副屏上也要考虑主位的岛、横幅、设置及其他屏的菜单。
     pub(crate) fn is_own_overlay(&self, h: HWND) -> bool {
-        self.is_isle(h.0 as isize) || self.fades().any(|p| p.has_hwnd(h.0 as isize))
+        self.is_isle(h.0 as isize) || self.osd.as_ref().is_some_and(|s| s.contains_hwnd(h))
+            || self.fades().any(|p| p.has_hwnd(h.0 as isize))
+    }
+
+    /// 只认各屏常驻栏及其玻璃，不含感应条、岛和菜单。
+    pub(crate) fn chrome_surfaces(&self) -> impl Iterator<Item = &Surface> {
+        std::iter::once([&self.bar.surf, &self.dock.surf])
+            .chain(self.rest.iter().map(|v| [&v.bar.surf, &v.dock.surf])).flatten()
+    }
+
+    pub(crate) fn above_layers(&self, h: HWND) -> bool {
+        if taskbar::pid_of(h) != std::process::id() { return !is_desktop_window(h); }
+        self.island.as_ref().is_some_and(|i| i.surf.contains_hwnd(h))
+            || self.eq2.as_ref().is_some_and(|s| s.contains_hwnd(h))
+            || self.osd.as_ref().is_some_and(|s| s.contains_hwnd(h))
+            || self.tray_drag.as_ref().and_then(|d| d.ghost.as_ref()).is_some_and(|s| s.contains_hwnd(h))
+            || crate::fade::contains(h)
+            || self.fades().any(|root| std::iter::successors(Some(root), |p| p.child.as_deref()).any(|p|
+                p.surf.contains_hwnd(h) || p.glance.as_ref().is_some_and(|g| g.contains_hwnd(h))
+                    || p.pull.as_ref().and_then(|d| d.ghost.as_ref()).is_some_and(|s| s.contains_hwnd(h))))
     }
 
     pub(crate) fn sensors(&self) -> impl Iterator<Item = (isize, &Surface)> {
@@ -2709,6 +2740,7 @@ impl App {
         };
         let home_full = self.home_full();
         let home = self.at.and_then(|i| self.rest.get(i)).map_or(self.mon, |v| v.mon);
+        if let Some(s) = self.osd.as_ref().filter(|s| s.shown.get()) { recover(home, &[s]); }
         if let Some(i) = self.island.as_ref().filter(|i| !home_full && i.surf.shown.get()) {
             if recover(home, &[&i.surf]) {
                 if let Some(q) = self.eq2.as_ref().filter(|q| q.shown.get()) { q.raise(); }
@@ -2722,7 +2754,11 @@ impl App {
             if !root.surf.shown.get() || !can_raise_panel(&root.kind, full) { continue; }
             let chain: Vec<_> = std::iter::successors(Some(root), |p| p.child.as_deref())
                 .filter(|p| p.surf.shown.get() && can_raise_panel(&p.kind, full)).map(|p| &p.surf).collect();
-            recover(mon, &chain);
+            if recover(mon, &chain) {
+                for p in std::iter::successors(Some(root), |p| p.child.as_deref()) {
+                    if let Some(g) = &p.glance { g.follow(p.surf.under_hwnd().unwrap_or(p.surf.hwnd)); }
+                }
+            }
         }
         self.pending_overlays.replace(pass.pending);
     }

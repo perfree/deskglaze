@@ -2809,7 +2809,7 @@ impl App {
             let ph = p.surf.hwnd.0 as isize;
             p.surf.raise();
             #[cfg(not(feature = "shot"))]
-            unsafe { let _ = SetForegroundWindow(p.surf.hwnd); }
+            unsafe { let _ = SetForegroundWindow(p.surf.hwnd); p.surf.raise(); }
             if tasks::is_fg_for(ph) {
                 self.touch_mru(ph);
             }
@@ -2874,15 +2874,16 @@ impl App {
     }
     fn prefs_surf(&self) -> windows::core::Result<Surface> {
         let s = Surface::plain(&self.g, SURF_CLASS, self.scale)?;
-        s.normal();
         unsafe { let _ = ImmAssociateContextEx(s.hwnd, Default::default(), 0); }
         Ok(s)
     }
     /// 毛玻璃开关变化后换一个新的窗口表面
     pub fn prefs_rebuild(&mut self) {
-        if self.prefs_mut().is_none() { return; }
+        let Some(p) = self.prefs_mut() else { return };
+        let front = !p.min && (p.refocus || unsafe { GetForegroundWindow() } == p.surf.hwnd);
         let Ok(s) = self.prefs_surf() else { return };
-        if let Some(p) = self.prefs_mut() { p.surf = s; }
+        // 显卡重建时旧图标和位图还没清完，等新表面真正画出来再接回焦点。
+        if let Some(p) = self.prefs_mut() { p.refocus = front; p.surf = s; }
     }
     /// Dock 上的设置图标：前台时最小化，否则打开
     pub fn prefs_click(&mut self) {

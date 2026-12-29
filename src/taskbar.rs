@@ -25,8 +25,7 @@ pub fn pid_of(h: HWND) -> u32 {
 }
 
 fn shell_pid() -> u32 {
-    let h = unsafe { GetShellWindow() };
-    if h.0.is_null() { 0 } else { pid_of(h) }
+    crate::layer::desktop_shell().map_or(0, |(_, pid)| pid)
 }
 
 fn find(class: PCWSTR) -> Vec<HWND> {

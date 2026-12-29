@@ -118,6 +118,9 @@ pub fn bury(surf: &mut Surface, thumbs: &[Thumb], mut fade: Fade) {
     GHOSTS.with(|g| g.borrow_mut().push(Ghost { surf, thumbs, fade }));
 }
 pub fn busy() -> bool { GHOSTS.with(|g| !g.borrow().is_empty()) }
+pub fn contains(h: HWND) -> bool {
+    GHOSTS.with(|g| g.try_borrow().is_ok_and(|v| v.iter().any(|x| x.surf.contains_hwnd(h))))
+}
 pub fn tick() {
     // 销毁窗口会引来别的消息，放到借用结束之后
     let dead: Vec<Ghost> = GHOSTS.with(|g| {

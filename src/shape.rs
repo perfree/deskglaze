@@ -43,8 +43,13 @@ fn follow() {
     if old != 0 { unsafe { let _ = UnhookWinEvent(HWINEVENTHOOK(old as _)); } }
 }
 
-unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
+unsafe extern "system" fn on_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, at: u32) {
     if h.0.is_null() || obj != 0 || child != 0 { return; }
+    match ev {
+        EVENT_SYSTEM_MINIMIZESTART => crate::zorder::minimized(h, Some(at)),
+        EVENT_SYSTEM_MINIMIZEEND | EVENT_SYSTEM_FOREGROUND => crate::zorder::restored(h, at, ev == EVENT_SYSTEM_FOREGROUND),
+        _ => {}
+    }
     if ev != EVENT_OBJECT_LOCATIONCHANGE { follow(); return crate::emit(crate::Ev::Shape(true)); }
     // 同一个线程的其他窗口、控件也会来，只管前台那个
     if h != GetForegroundWindow() { return; }

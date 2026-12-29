@@ -292,6 +292,7 @@ pub struct Popup {
     pub query: String,
     pub month: i32,
     pub prefs_pressed: bool,
+    pub(crate) refocus: bool,
     /// 上一次跟着鼠标挪动窗口的时间
     pub moved: Option<std::time::Instant>,
     pub drag: Option<(R, Act)>,
@@ -318,7 +319,7 @@ pub struct Popup {
     pub child: Option<Box<Popup>>,
     pub child_at: Option<R>,
     /// 正按原大小看着的窗口；鼠标停着、还没到时间的
-    glance: Option<crate::glance::Glance>,
+    pub(crate) glance: Option<crate::glance::Glance>,
     glancing: isize,
     /// 按住了展开的分组里的一个：(哪个, 从哪里)，拖开就拖回 Dock 上
     pub pull: Option<crate::fan::Pull>,
@@ -397,7 +398,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, refocus: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     /// 内容换成了 id 这一页：view 里接下来画的整块淡入。返回进度，小于 1 时画完要 unlayer
     pub fn turn(&self, g: &Gfx, id: &str, view: R) -> f32 {
@@ -1251,7 +1252,7 @@ impl App {
     }
 
     fn render(&self, p: &mut Popup) {
-        if p.min { return; }
+        if p.min { p.refocus = false; return; }
         let mut hits = vec![];
         let mut thumbs = vec![];
         let kind = self.pop_look(&p.kind).0;
@@ -1445,6 +1446,17 @@ impl App {
             });
         }
         if loose { let c = self.cards.borrow(); p.surf.glass_cards(if blur { &c } else { &[] }, op); }
+        if p.refocus && p.surf.shown.get() {
+            p.refocus = false;
+            #[cfg(not(feature = "shot"))]
+            unsafe {
+                p.surf.raise();
+                if SetForegroundWindow(p.surf.hwnd).as_bool() {
+                    let _ = SetFocus(Some(p.surf.hwnd));
+                    p.surf.raise();
+                }
+            }
+        }
         self.g.look.set(255);
         p.hits = hits;
         if p.carry.as_ref().is_some_and(|c| c.drawn()) { p.carry = None; self.glide.unmark(); }
@@ -2063,13 +2075,11 @@ impl App {
     pub fn glance_show(&mut self) {
         #[cfg(feature = "shot")]
         if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
-        // 垫在 Dock、顶栏和预览下面
-        let under = if self.cfg.dock_on() { self.dock.surf.hwnd } else { self.bar.surf.hwnd };
         let Some(p) = self.pop.as_mut().filter(|p| matches!(p.kind, Kind::Preview(_)) && p.glancing != 0) else { return };
         if p.glance.as_ref().is_some_and(|g| g.win == p.glancing) { return; }
-        p.glance = crate::glance::Glance::new(p.glancing, under).ok();
-        // 预览要一直在最上面
-        unsafe { let _ = SetWindowPos(p.surf.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+        // 大预览跟在卡片的玻璃下面，不能拆开常驻栏和它的玻璃。
+        p.surf.raise();
+        p.glance = crate::glance::Glance::new(p.glancing, p.surf.under_hwnd().unwrap_or(p.surf.hwnd)).ok();
     }
 
     pub fn on_leave(&mut self, h: isize) {
@@ -3793,6 +3803,7 @@ mod tests {
     }
     #[test]
     fn apps_backspace_deletes_character_word_or_selection() {
+        let _lock = crate::fx::z_test_lock();
         let mut p = Popup::new(Kind::Apps, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), At::Center);
         p.query = "Visual Studio  编辑器".into();
         p.apps_backspace(false);
@@ -3820,6 +3831,7 @@ mod tests {
     }
     #[test]
     fn prefs_busy_during_input_or_press() {
+        let _lock = crate::fx::z_test_lock();
         let mut p = Popup::new(Kind::Settings, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), At::Center);
         assert!(!p.prefs_busy());
         p.focus = Some("text".into());
@@ -3838,6 +3850,7 @@ mod tests {
     }
     #[test]
     fn prefs_writeback_while_dragging_with_text_focus() {
+        let _lock = crate::fx::z_test_lock();
         let mut p = Popup::new(Kind::Settings, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), At::Center);
         p.page = Some("a".into());
         p.focus = Some("text".into());

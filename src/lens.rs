@@ -438,13 +438,27 @@ impl Finder {
             let hi: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.into();
             MagInitialize().ok()?;
             // 从不显示的窗口，只用来承载放大镜控件
+            let mut f = Finder { host: HWND::default(), mag: HWND::default(), kin: vec![0], size: (8, 8) };
             let host = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, crate::GLASS_CLASS, None, WS_POPUP, 0, 0, 8, 8, None, None, Some(hi), None)?;
-            let mut f = Finder { host, mag: HWND::default(), kin: vec![0], size: (8, 8) };
+            f.host = crate::zorder::park_new(host)?;
             f.mag = CreateWindowExW(Default::default(), WC_MAGNIFIERW, None, WS_CHILD | WS_VISIBLE, 0, 0, 8, 8, Some(host), None, Some(hi), None)?;
             #[allow(deprecated)]
             MagSetImageScalingCallback(f.mag, Some(view)).ok()?;
             Ok(f)
         }
+    }
+    fn resize(&mut self, w: i32, h: i32) -> Result<()> {
+        if self.size == (w, h) { return Ok(()); }
+        for q in [self.host, self.mag] {
+            unsafe { SetWindowPos(q, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)?; }
+        }
+        self.size = (w, h);
+        Ok(())
+    }
+    fn idle(&mut self) -> Result<()> {
+        let resized = self.resize(8, 8);
+        VIEW.with(|v| *v.borrow_mut() = (0, 0, Vec::new()));
+        resized
     }
     /// 结果在 VIEW 里；大小不符（正在切换分辨率）时返回 false
     fn take(&mut self, r: RECT) -> Result<bool> {
@@ -462,17 +476,17 @@ impl Finder {
                     self.kin = vec![0];
                 } else { self.kin = kin; }
             }
-            if self.size != (w, h) {
-                for q in [self.host, self.mag] { let _ = SetWindowPos(q, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); }
-                self.size = (w, h);
-            }
+            self.resize(w, h)?;
             VIEW.with(|v| v.borrow_mut().0 = 0);
             MagSetWindowSource(self.mag, r).ok()?;
             Ok(VIEW.with(|v| { let v = v.borrow(); (v.0, v.1) == (w, h) && v.2.len() == (w * h * 4) as usize }))
         }
     }
 }
-impl Drop for Finder { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.host); let _ = MagUninitialize(); } } }
+impl Drop for Finder { fn drop(&mut self) { unsafe {
+    if !self.host.0.is_null() { let _ = DestroyWindow(self.host); }
+    let _ = MagUninitialize();
+} } }
 
 /// 一块玻璃上次取到的景。后面一直没有真的变化（只是我们自己在动，比如音乐条）就逐渐放慢取景
 struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool, epoch: u64 }
@@ -568,8 +582,12 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                 out
             };
             if live.is_empty() {
-                // 全屏、Dock 隐藏时：两秒后停掉捕获
-                if idle.elapsed() > Duration::from_secs(2) { eyes.clear(); find = None; seen.clear(); }
+                // 两秒后释放捕获和大图。取景器缩小留在底部，免得下一次显示桌面又要插入新窗口。
+                if idle.elapsed() > Duration::from_secs(2) {
+                    eyes.clear();
+                    seen.clear();
+                    if let Some(f) = &mut find { f.idle()?; }
+                }
                 continue;
             }
             idle = Instant::now();
@@ -773,6 +791,31 @@ unsafe fn grab(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Textur
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finder_stays_parked_across_resize_and_recreation() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            let hi = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().into();
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: crate::GLASS_CLASS, ..Default::default() });
+            let app = CreateWindowExW(WS_EX_NOACTIVATE, windows::core::w!("Static"), None, WS_POPUP, -30000, -30000, 8, 8, None, None, None, None).unwrap();
+            for _ in 0..2 {
+                let mut finder = Finder::new().unwrap();
+                for (w, h) in [(8, 8), (578, 103), (8, 8), (578, 103), (360, 140)] {
+                    finder.resize(w, h).unwrap();
+                    let ranks = crate::layer::win_z_ranks();
+                    assert!(ranks[&(app.0 as isize)] < ranks[&(finder.host.0 as isize)]);
+                    assert!(!IsWindowVisible(finder.host).as_bool() && !crate::gfx::on_top(finder.host));
+                    assert_eq!(GetParent(finder.mag).unwrap(), finder.host);
+                }
+                VIEW.with(|v| *v.borrow_mut() = (360, 140, vec![1; 360 * 140 * 4]));
+                finder.idle().unwrap();
+                assert_eq!(finder.size, (8, 8));
+                VIEW.with(|v| assert_eq!(v.borrow().2.capacity(), 0));
+            }
+            let _ = DestroyWindow(app);
+        }
+    }
     unsafe extern "system" fn broken(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         if m == WM_USER { std::ptr::read_volatile(std::hint::black_box(16usize) as *const u8); }
         DefWindowProcW(h, m, w, l)

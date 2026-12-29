@@ -227,13 +227,13 @@ impl Gfx {
             }
             let c = Compositor::new()?;
             // 合成器能建不等于玻璃能用：先试一块
-            unsafe { let g = Surface::make_glass(&c, GetModuleHandleW(None)?.into(), None)?; let _ = DestroyWindow(g.hwnd); }
+            unsafe { let g = Surface::make_glass(&c, GetModuleHandleW(None)?.into(), None, Band::Top)?; let _ = DestroyWindow(g.hwnd); }
             Ok(c)
         };
         match mk() {
             Ok(c) => self.comp = Some(c),
             // 都不行就退回不透明底色，字才看得清
-            Err(e) => match Acrylic::new() {
+            Err(e) => match Acrylic::new(Band::Top) {
                 Ok(_) => self.acrylic = true,
                 Err(a) => crate::config::log(&format!("毛玻璃不可用: {e}；{a}")),
             },
@@ -829,7 +829,7 @@ fn vivid(c: &Compositor) -> Result<CompositionBrush> {
 /// 所以改用系统的亚克力模糊（未公开的 SetWindowCompositionAttribute，1803 起），圆角靠窗口区域裁
 struct Acrylic { hwnd: HWND, /** 上次的形状 [左, 上, 右, 下, 圆角直径] 与不透明度 */ last: RefCell<(Vec<[i32; 5]>, u8)>, /** 窗口正被拖着走，先不要模糊，见 Surface::lift */ lifted: std::cell::Cell<bool> }
 impl Acrylic {
-    fn new() -> Result<Acrylic> {
+    fn new(band: Band) -> Result<Acrylic> {
         use windows::Win32::System::LibraryLoader::GetProcAddress;
         #[repr(C)]
         struct Accent { state: u32, flags: u32, color: u32, anim: u32 }
@@ -842,7 +842,7 @@ impl Acrylic {
         unsafe {
             let f = GetProcAddress(GetModuleHandleW(w!("user32.dll"))?, windows::core::s!("SetWindowCompositionAttribute")).ok_or_else(windows::core::Error::from_thread)?;
             let f: unsafe extern "system" fn(HWND, *mut Data) -> windows::core::BOOL = std::mem::transmute(f);
-            let hwnd = glass_window(GetModuleHandleW(None)?.into())?;
+            let hwnd = glass_window(GetModuleHandleW(None)?.into(), band)?;
             // 底色由内容窗口画，这里只要模糊；完全透明会让系统关掉模糊，留 1/255
             let mut a = Accent { state: ACCENT_ENABLE_ACRYLICBLURBEHIND, flags: ACCENT_USE_WINDOW_REGION, color: 0x0100_0000, anim: 0 };
             if let Err(e) = f(hwnd, &mut Data { attr: WCA_ACCENT_POLICY, data: &mut a, size: size_of::<Accent>() }).ok() { let _ = DestroyWindow(hwnd); return Err(e); }
@@ -888,10 +888,21 @@ impl Acrylic {
 }
 impl Drop for Acrylic { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.hwnd); } } }
 
+/// 内容、玻璃和淡出替身从创建起就在同一层。换层时由调用方重建。
+#[derive(Clone, Copy, PartialEq)]
+enum Band { Top, Normal, Desktop }
+impl Band {
+    unsafe fn window(self, hi: HINSTANCE, class: PCWSTR, name: PCWSTR, mut ex: WINDOW_EX_STYLE) -> Result<HWND> {
+        if self == Band::Top { ex |= WS_EX_TOPMOST; }
+        let h = CreateWindowExW(ex, class, name, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+        if self == Band::Top { Ok(h) } else { crate::zorder::park_new(h) }
+    }
+}
+
 /// 垫在内容下面的玻璃窗口
-unsafe fn glass_window(hi: HINSTANCE) -> Result<HWND> {
-    let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
-    let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+unsafe fn glass_window(hi: HINSTANCE, band: Band) -> Result<HWND> {
+    let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+    let hwnd = band.window(hi, crate::GLASS_CLASS, PCWSTR::null(), ex)?;
     let on: i32 = 1;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
@@ -915,10 +926,7 @@ pub struct Surface {
     glass: Option<Glass>,
     /// Windows 10 上代替 glass
     acrylic: Option<Acrylic>,
-    /// 普通窗口不置顶
-    top: std::cell::Cell<bool>,
-    /// 贴着桌面，在所有窗口下面
-    deep: std::cell::Cell<bool>,
+    band: Band,
     /// 材质是液态玻璃：打开了「真正的液态玻璃」时用显卡折射代替系统模糊
     pub liquid: std::cell::Cell<bool>,
     #[cfg(feature = "shot")]
@@ -1025,96 +1033,82 @@ impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
     pub(crate) fn under_hwnd(&self) -> Option<HWND> { self.under() }
+    pub(crate) fn contains_hwnd(&self, h: HWND) -> bool { self.hwnd == h || self.under() == Some(h) }
+    /// 测试不依赖系统的透明效果开关，给离屏内容窗配一块穿透的底窗。
+    #[cfg(test)]
+    pub(crate) fn test_under(&mut self) -> HWND {
+        if let Some(h) = self.under() { return h; }
+        let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let hwnd = unsafe { self.band.window(GetModuleHandleW(None).unwrap().into(), w!("Static"), PCWSTR::null(), ex).unwrap() };
+        self.acrylic = Some(Acrylic { hwnd, last: RefCell::new((vec![], 255)), lifted: Default::default() });
+        hwnd
+    }
     /// 本应置顶却在 Win+D 等系统操作中被摘掉 WS_EX_TOPMOST
     pub fn lost_topmost(&self) -> bool {
-        self.top.get() && !self.deep.get() && self.shown.get() && !on_top(self.hwnd)
+        self.band == Band::Top && self.shown.get() && (!on_top(self.hwnd) || self.under().is_some_and(|g| !on_top(g)))
     }
-    pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true, false) }
+    pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, Band::Top, false) }
     /// 面积大、重画多的面板用：同 new，但内容直接上屏。整个窗口都接鼠标，四周的留白要另外处理，见 popup::ring
-    pub fn swift(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true, true) }
+    pub fn swift(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, Band::Top, true) }
     pub fn direct(&self) -> bool { self.swap.borrow().is_some() }
     /// 设置窗口用：别的玻璃要能折射到它，所以不从捕获中排除，自己也只用系统模糊
-    pub fn plain(g: &Gfx, class: PCWSTR, scale: f32) -> Result<Surface> { Self::make(Some(g), class, true, scale, false, true) }
+    pub fn plain(g: &Gfx, class: PCWSTR, scale: f32) -> Result<Surface> { Self::make(Some(g), class, true, scale, Band::Normal, true) }
     /// 不带毛玻璃的表面
-    pub fn bare(class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(None, class, activate, scale, true, false) }
+    pub fn bare(class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(None, class, activate, scale, Band::Top, false) }
+    pub fn desktop(g: Option<&Gfx>, class: PCWSTR, scale: f32) -> Result<Surface> { Self::make(g, class, false, scale, Band::Desktop, false) }
     /// 鼠标穿透（只用于装饰性叠加层）
     pub fn pass(&self) { unsafe { SetWindowLongW(self.hwnd, GWL_EXSTYLE, GetWindowLongW(self.hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT.0 as i32); } }
-    /// 改为普通窗口（设置窗口用），不再置顶
-    pub fn normal(&self) {
-        self.top.set(false);
-        for h in self.under().into_iter().chain([self.hwnd]) { unsafe { let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
-    }
-    /// 改为贴着桌面：在所有窗口下面、桌面图标上面
-    pub fn sink(&self) { self.normal(); self.deep.set(true); self.raise(); }
-    /// 按 Win+D 时桌面会升到最上面，把贴着它的窗口盖住：跟上去，仍旧在它前面一点点
+    /// 从桌面往前看，遇到自己的内容窗就已经就位，不用每拍重排所有桌面组件。
     pub fn follow(&self) {
-        if !self.deep.get() || !self.shown.get() { return; }
+        if self.band != Band::Desktop || !self.shown.get() { return; }
+        if let Some(d) = crate::zorder::desktop() {
+            self.follow_desktop(d, |p| crate::taskbar::pid_of(p) != std::process::id() && !crate::app::is_desktop_window(p));
+        } else if on_top(self.hwnd) || self.under().is_some_and(on_top) { self.raise(); }
+    }
+    fn follow_desktop(&self, d: HWND, external: impl Fn(HWND) -> bool) -> bool {
         unsafe {
-            let is_top = |w: HWND| GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
-            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            // 若内容层或玻璃层意外带上置顶，先强制退回普通层，避免 desk==None 提前返回或 HWND_TOP 留住置顶
-            let mut demoted = false;
-            for w in self.under().into_iter().chain([self.hwnd]) {
-                if is_top(w) {
-                    let _ = SetWindowPos(w, Some(HWND_NOTOPMOST), 0, 0, 0, 0, f);
-                    demoted = true;
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            if (on_top(self.hwnd) || self.under().is_some_and(on_top)) && !self.raise_checked() { return false; }
+            if !IsWindowVisible(d).as_bool() || on_top(d) { return false; }
+            let mut cur = d;
+            for _ in 0..2048 {
+                let Some(after) = follow_after(prev_window_checked(cur), on_top) else { return false };
+                if after == self.hwnd {
+                    if self.under().is_none_or(|g| g == cur) { return false; }
+                    return self.pair();
                 }
-            }
-            let (mut h, mut desk) = (self.hwnd, None);
-            while let Ok(p) = GetWindow(h, GW_HWNDPREV) {
-                if IsWindowVisible(p).as_bool() && matches!(crate::tasks::class_of(p).as_str(), "Progman" | "WorkerW") { desk = Some(p); }
-                h = p;
-            }
-            let Some(d) = desk else {
-                if demoted { self.raise(); }
-                return;
-            };
-            let Some(after) = (IsWindowVisible(d).as_bool()).then(|| follow_after(prev_window_checked(d), is_top)).flatten() else {
-                self.raise();
-                return;
-            };
-            let ok = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, f).is_ok();
-            // 定位失败或极窄竞态下意外带入置顶：先清除置顶，仅在确认桌面仍可见且居普通层最前（无非置顶前驱且查询未出错）时放到 HWND_TOP；
-            // 查询异常或无法确认安全位置时退回底部（self.raise），绝不把桌面插件盖到普通应用前面
-            if !ok || is_top(self.hwnd) {
-                if is_top(self.hwnd) {
-                    let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, f);
+                if after != HWND_TOP {
+                    if after == cur || after == d { return false; }
+                    cur = after;
+                    if !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() || !external(cur) || crate::tasks::cloaked(cur) != 0 { continue; }
+                    // 正在还原的窗口下一拍再看，不能先把组件藏进壁纸后。
+                    if !crate::zorder::safe_anchor(cur, false) { return false; }
                 }
-                let desk_at_top = IsWindowVisible(d).as_bool()
-                    && follow_after(prev_window_checked(d), is_top) == Some(HWND_TOP);
-                // 提交 HWND_TOP 后再核实 self.hwnd 与桌面 d 之间没有插进可见普通应用窗口（跳过自身伴随玻璃层与不可见辅助窗）
-                let still_above_desk = || {
-                    let under = self.under();
-                    let mut cur = GetWindow(d, GW_HWNDPREV).ok();
-                    for _ in 0..64 {
-                        let Some(w) = cur else { return false };
-                        if w == self.hwnd { return true; }
-                        if under != Some(w)
-                            && !is_top(w)
-                            && IsWindowVisible(w).as_bool()
-                            && crate::tasks::cloaked(w) == 0
-                        {
-                            return false;
-                        }
-                        cur = GetWindow(w, GW_HWNDPREV).ok();
-                    }
-                    false
-                };
-                let recovered = desk_at_top
-                    && SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, f).is_ok()
-                    && !is_top(self.hwnd)
-                    && still_above_desk();
-                if !recovered {
+                // 已在目标区间的情况上面已返回。无权插到普通窗后面时，不能改用 HWND_TOP 越过去。
+                if SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, f).is_err() || !self.pair() {
                     self.raise();
-                    return;
+                    return false;
                 }
+                return true;
             }
-            if !is_top(self.hwnd) {
-                if let Some(g) = self.under() {
-                    if is_top(g) { let _ = SetWindowPos(g, Some(HWND_NOTOPMOST), 0, 0, 0, 0, f); }
-                    let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f);
-                }
+            false
+        }
+    }
+    fn pair(&self) -> bool {
+        let top = on_top(self.hwnd);
+        let expected = self.band == Band::Top;
+        // 掉层后即使前驱拒绝定位，也要把还在置顶层的玻璃收回到内容后面。
+        if top && !expected { return false; }
+        let Some(g) = self.under() else { return top == expected };
+        let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        unsafe {
+            let put = |z| SetWindowPos(g, Some(z), 0, 0, 0, 0, f).is_ok();
+            if put(self.hwnd) && on_top(g) == top { return top == expected; }
+            if top && !on_top(g) && on_top(self.hwnd) && !crate::zorder::desktop_busy() && put(HWND_TOPMOST) {
+                if put(self.hwnd) && on_top(g) { return true; }
+                put(HWND_NOTOPMOST);
             }
+            false
         }
     }
     /// 提到同层最前，玻璃紧跟在内容后面
@@ -1127,27 +1121,35 @@ impl Surface {
         if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return false; }
         let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
-            let ok = SetWindowPos(self.hwnd, Some(if self.deep.get() { HWND_BOTTOM } else if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f).is_ok();
-            if ok {
-                if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
-            }
-            ok
+            let after = match self.band {
+                Band::Top if !on_top(self.hwnd) && crate::zorder::desktop_busy() => return false,
+                Band::Top => HWND_TOPMOST,
+                Band::Desktop => HWND_BOTTOM,
+                Band::Normal if on_top(self.hwnd) => HWND_NOTOPMOST,
+                Band::Normal => HWND_TOP,
+            };
+            SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, f | SWP_NOOWNERZORDER).is_ok() && self.pair()
         }
     }
-    /// 紧跟在同层前窗 anchor 之后提顶（若被系统摘掉了置顶标记则先恢复置顶带再定位到 anchor 后，保证从前到后链式恢复不倒置次序）
+    /// 先试相对定位，免得前驱权限较高时把原本掉层的窗口留在全局最前。
     pub fn raise_behind(&self, anchor: HWND) -> bool {
         #[cfg(feature = "shot")]
         if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return false; }
-        let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        if self.band != Band::Top || self.contains_hwnd(anchor) { return false; }
+        let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         unsafe {
-            if self.lost_topmost() && SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, f).is_err() {
+            let put = |z| SetWindowPos(self.hwnd, Some(z), 0, 0, 0, 0, f).is_ok();
+            let lost = !on_top(self.hwnd);
+            if lost && crate::zorder::desktop_busy() || !crate::zorder::safe_anchor(anchor, true) || !put(anchor) {
+                self.pair();
                 return false;
             }
-            let ok = SetWindowPos(self.hwnd, Some(anchor), 0, 0, 0, 0, f).is_ok();
-            if ok {
-                if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
-            }
-            ok
+            // 插在最后一个置顶窗之后可能仍在普通层。只有相对定位成功才补标记，失败立即退回。
+            let ok = on_top(self.hwnd) || lost && on_top(anchor) && put(HWND_TOPMOST) && on_top(anchor) && put(anchor);
+            if ok && on_top(anchor) && self.pair() { return true; }
+            if lost && on_top(self.hwnd) { put(HWND_NOTOPMOST); }
+            self.pair();
+            false
         }
     }
     pub fn bounds(&self) -> RECT {
@@ -1168,6 +1170,10 @@ impl Surface {
         !shown && self.shown.get()
     }
     pub(crate) fn coverage(&self, area: RECT, counts: impl FnMut(HWND, RECT) -> bool) -> Coverage {
+        self.coverage_including(area, |_| false, counts)
+    }
+    /// 玻璃底窗虽穿透鼠标，也能遮住插件。只给指定窗口放宽穿透检查。
+    pub(crate) fn coverage_including(&self, area: RECT, include: impl Fn(HWND) -> bool, counts: impl FnMut(HWND, RECT) -> bool) -> Coverage {
         if !self.shown.get() { return Coverage::SkipRaise; }
         if area.left >= area.right || area.top >= area.bottom { return Coverage::Clear; }
         #[cfg(feature = "shot")]
@@ -1185,7 +1191,7 @@ impl Surface {
         scan_above(windows, |p| unsafe {
             let mut r = RECT::default();
             (IsWindowVisible(p).as_bool() && GetWindowRect(p, &mut r).is_ok()
-                && intercepts(area, r, GetWindowLongW(p, GWL_EXSTYLE) as u32)
+                && (intercepts(area, r, GetWindowLongW(p, GWL_EXSTYLE) as u32) || overlaps(area, r) && include(p))
                 && crate::tasks::cloaked(p) == 0).then_some(r)
         }, |p| transient(&crate::tasks::class_of(p)), counts)
     }
@@ -1199,9 +1205,7 @@ impl Surface {
     }
     /// 每个恢复目标独立避让系统菜单和输入法，按含动画偏移的实际窗口范围判断。
     pub fn raise_unless_transient(&self) -> bool {
-        if self.blocked_by_transient() { return false; }
-        self.raise();
-        true
+        !self.blocked_by_transient() && self.raise_checked()
     }
     /// 底层玻璃窗口已经在位就不重复移动；按它的真实位置判断，睡眠、插拔显示器后被系统挪走也能归位
     fn place_under(&self, x: i32, y: i32, w: i32, h: i32) {
@@ -1237,23 +1241,23 @@ impl Surface {
         self.place_under(x, y, self.w, self.h);
         unsafe { let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER); }
     }
-    fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, lens: bool, direct: bool) -> Result<Surface> {
-        let lens = lens && crate::lens::on();
+    fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, band: Band, direct: bool) -> Result<Surface> {
+        let lens = band != Band::Normal && crate::lens::on();
         unsafe {
             let hi: HINSTANCE = GetModuleHandleW(None)?.into();
-            let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if activate { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
-            let glass = g.and_then(|g| g.comp.as_ref()).and_then(|c| Self::make_glass(c, hi, lens.then_some(scale)).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
-            let acrylic = g.filter(|g| g.acrylic).and_then(|_| Acrylic::new().map_err(|e| crate::config::log(&format!("acrylic: {e}"))).ok());
+            let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | if activate { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
+            let glass = g.and_then(|g| g.comp.as_ref()).and_then(|c| Self::make_glass(c, hi, lens.then_some(scale), band).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
+            let acrylic = g.filter(|g| g.acrylic).and_then(|_| Acrylic::new(band).map_err(|e| crate::config::log(&format!("acrylic: {e}"))).ok());
             // 有显卡才值得直接上屏；建不成就照旧用分层窗口
             let direct = g.filter(|g| direct && g.kind == RENDER_GPU).and_then(|g| g.gpu.as_ref()).and_then(|u| {
-                let h = CreateWindowExW(ex & !WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None).ok()?;
+                let h = band.window(hi, class, w!("DeskGlaze"), ex & !WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP).ok()?;
                 match crate::swap::Swap::new(h, &u.dev) {
                     Ok(s) => Some((h, s)),
                     Err(e) => { crate::config::log(&format!("直接上屏不可用: {e}")); let _ = DestroyWindow(h); None }
                 }
             });
             let (own, swap) = direct.map_or((None, None), |(h, s)| (Some(h), Some(s)));
-            let hwnd = match own.map_or_else(|| CreateWindowExW(ex, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None), Ok) {
+            let hwnd = match own.map_or_else(|| band.window(hi, class, w!("DeskGlaze"), ex), Ok) {
                 Ok(h) => h,
                 // 玻璃窗口已经建好：一起收掉
                 Err(e) => { if let Some(g) = &glass { let _ = DestroyWindow(g.hwnd); } return Err(e); }
@@ -1264,12 +1268,12 @@ impl Surface {
             if lens { for h in glass.iter().map(|g| g.hwnd).chain([hwnd]) { crate::lens::hide(h, true); } }
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
+            Ok(Surface { hwnd, swap: RefCell::new(swap), dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, band, liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
         }
     }
 
-    unsafe fn make_glass(c: &Compositor, hi: HINSTANCE, lens: Option<f32>) -> Result<Glass> {
-        let hwnd = glass_window(hi)?;
+    unsafe fn make_glass(c: &Compositor, hi: HINSTANCE, lens: Option<f32>, band: Band) -> Result<Glass> {
+        let hwnd = glass_window(hi, band)?;
         // 半路失败时窗口要收掉，不然每次重试都多留一个
         Self::fill_glass(c, hwnd, lens).inspect_err(|_| { let _ = DestroyWindow(hwnd); })
     }
@@ -1478,27 +1482,29 @@ impl Surface {
         if self.w <= 0 || self.h <= 0 || !direct && self.bmp.is_invalid() { return None; }
         unsafe {
             // 要带分层标记，鼠标才能穿过去点到别的程序
-            let ex = if direct { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) } | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-            let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(GetModuleHandleW(None).ok()?.into()), None).ok()?;
+            if self.band == Band::Desktop || !crate::zorder::safe_anchor(self.hwnd, self.band == Band::Top) { return None; }
+            let ex = if direct { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) } | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+            let hwnd = self.band.window(GetModuleHandleW(None).ok()?.into(), crate::GLASS_CLASS, w!("DeskGlaze"), ex).ok()?;
             let on: i32 = 1;
             for k in [DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_EXCLUDED_FROM_PEEK] { let _ = DwmSetWindowAttribute(hwnd, k, &on as *const _ as _, 4); }
-            if self.glass.as_ref().is_some_and(|g| g.pane.is_some()) { crate::lens::hide(hwnd, true); }
             if direct { let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA); }
             let mut swap = self.swap.take();
             if swap.as_mut().is_some_and(|s| s.onto(hwnd).is_err()) { let _ = DestroyWindow(hwnd); return None; }
+            if self.glass.as_ref().is_some_and(|g| g.pane.is_some()) { crate::lens::hide(hwnd, true); }
             let g = Surface {
                 hwnd, swap: RefCell::new(swap), dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
-                glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(), liquid: self.liquid.clone(),
+                glass: self.glass.take(), acrylic: self.acrylic.take(), band: self.band, liquid: self.liquid.clone(),
                 #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
                 shown: std::cell::Cell::new(true), fx: self.fx.clone(), base: self.base.clone(),
             };
             if !g.follow_swap(255) { let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(g.dc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA); }
             #[cfg(feature = "shot")]
             if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return Some(g); }
-            // 紧贴在原窗口下面出现，原窗口随后销毁，中间没有空档。设置窗口不置顶：放到最上面，免得被接过焦点的窗口盖住
-            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            let _ = SetWindowPos(hwnd, Some(if self.top.get() { self.hwnd } else { HWND_TOPMOST }), 0, 0, 0, 0, f | SWP_SHOWWINDOW);
-            if let Some(u) = g.under() { let _ = SetWindowPos(u, Some(hwnd), 0, 0, 0, 0, f); }
+            // 紧贴在原窗口下面出现，设置窗口的玻璃也留在普通层。
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            SetWindowPos(hwnd, Some(self.hwnd), 0, 0, 0, 0, f | SWP_SHOWWINDOW).ok()?;
+            if on_top(hwnd) != (self.band == Band::Top) { return None; }
+            if !g.pair() { return None; }
             Some(g)
         }
     }
@@ -1637,16 +1643,19 @@ impl Surface {
         #[cfg(feature = "shot")]
         if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
         unsafe {
-            let cmd = if on { SW_SHOWNOACTIVATE } else { SW_HIDE };
-            if let Some(g) = self.under() { let _ = ShowWindow(g, cmd); }
-            let _ = ShowWindow(self.hwnd, cmd);
+            let bottom = !on && self.band != Band::Top;
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+                | if bottom { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOZORDER }
+                | if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+            for h in self.under().into_iter().chain([self.hwnd]) { let _ = SetWindowPos(h, bottom.then_some(HWND_BOTTOM), 0, 0, 0, 0, f); }
             if on {
-                if !self.top.get() {
+                if self.band == Band::Normal {
                     self.raise();
-                } else if !self.raise_unless_transient() {
-                    if let Some(g) = self.under() {
-                        let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    }
+                } else if self.band == Band::Desktop {
+                    self.pair();
+                    self.follow();
+                } else if !self.raise_unless_transient() && on_top(self.hwnd) {
+                    self.pair();
                 }
             }
         }
@@ -1842,7 +1851,7 @@ pub fn lay(px: &mut [u8], (w, h): (i32, i32), (x, y, n): (i32, i32, i32), size: 
 pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
 
 /// 区分「正常到顶（无前驱）」与「Win32 查询失败（如桌面窗口正在重建或句柄失效）」
-unsafe fn prev_window_checked(h: HWND) -> Result<Option<HWND>> {
+pub(crate) unsafe fn prev_window_checked(h: HWND) -> Result<Option<HWND>> {
     SetLastError(WIN32_ERROR(0));
     match GetWindow(h, GW_HWNDPREV) {
         Ok(p) if !p.0.is_null() => Ok(Some(p)),
@@ -1855,7 +1864,7 @@ unsafe fn prev_window_checked(h: HWND) -> Result<Option<HWND>> {
 /// 根据桌面窗口 `d` 的前驱查询结果决定桌面层插件的插入位置：
 /// - 查询成功且前驱非置顶：插在该前驱之后
 /// - 查询成功且前驱置顶，或确认正常到顶：允许放到普通层 `HWND_TOP`
-/// - 查询异常：返回 `None`，由调用方安全沉回 `HWND_BOTTOM`
+/// - 查询异常：保持原处，下次重查
 fn follow_after(prev: Result<Option<HWND>>, is_top: impl Fn(HWND) -> bool) -> Option<HWND> {
     match prev {
         Ok(Some(p)) if !is_top(p) => Some(p),
@@ -1977,6 +1986,7 @@ mod tests {
     /// 换大小时新位图没建成，手里还是旧的：照新的大小读写就越界了
     #[test]
     fn stale_bitmap() {
+        let _lock = crate::fx::z_test_lock();
         let mut s = Surface::bare(w!("STATIC"), false, 1.0).unwrap();
         let got = |s: &Surface| { let mut n = None; assert_eq!(s.bits(|px, size| n = Some((px.len(), size))), n.is_some()); n };
         assert_eq!(got(&s), None);
@@ -2005,7 +2015,7 @@ mod tests {
             println!("合成器={} 亚克力={} 正文={} 图标={}", g.can_lens(), g.acrylic, g.fams.0.to_string().unwrap(), g.fams.1.to_string().unwrap());
             assert_ne!(g.can_lens(), g.acrylic);
             assert_eq!(g.can_lens(), !g.old_icons);
-            assert!(Acrylic::new().is_ok());
+            assert!(Acrylic::new(Band::Top).is_ok());
             // 亚克力：拖动时留在原地不动，松手后先归位再显示
             if g.acrylic {
                 let mut s = Surface::new(&g, crate::GLASS_CLASS, false, 1.0).unwrap();
@@ -2073,26 +2083,102 @@ mod tests {
             let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: crate::GLASS_CLASS, ..Default::default() });
             let g = Gfx::new(0).expect("gfx");
-            let mut s = Surface::new(&g, crate::GLASS_CLASS, false, 1.0).expect("surface");
-            // 直接挂接真实伴随玻璃窗口，消除对系统透明效果注册表偏好的依赖，确保 s.under() 去置顶路径稳定覆盖
-            if s.under().is_none() {
-                let under_hwnd = glass_window(hi).expect("伴随玻璃窗口创建失败");
-                s.acrylic = Some(Acrylic { hwnd: under_hwnd, last: RefCell::new((vec![], 255)), lifted: Default::default() });
-            }
+            let mut s = Surface::desktop(Some(&g), crate::GLASS_CLASS, 1.0).expect("surface");
+            s.test_under();
             s.place(-24000, -24000, 16, 16);
-            s.sink();
+            assert!(!on_top(s.hwnd) && !on_top(s.under().unwrap()));
             s.show(true);
             let under = s.under().expect("伴随玻璃层窗口应存在");
             let is_top = |w: HWND| GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
-            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
             // 人为模拟竞态把内容层和玻璃层都带进了置顶层
             SetWindowPos(s.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, f).unwrap();
             SetWindowPos(under, Some(HWND_TOPMOST), 0, 0, 0, 0, f).unwrap();
-            assert!(is_top(s.hwnd) && is_top(under));
+            assert!(is_top(s.hwnd) && is_top(under), "模拟置顶失败，内容={} 玻璃={}", is_top(s.hwnd), is_top(under));
             s.follow();
             assert!(!is_top(s.hwnd), "deep 内容层 follow() 后仍残留 WS_EX_TOPMOST");
             assert!(!is_top(under), "deep 玻璃层 follow() 后仍残留 WS_EX_TOPMOST");
             s.show(false);
+        }
+    }
+
+    #[test]
+    fn normal_surface_shows_above_desktop_and_parks_both_windows_on_hide() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            let desk = CreateWindowExW(WS_EX_NOACTIVATE, w!("Static"), None, WS_POPUP,
+                -27000, -27000, 16, 16, None, None, None, None).unwrap();
+            // 新建的隐藏窗可能排在真实前台窗口之前。先让模拟桌面可见、停底。
+            SetWindowPos(desk, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW).unwrap();
+            let mut s = Surface::make(None, w!("Static"), true, 1.0, Band::Normal, false).unwrap();
+            let glass = s.test_under();
+            for h in [s.hwnd, glass] {
+                SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA).unwrap();
+                SetWindowPos(h, None, -27000, -27000, 16, 16, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            }
+            for step in 0..4 {
+                let show = step % 2 == 1;
+                if step != 0 { s.show(show); }
+                let ranks = crate::layer::win_z_ranks();
+                let rank = |h: HWND| ranks[&(h.0 as isize)];
+                for h in [s.hwnd, glass] {
+                    assert!(!on_top(h));
+                    assert_eq!(IsWindowVisible(h).as_bool(), show);
+                    assert_eq!(rank(h) < rank(desk), show, "第 {step} 步，窗口 {}，桌面 {}", rank(h), rank(desk));
+                }
+                if show { assert!(rank(s.hwnd) < rank(glass)); }
+            }
+            let _ = DestroyWindow(desk);
+        }
+    }
+
+    #[test]
+    fn desktop_components_follow_show_desktop_and_return_below_apps() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            let make = || CreateWindowExW(WS_EX_NOACTIVATE, w!("Static"), None, WS_POPUP,
+                -27000, -27000, 16, 16, None, None, None, None).unwrap();
+            let (desk, app, hidden) = (make(), make(), make());
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            let put = |h, z| SetWindowPos(h, Some(z), 0, 0, 0, 0, f | SWP_SHOWWINDOW).unwrap();
+            let component = || {
+                let mut s = Surface::desktop(None, w!("Static"), 1.0).unwrap();
+                for h in [s.test_under(), s.hwnd] {
+                    SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA).unwrap();
+                    SetWindowPos(h, Some(HWND_BOTTOM), -27000, -27000, 16, 16, SWP_SHOWWINDOW | SWP_NOACTIVATE).unwrap();
+                }
+                s.shown.set(true);
+                s
+            };
+            let (a, b) = (component(), component());
+            let follow = |s: &Surface| s.follow_desktop(desk, |p| p == app);
+            let verify = |behind_app| {
+                for s in [&a, &b] { assert!(follow(s)); }
+                let ranks = crate::layer::win_z_ranks();
+                let rank = |h: HWND| ranks[&(h.0 as isize)];
+                for s in [&a, &b] {
+                    let g = s.under().unwrap();
+                    assert!(rank(s.hwnd) < rank(g) && rank(g) < rank(desk));
+                    if behind_app { assert!(rank(app) < rank(s.hwnd)); }
+                    for h in [s.hwnd, g] { assert!(IsWindowVisible(h).as_bool() && !on_top(h)); }
+                    assert!(!follow(s), "已就位的两块组件不能反复重排");
+                }
+            };
+            // 空桌面，桌面前面只有隐藏的输入法。
+            SetWindowPos(hidden, Some(HWND_TOP), 0, 0, 0, 0, f).unwrap();
+            put(desk, hidden);
+            verify(false);
+            // 普通窗落在组件与壁纸之间，再切回显示桌面。
+            put(app, hidden);
+            put(desk, app);
+            verify(true);
+            put(desk, HWND_TOP);
+            put(app, desk);
+            verify(false);
+            put(app, a.under().unwrap());
+            put(desk, app);
+            verify(true);
+            for h in [desk, app, hidden] { let _ = DestroyWindow(h); }
         }
     }
 

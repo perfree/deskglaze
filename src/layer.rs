@@ -158,19 +158,22 @@ impl Drop for Layer {
 impl Layer {
     /// 样子变了就换一个窗口：穿透、玻璃都是建窗口时定下的
     fn window(g: &Gfx, scale: f32, hit: bool, deep: bool, glass: bool) -> Option<Surface> {
-        let s = if glass { Surface::new(g, crate::SURF_CLASS, false, scale) } else { Surface::bare(crate::SURF_CLASS, false, scale) }.ok()?;
+        let s = if deep { Surface::desktop(glass.then_some(g), crate::SURF_CLASS, scale) }
+            else if glass { Surface::new(g, crate::SURF_CLASS, false, scale) }
+            else { Surface::bare(crate::SURF_CLASS, false, scale) }.ok()?;
         if !hit { s.pass(); }
-        if deep { s.sink(); }
         Some(s)
     }
     /// 窗口的高度；贴着桌面的不会盖在顶栏上
     fn high(&self, s: f32, tall: i32) -> i32 { ((self.size.1 * s).ceil() as i32).max(if self.deep { 0 } else { tall }) }
-    fn renew(&mut self, g: &Gfx, scale: f32) {
+    fn renew(&mut self, g: &Gfx, scale: f32) -> bool {
         if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) {
             revoke_surf_cursor(self.surf.hwnd);
             (self.over, self.down) = (false, false);
             (self.surf, self.dirty) = (s, true);
+            return true;
         }
+        false
     }
     fn new(g: &Gfx, plug: &str, name: &str, scale: f32, (hit, deep, glass): (bool, bool, Option<f32>)) -> Option<Layer> {
         let now = Instant::now();
@@ -242,7 +245,6 @@ impl App {
         if self.away() { return self.home(|a| a.layer_tick()); }
         self.layer_clean();
         let (full, scale, tall) = (self.full, self.scale, self.slot_tall());
-        let mut need_heal = false;
         // 换了缩放：窗口按新的比例重建
         for l in &mut self.layers {
             if l.surf.scale != scale {
@@ -250,7 +252,6 @@ impl App {
                 l.renew(&self.g, scale);
             }
             l.surf.follow();
-            if !l.deep && l.surf.lost_topmost() { need_heal = true; }
             // 开关了插槽插件，或者顶栏换了高度
             if l.surf.shown.get() && l.surf.h != l.high(scale, tall) { l.dirty = true; }
             if full && l.surf.shown.get() {
@@ -259,7 +260,7 @@ impl App {
                 l.dirty = true;
             }
         }
-        if need_heal && !full { self.heal_z_order(); }
+        // 整组层级由切窗、首次显示和每秒巡检恢复，前驱不可达时不在布局计时器里反复提顶。
         // 老插件收到的和以前一样；要名字的另写一份
         let (parts, names) = self.plugins.wants_parts();
         let now = [self.space(0), if parts { self.space(1) } else { String::new() }, if names { self.space(2) } else { String::new() }];
@@ -414,7 +415,7 @@ impl App {
             if let Some(r) = p.glass { l.glass = Some(r).filter(|r| *r >= 0.0).map(|r| r.min(100.0)); }
             if (was.0, was.1, was.2.is_some()) != (l.hit, l.deep, l.glass.is_some()) {
                 end_layer_gesture(&mut self.plugins, q, self.scale, l);
-                l.renew(&self.g, self.scale);
+                if !l.renew(&self.g, self.scale) { (l.hit, l.deep, l.glass) = was; }
             }
             l.dirty |= was.2 != l.glass;
             l.near = p.near.unwrap_or(l.near).clamp(0.0, 4000.0);
@@ -511,13 +512,20 @@ impl App {
             if !was_shown && l.surf.shown.get() && !l.deep {
                 newly_shown_top.push(crate::app::Obstruction::new(&l.surf));
             }
-            if l.surf.shown.get() && l.cursor != 0 {
+            if !was_shown && l.surf.shown.get() && l.cursor != 0 {
                 sync_surf_cursor(l.surf.hwnd, l.cursor);
             }
             l.dirty = wait;
         }
         self.layers = v;
-        if !newly_shown_top.is_empty() { self.raise_sensors(newly_shown_top); }
+        if !newly_shown_top.is_empty() {
+            let mut plugs = Vec::new();
+            for l in &self.layers {
+                if newly_shown_top.iter().any(|o| o.hwnd == l.surf.hwnd) && !plugs.contains(&l.plug.as_str()) { plugs.push(l.plug.as_str()); }
+            }
+            self.raise_top_plugin_groups(plugs, &mut newly_shown_top);
+            self.raise_sensors(newly_shown_top);
+        }
     }
     /// 按插件整组避让临时系统界面，通过的图层按全局 Z 序共用一条提顶链。
     fn raise_top_plugin_groups(&self, mut hit_plugs: Vec<&str>, out: &mut Vec<crate::app::Obstruction>) {
@@ -530,18 +538,12 @@ impl App {
             .filter(|(_, l)| !l.deep && l.surf.shown.get())
             .map(|(i, l)| (i, l.plug.as_str(), l.surf.hwnd.0 as isize));
         let order = plugin_layer_order(&hit_plugs, visible, &ranks);
-        let mut anchor: Option<HWND> = None;
-        for (_, idx) in order {
-            let l = &self.layers[idx];
-            if l.surf.blocked_by_transient() { break; }
-            let ok = match anchor {
-                None => l.surf.raise_checked(),
-                Some(prev) => l.surf.raise_behind(prev),
-            };
-            if !ok { break; }
-            anchor = Some(l.surf.under_hwnd().unwrap_or(l.surf.hwnd));
-            out.push(crate::app::Obstruction::new(&l.surf));
-        }
+        let group: Vec<_> = order.iter().map(|&(_, i)| &self.layers[i].surf).collect();
+        let chrome: Vec<_> = self.chrome_surfaces().collect();
+        let main = self.at.and_then(|i| self.rest.get(i)).map_or(&self.bar, |v| &v.bar).surf.hwnd;
+        repair_group(&group, &chrome, &ranks, |h| self.above_layers(h), |h| {
+            if h == main { crate::tray::raise_bar(h); }
+        }, out);
     }
     /// 保持非桌面插件图层（如桌面宠物）位于刚提顶的顶栏/Dock 之上
     pub(crate) fn raise_top_layers(&self, chrome: &crate::gfx::Surface, raised: &mut Vec<crate::app::Obstruction>) {
@@ -549,7 +551,7 @@ impl App {
         let mut hit_plugs: Vec<&str> = Vec::new();
         for l in &self.layers {
             if !l.deep && l.surf.shown.get() && crate::gfx::overlaps(cb, l.surf.bounds())
-                && l.surf.coverage(l.surf.bounds(), |h, _| h == chrome.hwnd) == crate::gfx::Coverage::Covered
+                && l.surf.coverage_including(l.surf.bounds(), |h| chrome.contains_hwnd(h), |h, _| chrome.contains_hwnd(h)) == Coverage::Covered
                 && !hit_plugs.contains(&l.plug.as_str())
             {
                 hit_plugs.push(&l.plug);
@@ -558,14 +560,13 @@ impl App {
         if hit_plugs.is_empty() { return; }
         self.raise_top_plugin_groups(hit_plugs, raised);
     }
-    /// Win+D 或普通窗口异常压住非桌面插件图层，或图层丢失置顶标记时按原相对 Z 序整组提顶，保护叠罗汉前后层次，同时不压过外部主动置顶窗口
+    /// 普通窗、桌面或某块屏的常驻栏盖住插件时，按原相对 Z 序整组恢复。
     pub(crate) fn heal_top_layers(&self, affected: &mut Vec<crate::app::Obstruction>) {
         if self.home_full() || self.layers.is_empty() || !crate::dock::live_cursor() { return; }
         let mut hit_plugs: Vec<&str> = Vec::new();
         for l in &self.layers {
             if l.deep || !l.surf.shown.get() || hit_plugs.contains(&l.plug.as_str()) { continue; }
-            let covered = l.surf.lost_topmost()
-                || l.surf.coverage(l.surf.bounds(), |h, _| crate::app::sunk_occluder(h)) == crate::gfx::Coverage::Covered;
+            let covered = l.surf.lost_topmost() || layer_covered(&l.surf, |h| self.chrome_surfaces().any(|s| s.contains_hwnd(h)));
             if covered { hit_plugs.push(&l.plug); }
         }
         if hit_plugs.is_empty() { return; }
@@ -757,7 +758,7 @@ pub(crate) fn hosts_desktop(h: HWND, shell_pid: u32) -> bool {
         && unsafe { FindWindowExW(Some(h), None, windows::core::w!("SHELLDLL_DefView"), None) }.is_ok_and(|c| !c.0.is_null())
 }
 /// 桌面图标通常在 Progman 下，也可能由同一进程的顶层 WorkerW 承载。
-fn desktop_shell_front() -> Option<(HWND, RECT)> {
+pub(crate) fn desktop_shell_front() -> Option<(HWND, RECT)> {
     let (shell, shell_pid) = desktop_shell()?;
     let host = |h| unsafe {
         if !hosts_desktop(h, shell_pid) || !IsWindowVisible(h).as_bool() || crate::tasks::cloaked(h) != 0 { return None; }
@@ -787,7 +788,7 @@ impl DesktopCover {
         let Some((desk, rect)) = desktop_shell_front() else { return Self::default() };
         let mut behind = HashSet::new();
         let mut cur = desk;
-        for _ in 0..512 {
+        for _ in 0..2048 {
             let Ok(next) = (unsafe { GetWindow(cur, GW_HWNDNEXT) }) else { break };
             if next.0.is_null() || next == desk || !behind.insert(next.0 as isize) { break; }
             cur = next;
@@ -856,6 +857,90 @@ fn busy(mut v: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     v.sort_by(|a, b| a.0.total_cmp(&b.0));
     v.into_iter().fold(vec![], |mut o: Vec<(f32, f32)>, r| { match o.last_mut() { Some(l) if r.0 <= l.1 + 12.0 => l.1 = l.1.max(r.1), _ => o.push(r) } o })
 }
+/// 自有置顶窗口只有常驻栏参与判定，外部沿用顶栏和 Dock 的判定规则。
+fn layer_covered(s: &Surface, chrome: impl Fn(HWND) -> bool) -> bool {
+    s.coverage_including(s.bounds(), &chrome, |h, _| {
+        chrome(h) || crate::taskbar::pid_of(h) != std::process::id() && crate::app::sunk_occluder(h)
+    }) == Coverage::Covered
+}
+
+/// 高权限窗口可能不让我们排在它后面。只往下找，绝不从它上面绕过去。
+fn below_ceiling(first: HWND, mut next: impl FnMut(HWND) -> Option<HWND>, mut place: impl FnMut(HWND) -> Option<HWND>) -> Option<HWND> {
+    let mut cur = first;
+    for _ in 0..2048 {
+        if let Some(anchor) = place(cur) { return Some(anchor); }
+        let after = next(cur)?;
+        if after == cur || after == first { break; }
+        cur = after;
+    }
+    None
+}
+
+/// 桌宠下一帧就可能飞到菜单上。自家弹层一律留在前面，外部置顶窗只在相交时避让。
+fn repair_group(group: &[&Surface], chrome: &[&Surface], ranks: &std::collections::HashMap<isize, usize>,
+    protected: impl Fn(HWND) -> bool, mut bar_moved: impl FnMut(HWND), out: &mut Vec<Obstruction>) {
+    let Some(first) = group.first() else { return };
+    let rank = |h: HWND| ranks.get(&(h.0 as isize)).copied();
+    let last = |s: &Surface| s.under_hwnd().unwrap_or(s.hwnd);
+    let mut ceiling = None;
+    let mut sunk = false;
+    let mut bars: Vec<(usize, &Surface)> = Vec::new();
+    for s in group {
+        if rank(s.hwnd).is_none() { return; }
+        let status = s.coverage(s.bounds(), |h, _| crate::taskbar::pid_of(h) != std::process::id() && crate::app::sunk_occluder(h));
+        if status == Coverage::SkipRaise { return; }
+        sunk |= s.lost_topmost() || status == Coverage::Covered;
+    }
+    let visible_top = |h: HWND| unsafe { on_top(h) && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && crate::tasks::cloaked(h) == 0 };
+    for (&id, &pos) in ranks {
+        let h = HWND(id as _);
+        if !visible_top(h) || !protected(h) { continue; }
+        if crate::taskbar::pid_of(h) != std::process::id() {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(h, &mut r) }.is_err() || !group.iter().any(|s| crate::gfx::overlaps(s.bounds(), r)) { continue; }
+        }
+        if ceiling.is_none_or(|(old, _)| pos > old) { ceiling = Some((pos, h)); }
+    }
+    for &bar in chrome {
+        if !group.iter().any(|s| crate::gfx::overlaps(s.bounds(), bar.bounds())) { continue; }
+        if let Some(pos) = std::iter::once(bar.hwnd).chain(bar.under_hwnd()).filter(|&h| visible_top(h)).filter_map(rank).min() {
+            bars.push((pos, bar));
+        }
+    }
+    bars.sort_by_key(|x| x.0);
+    let mut tail = last(group.last().unwrap());
+    let mut limit = rank(tail).unwrap_or(usize::MAX);
+    if let Some((floor, ceil)) = ceiling {
+        let anchor = below_ceiling(ceil, |h| unsafe { GetWindow(h, GW_HWNDNEXT) }.ok().filter(|w| on_top(*w)), |h| {
+            if group.iter().any(|s| s.contains_hwnd(h)) { return None; }
+            let a = chrome.iter().find(|s| s.contains_hwnd(h)).map_or(h, |s| last(s));
+            if rank(a)? < floor || !crate::zorder::safe_anchor(a, true) { return None; }
+            first.raise_behind(a).then_some(a)
+        });
+        let Some(a) = anchor else { return };
+        limit = rank(a).unwrap();
+    } else if sunk {
+        if !first.raise_checked() { return; }
+        limit = 0;
+    }
+    // 只是常驻栏挡住时让栏退一步，避免把插件提到远处的画中画前面。
+    if ceiling.is_some() || sunk {
+        tail = last(first);
+        for s in &group[1..] {
+            if !s.raise_behind(tail) { return; }
+            tail = last(s);
+        }
+    }
+    for (_, bar) in bars.into_iter().filter(|(pos, _)| *pos <= limit) {
+        if bar.blocked_by_transient() || !bar.raise_behind(tail) { return; }
+        tail = last(bar);
+        bar_moved(bar.hwnd);
+    }
+    for s in group {
+        if !out.iter().any(|o| o.hwnd == s.hwnd) { out.push(Obstruction::new(s)); }
+    }
+}
+
 /// 过滤掉组内存在被瞬态系统界面阻断的插件，避免同插件部分提顶永久打乱 Z 序
 fn retain_unblocked_plugs(hit_plugs: &mut Vec<&str>, is_blocked: impl Fn(&str) -> bool) {
     hit_plugs.retain(|plug| !is_blocked(plug));
@@ -874,6 +959,143 @@ fn pos(q: RECT, s: f32, at: (f32, f32)) -> (i32, i32) { (q.left + (at.0 * s).rou
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn ordered(windows: &[HWND]) {
+        let ranks = win_z_ranks();
+        let positions: Vec<_> = windows.iter().map(|h| ranks[&(h.0 as isize)]).collect();
+        assert!(positions.windows(2).all(|p| p[0] < p[1]), "相对次序错误 {positions:?}");
+    }
+
+    fn surface(x: i32, glass: bool) -> Surface {
+        unsafe {
+            let mut s = Surface::bare(windows::core::w!("Static"), false, 1.0).unwrap();
+            if glass { s.test_under(); }
+            s.place(x, -28500, 50, 50);
+            for h in s.under_hwnd().into_iter().chain([s.hwnd]) {
+                SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA).unwrap();
+                SetWindowPos(h, Some(HWND_TOPMOST), s.x, s.y, s.w, s.h, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER).unwrap();
+            }
+            s.shown.set(true);
+            s
+        }
+    }
+
+    #[test]
+    fn only_chrome_and_its_glass_trigger_topmost_layer_repair() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            let make = |glass| surface(-28500, glass);
+            let plugin = make(false);
+            let (bar, dock) = (make(true), make(true));
+            let panel = make(false);
+            let chrome = [&bar, &dock];
+            let is_chrome = |h| chrome.iter().any(|s| s.contains_hwnd(h));
+            assert!(!layer_covered(&plugin, |_| false));
+            for s in chrome {
+                assert!(layer_covered(&plugin, |h| s.hwnd == h));
+                assert!(layer_covered(&plugin, |h| s.under_hwnd() == Some(h)));
+                assert!(!crate::app::sunk_occluder(s.hwnd));
+            }
+            let pinned = make(false);
+            let repair = || repair_group(&[&plugin], &chrome, &win_z_ranks(), |h| h == panel.hwnd || h == pinned.hwnd, |_| {}, &mut vec![]);
+            repair();
+            assert!(!layer_covered(&plugin, is_chrome));
+            ordered(&[pinned.hwnd, panel.hwnd, plugin.hwnd]);
+            let under = dock.under_hwnd().unwrap();
+            SetWindowPos(under, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+            assert!(layer_covered(&plugin, is_chrome), "单独挪动的穿透玻璃也要自愈");
+            // 玻璃越过了弹层，单提插件会连弹层一起盖掉。
+            repair();
+            assert!(!layer_covered(&plugin, is_chrome));
+            ordered(&[pinned.hwnd, panel.hwnd, plugin.hwnd, dock.hwnd, under]);
+        }
+    }
+
+    #[test]
+    fn denied_ceiling_only_searches_downward() {
+        let (ceil, busy, bar, glass) = (HWND(1 as _), HWND(2 as _), HWND(3 as _), HWND(4 as _));
+        let mut tried = Vec::new();
+        let after = below_ceiling(ceil, |h| if h == ceil { Some(busy) } else { Some(bar) }, |h| {
+            tried.push(h);
+            (h == bar).then_some(glass)
+        });
+        assert_eq!(after, Some(glass));
+        assert_eq!(tried, [ceil, busy, bar]);
+        assert_eq!(below_ceiling(ceil, |_| None, |_| None), None);
+    }
+
+    #[test]
+    fn dropped_surface_keeps_its_glass_when_the_anchor_is_unavailable() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            let plugin = surface(-28500, true);
+            let glass = plugin.under_hwnd().unwrap();
+            let bar = surface(-28500, true);
+            let ceiling = surface(-28500, false);
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            SetWindowPos(plugin.hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, f).unwrap();
+            assert!(plugin.lost_topmost() && on_top(glass));
+            let mark = windows::core::w!("DeskGlaze.Fade");
+            SetPropW(ceiling.hwnd, mark, Some(HANDLE(1 as _))).unwrap();
+            assert!(!plugin.raise_behind(ceiling.hwnd));
+            assert!(!on_top(plugin.hwnd) && !on_top(glass));
+            ordered(&[ceiling.hwnd, bar.hwnd, plugin.hwnd, glass]);
+            repair_group(&[&plugin], &[&bar], &win_z_ranks(), |h| h == ceiling.hwnd, |_| {}, &mut vec![]);
+            RemovePropW(ceiling.hwnd, mark).unwrap();
+            assert!(!plugin.lost_topmost());
+            ordered(&[ceiling.hwnd, plugin.hwnd, glass, bar.hwnd, bar.under_hwnd().unwrap()]);
+        }
+    }
+
+    #[test]
+    fn chrome_only_repair_does_not_jump_to_the_front() {
+        let _lock = crate::fx::z_test_lock();
+        let plugin = surface(-28500, true);
+        let bar = surface(-28500, true);
+        let other = surface(-28100, false);
+        let mut moved = vec![];
+        repair_group(&[&plugin], &[&bar], &win_z_ranks(), |_| false, |h| moved.push(h), &mut vec![]);
+        assert_eq!(moved, [bar.hwnd]);
+        ordered(&[other.hwnd, plugin.hwnd, plugin.under_hwnd().unwrap(), bar.hwnd, bar.under_hwnd().unwrap()]);
+    }
+
+    #[test]
+    fn moving_layers_stay_below_distant_preview_island_and_glance() {
+        let _lock = crate::fx::z_test_lock();
+        unsafe {
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let hi = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: crate::GLASS_CLASS, ..Default::default() });
+            let src = CreateWindowExW(WS_EX_NOACTIVATE, windows::core::w!("Static"), None, WS_POPUP | WS_VISIBLE, -28200, -28500, 128, 128, None, None, None, None).unwrap();
+            let panel = surface(-28100, true);
+            let island = surface(-28300, false);
+            let glass = panel.under_hwnd().unwrap();
+            let g = crate::glance::Glance::new(src.0 as isize, glass).unwrap();
+            let b = surface(-28700, true);
+            let a = surface(-28500, true);
+            let bar = surface(-28500, true);
+            let protect = |h| panel.contains_hwnd(h) || island.contains_hwnd(h) || g.contains_hwnd(h);
+            let mut out = vec![];
+            repair_group(&[&a, &b], &[&bar], &win_z_ranks(), protect, |_| {}, &mut out);
+            assert_eq!(out.len(), 2);
+            ordered(&[island.hwnd, panel.hwnd, glass, g.hwnd(), a.hwnd, a.under_hwnd().unwrap(), b.hwnd, b.under_hwnd().unwrap(), bar.hwnd]);
+            panel.raise();
+            g.follow(glass);
+            ordered(&[panel.hwnd, glass, g.hwnd(), island.hwnd, a.hwnd, b.hwnd]);
+            // 弹出的系统菜单只挡到组里一块时，也不能把另一块单独提到它上面。
+            let class = windows::core::w!("Xaml_WindowedPopupClass");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: class, ..Default::default() });
+            let menu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, class, None, WS_POPUP | WS_VISIBLE,
+                -28500, -28500, 45, 45, None, None, Some(hi), None).unwrap();
+            out.clear();
+            repair_group(&[&a, &b], &[&bar], &win_z_ranks(), protect, |_| {}, &mut out);
+            assert!(out.is_empty());
+            ordered(&[menu, a.hwnd, b.hwnd, bar.hwnd]);
+            let _ = DestroyWindow(menu);
+            drop(g);
+            let _ = DestroyWindow(src);
+        }
+    }
+
     #[test]
     fn snaps_to_neighbours() {
         let p = [R::new(100.0, 100.0, 200.0, 100.0)];

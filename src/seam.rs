@@ -120,6 +120,7 @@ impl Seam {
             let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
             if top { ex |= WS_EX_TOPMOST; }
             let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 1, 1, None, None, None, None)?;
+            if !top { crate::zorder::park_new(hwnd)?; }
             let mut s = Seam { mon, low, win: win.0 as isize, hwnd, thumb: 0, at: RECT::default(), from: RECT::default(), fallback: false };
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
             let on: i32 = 1;
@@ -154,7 +155,12 @@ impl Seam {
                     rcDestination: row, rcSource: from, opacity: 255, fVisible: true.into(), fSourceClientAreaOnly: true.into(),
                 })?;
             }
-            let put = |z| SetWindowPos(self.hwnd, Some(z), r.left, r.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let put = |z| {
+                if z != HWND_TOPMOST && z != HWND_TOP && !crate::zorder::safe_anchor(z, want_top) {
+                    return Err(windows::core::Error::empty());
+                }
+                SetWindowPos(self.hwnd, Some(z), r.left, r.top, w, h, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)
+            };
             if want_top {
                 // 系统的次序偶尔会乱，带着置顶标记却排到了目标下面，或上次只落到了次优/兜底位置，都要重放
                 if !same || !topmost(self.hwnd) || self.fallback || below(self.hwnd, win) {
@@ -188,6 +194,7 @@ impl Seam {
                     while let Some(p) = anchor.filter(|p| *p == self.hwnd || (mine.contains(p) && !topmost(*p))) {
                         anchor = GetWindow(p, GW_HWNDPREV).ok();
                     }
+                    if crate::zorder::desktop_busy() { return Err(windows::core::Error::empty()); }
                     put(anchor.filter(|p| !topmost(*p)).unwrap_or(HWND_TOP))?;
                     if topmost(self.hwnd) {
                         // 极窄竞态：anchor 刚好升为置顶把本条带了上去，直接报错移除，不保留受污染句柄
@@ -213,6 +220,18 @@ thread_local! {
     static AGAIN: Cell<bool> = const { Cell::new(false) };
     /// 同步补刷达上限后是否已向主线程投递过一次合并的异步 NOTE_SEAM
     static POSTED: Cell<bool> = const { Cell::new(false) };
+    static RETRY: Cell<usize> = const { Cell::new(0) };
+}
+
+/// 刚还原时前驱要避让 200ms。只合并补一次，不让补刷自己继续挂定时器。
+fn retry_later() {
+    if RETRY.get() == 0 { RETRY.set(unsafe { SetTimer(None, 0, 220, Some(retry)) }); }
+}
+unsafe extern "system" fn retry(_: HWND, _: u32, id: usize, _: u32) {
+    if id != RETRY.get() { return; }
+    let _ = KillTimer(None, id);
+    check();
+    RETRY.set(0);
 }
 
 fn unhook(k: isize) { if k != 0 { unsafe { let _ = UnhookWinEvent(HWINEVENTHOOK(k as _)); } } }
@@ -253,6 +272,8 @@ pub fn sync(mons: Vec<(isize, bool)>) {
         HOOKS.set([hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, 0), hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, 0, 0)]);
     } else if !on && k != [0; 2] {
         for h in k { unhook(h); }
+        let id = RETRY.replace(0);
+        if id != 0 { unsafe { let _ = KillTimer(None, id); } }
         HOOKS.set([0; 2]);
         near(0, 0);
     }
@@ -288,6 +309,7 @@ fn refresh() {
             let Ok(mut v) = s.try_borrow_mut() else { AGAIN.set(true); return true; };
             AGAIN.set(false);
             v.retain(|s| mons.iter().any(|m| m.0 == s.mon && (m.1 || s.low)));
+            let desktop = crate::zorder::desktop_busy();
             for (m, top) in mons {
                 let win = front(m).filter(|h| !topmost(*h));
                 for low in [false, true] {
@@ -296,6 +318,11 @@ fn refresh() {
                     let Some((h, (r, from))) = want else { continue };
                     let mut mine: Vec<HWND> = v.iter().map(|s| s.hwnd).collect();
                     let want_top = !hidden(h, r, &mine);
+                    if desktop || !want_top && !crate::zorder::safe_anchor(h, false) {
+                        v.retain(|s| s.mon != m || s.low != low);
+                        retry_later();
+                        continue;
+                    }
                     let idx = match v.iter().position(|s| s.mon == m && s.low == low) {
                         Some(idx) => idx,
                         None => {
@@ -306,7 +333,10 @@ fn refresh() {
                         }
                     };
                     // 切层失败时旧条已处于错误层级，直接移除比留着误盖其他窗口更安全
-                    if v[idx].place(r, from, &mine, want_top).is_err() { v.remove(idx); }
+                    if v[idx].place(r, from, &mine, want_top).is_err() {
+                        v.remove(idx);
+                        if !want_top { retry_later(); }
+                    }
                 }
             }
             false
@@ -405,6 +435,17 @@ mod tests {
             let _ = DestroyWindow(over2);
             let _ = DestroyWindow(win);
         }
+    }
+
+    #[test]
+    fn restore_retry_is_coalesced_and_one_shot() {
+        retry_later();
+        let id = RETRY.get();
+        assert_ne!(id, 0);
+        retry_later();
+        assert_eq!(RETRY.get(), id);
+        unsafe { retry(HWND::default(), WM_TIMER, id, 0); }
+        assert_eq!(RETRY.get(), 0);
     }
 
     #[test]

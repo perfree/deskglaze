@@ -339,6 +339,14 @@ pub struct Tasks {
     pub z_order: Vec<isize>,
 }
 
+pub(crate) fn task_style(ex: u32, owned: bool) -> bool {
+    ex & WS_EX_APPWINDOW.0 != 0 || !owned && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
+}
+
+pub(crate) fn task_class(class: &str) -> bool {
+    !matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Windows.UI.Core.CoreWindow" | "#32768")
+}
+
 impl Tasks {
     pub fn new() -> Tasks {
         Tasks { cache: HashMap::new(), vdm: unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() }, z_order: vec![] }
@@ -348,12 +356,7 @@ impl Tasks {
     fn eligible(&self, h: HWND) -> Option<bool> {
         unsafe {
             if !IsWindowVisible(h).as_bool() { return None; }
-            let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
-            let app = ex.contains(WS_EX_APPWINDOW);
-            if ex.contains(WS_EX_TOOLWINDOW) && !app { return None; }
-            if ex.contains(WS_EX_NOACTIVATE) && !app { return None; }
-            let owner = GetWindow(h, GW_OWNER).unwrap_or_default();
-            if !owner.0.is_null() && !app { return None; }
+            if !task_style(GetWindowLongW(h, GWL_EXSTYLE) as u32, GetWindow(h, GW_OWNER).is_ok()) { return None; }
             if !GetPropW(h, w!("ITaskList_Deleted")).0.is_null() { return None; }
             let away = match cloaked(h) {
                 0 => false,
@@ -363,7 +366,7 @@ impl Tasks {
                 2 if self.vdm.as_ref().and_then(|v| v.IsWindowOnCurrentVirtualDesktop(h).ok()).is_some_and(|b| !b.as_bool()) => true,
                 _ => return None,
             };
-            (!matches!(class_of(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Windows.UI.Core.CoreWindow")).then_some(away)
+            task_class(&class_of(h)).then_some(away)
         }
     }
 
