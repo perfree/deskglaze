@@ -467,8 +467,9 @@ unsafe fn run() -> windows::core::Result<()> {
     taskbar::restore(false);
     fx::rescue();
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
+    let icon = LoadIconW(Some(hi), PCWSTR(1 as _)).unwrap_or_default();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ctl_proc), hInstance: hi, lpszClassName: CTL_CLASS, ..Default::default() });
-    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, lpszClassName: SURF_CLASS, ..Default::default() });
+    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, hIcon: icon, lpszClassName: SURF_CLASS, ..Default::default() });
     unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: GLASS_CLASS, ..Default::default() });
     let ctl = ctl_window(w!("main"))?;

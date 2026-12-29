@@ -30,6 +30,7 @@ AppUpdatesURL=https://github.com/perfree/deskglaze/releases
 ; UninstallDisplayName 固定为 DeskGlaze，版本由 DisplayVersion 承载（在线更新后由主程序同步）
 UninstallDisplayName=DeskGlaze
 UninstallDisplayIcon={app}\deskglaze.exe
+SetupIconFile=..\assets\deskglaze.ico
 VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName=DeskGlaze
 VersionInfoProductVersion={#AppVersion}
