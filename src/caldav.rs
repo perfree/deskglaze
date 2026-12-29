@@ -133,9 +133,9 @@ pub fn restore() {
     let list: Vec<Source> = sources().into_iter().filter(|s| s.enabled).collect();
     s.events = rebuild(&s.by_source, &list);
 }
-pub fn has_credential(id: &str) -> bool { vault(id).is_file() }
-/// 读回已保存的密码，供设置页回显；读不出来就是空
-pub fn secret(id: &str) -> String { credential(id).unwrap_or_default() }
+pub fn has_credential(id: &str) -> bool { sources().iter().find(|s| s.id == id).is_some_and(|s| credential_for(s).is_some()) }
+/// 读回已保存的密码，供设置页回显；读不出来（或已不对应当前地址/账号）就是空
+pub fn secret(id: &str) -> String { sources().iter().find(|s| s.id == id).and_then(credential_for).unwrap_or_default() }
 pub fn add_source(kind: u8) -> String {
     let mut v = sources();
     // 序号只增不减，删掉的来源编号不会被新来源复用
@@ -153,35 +153,44 @@ pub fn add_source(kind: u8) -> String {
 pub fn save_source(id: &str, name: &str, url: &str, account: &str, password: &str) -> Result<(), String> {
     let mut v = sources();
     let Some(s) = v.iter_mut().find(|s| s.id == id) else { return Err("日历源不存在".into()); };
-    let before = (s.url.clone(), s.account.clone(), s.name.clone());
+    let before_url = s.url.clone();
+    let before_account = s.account.clone();
+    let before_name = s.name.clone();
     let name = name.trim();
     s.name = if name.is_empty() { if s.kind == "caldav" { "CalDAV 日历" } else { "ICS 订阅" }.into() } else { name.into() };
     s.url = normalize_url(url);
     s.account = account.trim().into();
     let account = s.account.clone();
-    let renamed = before.2 != s.name;
-    let changed = before != (s.url.clone(), s.account.clone(), s.name.clone());
     let new_name = s.name.clone();
+    let new_url = s.url.clone();
+    // 改名只影响标签；地址或账号变了才需要丢掉旧缓存和旧凭据（它们属于旧服务/旧账号）
+    let renamed = before_name != new_name;
+    let moved = before_url != new_url || before_account != account;
     save_sources(&v)?;
-    if changed { forget(id); }
-    // 只是改了名字：本地缓存里的事件标签也要跟着改，不必等到下次同步
-    if !changed && renamed { rename_events(id, &before.2, &new_name); }
+    if moved {
+        // 换了服务/账号：旧缓存和旧凭据都属于旧服务，删掉；新服务需要认证时会提示重新输入
+        forget(id);
+        let _ = std::fs::remove_file(vault(id));
+    } else if renamed { rename_events(id, &before_name, &new_name); }
     if password.is_empty() { return Ok(()); }
-    std::fs::create_dir_all(dir().join("credentials")).map_err(|e| e.to_string())?;
-    let plain = format!("{account}\n{password}").into_bytes();
-    std::fs::write(vault(id), protect(&plain, true)?).map_err(|e| e.to_string())
+    vault_write(id, &Vault { origin: origin_of(&new_url), account, password: password.to_string() })
 }
 /// 来源改名后同步更新该来源缓存事件的标签（ICS 的 calendar 就是来源名）
 fn rename_events(id: &str, from: &str, to: &str) {
     let mut st = state().lock().unwrap();
-    let Some(list) = st.by_source.get_mut(id) else { return };
+    // 来源还没载入内存（例如刚启动、还没打开日历）时先从磁盘读一次，改名同样要落到缓存上
+    let list = st.by_source.entry(id.to_string()).or_insert_with_key(|id| load_cache(id));
+    if rename_labels(list, from, to) {
+        if let Err(e) = save_cache(id, list) { crate::config::log(&format!("日历：改名后保存缓存失败 {e}")); }
+    }
+}
+/// 来源改名后把事件标签从旧名换成新名；返回是否真的改了
+fn rename_labels(list: &mut [Event], from: &str, to: &str) -> bool {
     let mut touched = false;
     for e in list.iter_mut() {
         if e.calendar_id == from { e.calendar = to.to_string(); e.calendar_id = to.to_string(); touched = true; }
     }
-    if touched {
-        if let Err(e) = save_cache(id, list) { crate::config::log(&format!("日历：改名后保存缓存失败 {e}")); }
-    }
+    touched
 }
 fn normalize_url(url: &str) -> String {
     let s = url.trim();
@@ -354,20 +363,56 @@ pub fn sync(ui: isize) {
     });
 }
 
-fn credential(id: &str) -> Result<String, String> {
-    let b = std::fs::read(vault(id)).map_err(|_| "还没有保存密码".to_string())?;
-    let clear = protect(&b, false)?;
-    let text = String::from_utf8(clear).map_err(|_| "凭据文件损坏".to_string())?;
-    let pass = text.split_once('\n').map(|(_, p)| p).unwrap_or("").to_string();
-    if pass.is_empty() { return Err("密码为空".into()); }
-    Ok(pass)
+/// 凭据除了密码还记着它属于哪个服务来源和哪个账号：改了地址或账号，旧密码就不再对得上，
+/// 不会被自动发给新的服务
+#[derive(Serialize, Deserialize)]
+struct Vault { origin: String, account: String, password: String }
+/// 服务来源：协议 + 主机 + 端口（默认端口归一）。凭据以它和账号为绑定键
+fn origin_of(url: &str) -> String {
+    let u = url.trim();
+    let Some((scheme, rest)) = u.split_once("://") else { return String::new() };
+    let scheme = scheme.to_ascii_lowercase();
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = auth.rsplit('@').next().unwrap_or("").to_ascii_lowercase();
+    if host.is_empty() { return String::new(); }
+    let host = if scheme == "https" { host.strip_suffix(":443").unwrap_or(&host) } else { &host };
+    format!("{scheme}://{host}")
+}
+fn vault_write(id: &str, v: &Vault) -> Result<(), String> { vault_write_at(&vault(id), v) }
+fn vault_read(id: &str) -> Option<Vault> { vault_read_at(&vault(id)) }
+fn vault_write_at(path: &std::path::Path, v: &Vault) -> Result<(), String> {
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    let plain = serde_json::to_vec(v).map_err(|e| e.to_string())?;
+    std::fs::write(path, protect(&plain, true)?).map_err(|e| e.to_string())
+}
+fn vault_read_at(path: &std::path::Path) -> Option<Vault> {
+    let b = std::fs::read(path).ok()?;
+    let clear = protect(&b, false).ok()?;
+    let text = String::from_utf8(clear).ok()?;
+    if let Ok(v) = serde_json::from_str::<Vault>(&text) { return Some(v); }
+    // 旧格式只有「账号\n密码」两行，没有来源信息：沿用，下一步会按当前来源补记
+    let (account, password) = text.split_once('\n')?;
+    Some(Vault { origin: String::new(), account: account.to_string(), password: password.to_string() })
+}
+/// 这个来源当前能用的密码。服务来源或账号变了、对不上时返回 None，要求用户重新输入
+fn credential_for(s: &Source) -> Option<String> { credential_for_at(&vault(&s.id), s) }
+fn credential_for_at(path: &std::path::Path, s: &Source) -> Option<String> {
+    let mut v = vault_read_at(path)?;
+    let origin = origin_of(&s.url);
+    if v.origin.is_empty() {
+        // 旧版凭据没记来源：按当前配置补记一次，此后改地址就不再复用它
+        v.origin = origin.clone();
+        let _ = vault_write_at(path, &v);
+    }
+    if v.origin != origin || v.account != s.account { return None; }
+    (!v.password.is_empty()).then_some(v.password)
 }
 
 /// 拉取一个来源的全部事件；第二个返回值表示这次是不是完整历史刷新（要在缓存落盘成功后才记账）
 fn fetch_source(s: &Source, gen: u64) -> Result<(Vec<Event>, bool), String> {
-    // 账户以来源配置为准：用户在设置里改了账户，同步立刻用新账户
+    // 账户与密码都以来源配置为准；地址或账号改过之后旧密码对不上，就不会再发给新服务
     let account = s.account.clone();
-    let pass = credential(&s.id).unwrap_or_default();
+    let pass = credential_for(s).unwrap_or_default();
     if s.kind == "caldav" {
         if pass.is_empty() { return Err("还没有保存密码".into()); }
         let full = full_refresh(&s.id);
@@ -422,7 +467,25 @@ fn fetch_ics(s: &Source, account: &str, pass: &str) -> Result<Vec<Event>, String
         if let Some(mirror) = github_mirror(original) { r = url(&mirror, "GET", "", "0", "", ""); }
     }
     let r = r?;
+    validate_ics(&r.body)?;
     parse_events(&unfold(&r.body), &s.name)
+}
+/// 校验订阅响应看起来真的是一份完整的 iCalendar：HTML 登录页、截断或格式无效的内容
+/// 都会返回错误，从而保留上次的有效缓存，而不是用空结果覆盖掉
+fn validate_ics(body: &str) -> Result<(), String> {
+    let head = body.trim_start_matches('\u{feff}').trim_start();
+    // 合法 iCalendar 一定以 BEGIN:VCALENDAR 开头；以 '<' 开头就是网页（登录页）或 XML 错误页
+    if head.starts_with('<') {
+        return Err("订阅返回的是网页（可能需要登录），已保留上次的日程".into());
+    }
+    let text = unfold(body.trim_start_matches('\u{feff}'));
+    if !text.lines().any(|l| l.trim().eq_ignore_ascii_case("BEGIN:VCALENDAR")) {
+        return Err("订阅内容不是 iCalendar，已保留上次的日程".into());
+    }
+    if !text.lines().any(|l| l.trim().eq_ignore_ascii_case("END:VCALENDAR")) {
+        return Err("订阅内容不完整（缺少 END:VCALENDAR），已保留上次的日程".into());
+    }
+    Ok(())
 }
 /// 公开 raw.githubusercontent.com 地址的镜像；带查询参数的地址可能含访问令牌，不镜像
 fn github_mirror(address: &str) -> Option<String> {
@@ -843,7 +906,15 @@ fn expand_rule(base: &Event, rule: &str, ex: &[i64], window: Option<(i64, i64)>,
             "FREQ" => freq = v,
             "INTERVAL" => interval = v.parse().unwrap_or(1).max(1),
             "COUNT" => count = v.parse().ok(),
-            "UNTIL" => { until = utc(v.trim_end_matches('Z')).unwrap_or(i64::MAX); }
+            "UNTIL" => {
+                // UNTIL 的值类型跟 DTSTART 一致：全天事件是纯日期（含截止当天），定时事件是 UTC 时刻。
+                // 解析不了的截止日期不能当成“无限重复”，否则会把规则展开到窗口上限
+                until = if base.all_day {
+                    date_utc(v.trim()).map(|d| d + 86400 - 1).unwrap_or(i64::MIN)
+                } else {
+                    utc(v.trim_end_matches('Z')).unwrap_or(i64::MIN)
+                };
+            }
             "BYDAY" => byday = v.split(',').filter_map(wday_code).collect(),
             _ => {}
         }
@@ -950,12 +1021,19 @@ fn field(block: &str, name: &str) -> Option<String> {
     None
 }
 fn unescape(s: &str) -> String { s.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\") }
+/// 某个日期时间字段是否显式带了 VALUE=DATE（按参数逐个精确比较，
+/// 不能用 contains("VALUE=DATE")：那样会把 VALUE=DATE-TIME 也当成全天）
+fn has_date_value(block: &str, name: &str) -> bool {
+    block.lines().find(|l| l.starts_with(name) && l[name.len()..].starts_with(';'))
+        .and_then(|l| l.split_once(':').map(|(p, _)| p))
+        .is_some_and(|params| params.split(';').skip(1).any(|x| x.eq_ignore_ascii_case("VALUE=DATE")))
+}
 fn parse_event(block: &str, calendar: &str, calendar_id: &str) -> Option<Event> {
     let status = field(block, "STATUS").unwrap_or_default();
     if status.eq_ignore_ascii_case("CANCELLED") { return None; }
     let ds = field(block, "DTSTART")?;
     let de = field(block, "DTEND");
-    let all_day = block.lines().find(|l| l.starts_with("DTSTART;")).is_some_and(|l| l.contains("VALUE=DATE"));
+    let all_day = has_date_value(block, "DTSTART");
     let (start, tz, zone) = parse_time(&block, "DTSTART", &ds, all_day)?;
     // 显式给出 DTEND 却解析不了（例如时区未知）就整条跳过，不能悄悄换成默认时长
     let end = match de.as_deref() {
@@ -1165,6 +1243,97 @@ fn protect(input: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn src(id: &str, kind: &str, url: &str, account: &str) -> Source {
+        Source { id: id.into(), kind: kind.into(), name: "测试".into(), url: url.into(), account: account.into(), enabled: true }
+    }
+    fn tmp_vault(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("deskglaze-vault-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("cred.bin")
+    }
+    #[test]
+    fn credential_is_bound_to_origin_and_account() {
+        // 改了主机（甚至只是端口/协议）或账号，旧密码就不能再用，必须让用户重新输入
+        let p = tmp_vault("origin");
+        let a = src("s", "ics", "https://calendar.example.com/a.ics", "alice");
+        vault_write_at(&p, &Vault { origin: origin_of(&a.url), account: a.account.clone(), password: "secret".into() }).unwrap();
+        assert_eq!(credential_for_at(&p, &a).as_deref(), Some("secret"));
+        let moved_host = src("s", "ics", "https://evil.example.net/a.ics", "alice");
+        assert_eq!(credential_for_at(&p, &moved_host), None, "换主机后不能复用旧密码");
+        let moved_scheme = src("s", "ics", "http://calendar.example.com/a.ics", "alice");
+        assert_eq!(credential_for_at(&p, &moved_scheme), None, "换协议后不能复用旧密码");
+        let moved_account = src("s", "ics", "https://calendar.example.com/a.ics", "bob");
+        assert_eq!(credential_for_at(&p, &moved_account), None, "换账号后不能复用旧密码");
+        // 同一来源、同一账号仍然可用
+        assert_eq!(credential_for_at(&p, &a).as_deref(), Some("secret"));
+        // CalDAV 同样按来源+账号绑定
+        let c = src("c", "caldav", "https://caldav.icloud.com/", "alice");
+        vault_write_at(&p, &Vault { origin: origin_of(&c.url), account: c.account.clone(), password: "app-pass".into() }).unwrap();
+        assert_eq!(credential_for_at(&p, &c).as_deref(), Some("app-pass"));
+        let c2 = src("c", "caldav", "https://caldav.other.com/", "alice");
+        assert_eq!(credential_for_at(&p, &c2), None);
+    }
+    #[test]
+    fn all_day_until_is_inclusive_and_parsed_by_date() {
+        // 全天重复：UNTIL 是纯日期，应包含截止当天，且不能被当成无限重复
+        let ics = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261201\r\nRRULE:FREQ=DAILY;UNTIL=20261203\r\nSUMMARY:值班\r\nEND:VEVENT";
+        let e = parse_events(ics, "工作").unwrap();
+        assert_eq!(e.len(), 3, "12/1、12/2、12/3 共 3 次");
+        let days: Vec<(i64, u32, u32)> = e.iter().map(|x| civil(x.start.div_euclid(86400))).collect();
+        assert_eq!(days, vec![(2026, 12, 1), (2026, 12, 2), (2026, 12, 3)]);
+        // 解析不了的 UNTIL 不能当成无限重复展开
+        let bad = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261201\r\nRRULE:FREQ=DAILY;UNTIL=nonsense\r\nSUMMARY:坏\r\nEND:VEVENT";
+        let b = parse_events(bad, "工作").unwrap();
+        assert!(b.len() < 10, "非法 UNTIL 不应展开到窗口上限，实际 {}", b.len());
+    }
+    #[test]
+    fn explicit_value_date_time_is_not_an_all_day_event() {
+        // VALUE=DATE-TIME 是定时事件，不能被 contains("VALUE=DATE") 误判为全天
+        let ics = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE-TIME:20261229T093000Z\r\nDTEND;VALUE=DATE-TIME:20261229T103000Z\r\nSUMMARY:会议\r\nEND:VEVENT";
+        let e = parse_events(ics, "工作").unwrap();
+        assert_eq!(e.len(), 1);
+        assert!(!e[0].all_day);
+        assert_eq!(e[0].start, utc("20261229T093000").unwrap());
+        assert_eq!(e[0].end, utc("20261229T103000").unwrap());
+        assert_eq!(e[0].end - e[0].start, 3600);
+        // 真正的全天事件仍然是全天
+        let all = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261229\r\nSUMMARY:休息\r\nEND:VEVENT";
+        let a = parse_events(all, "工作").unwrap();
+        assert!(a[0].all_day);
+    }
+    #[test]
+    fn renamed_source_keeps_cache_and_updates_labels() {
+        // 只改名（地址、账号都没变）不能把缓存删掉；只把事件标签从旧名换成新名
+        let ics = "BEGIN:VEVENT\r\nDTSTART:20261229T093000Z\r\nDTEND:20261229T103000Z\r\nSUMMARY:会议\r\nEND:VEVENT";
+        let mut list = parse_events(ics, "旧名字").unwrap();
+        assert_eq!(list[0].calendar, "旧名字");
+        assert!(rename_labels(&mut list, "旧名字", "新名字"));
+        assert_eq!(list.len(), 1, "改名不能丢掉事件");
+        assert_eq!(list[0].calendar, "新名字");
+        assert_eq!(list[0].calendar_id, "新名字");
+        // 再改一次（没有旧名字可换）不应改动任何事件
+        assert!(!rename_labels(&mut list, "旧名字", "另一个名字"));
+    }
+    #[test]
+    fn ics_login_page_is_rejected_and_keeps_cache() {
+        // HTML 登录页 / 截断 / 非 iCalendar 内容都必须报错，不能当成功并返回空列表覆盖缓存
+        let html = "<!DOCTYPE html><html><body>请登录</body></html>";
+        assert!(validate_ics(html).is_err());
+        let html2 = "  <html><head><title>登录</title></head></html>";
+        assert!(validate_ics(html2).is_err());
+        let truncated = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:半截\r\n";
+        assert!(validate_ics(truncated).is_err());
+        let bogus = "not a calendar";
+        assert!(validate_ics(bogus).is_err());
+        // 合法但确实没有日程的订阅应当通过
+        assert!(validate_ics("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n").is_ok());
+        // 带有合法事件的最常见形态
+        let ok = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nDTSTART:20261229T093000Z\r\nSUMMARY:会议\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        assert!(validate_ics(ok).is_ok());
+        // BOM 开头的合法 ICS 也能通过
+        assert!(validate_ics(&format!("\u{feff}{ok}")).is_ok());
+    }
     #[test]
     fn folded_lines_do_not_drop_event() {
         // iCloud 的 URL/DESCRIPTION 折行展开后会产生以空格开头、无冒号的续行。
