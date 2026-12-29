@@ -258,6 +258,13 @@ impl Layer {
     }
     /// 窗口的高度；贴着桌面的不会盖在顶栏上
     fn high(&self, s: f32, tall: i32) -> i32 { ((self.size.1 * s).ceil() as i32).max(if self.deep { 0 } else { tall }) }
+    fn over_guide(&self, guide: Option<RECT>, p: &Spot) -> bool {
+        let Some(r) = guide.filter(|_| !self.deep) else { return false };
+        let (left, top) = p.pos(self.at);
+        let right = left.saturating_add((self.size.0 * p.scale).ceil() as i32);
+        let bottom = top.saturating_add((self.size.1 * p.scale).ceil() as i32);
+        overlaps(r, RECT { left, top, right, bottom })
+    }
     fn cost(&self) -> f32 { cost(self.size, self.draw.is_empty() && self.glass.is_none()) }
     /// 命中缓存和重新绘制的首帧，都要接回光标并避让已打开的弹层。
     fn on_shown(&self, was_shown: bool, top: &mut Vec<Obstruction>) {
@@ -408,6 +415,12 @@ impl App {
         l.surf.show(false);
         l.dirty = true;
     }
+    /// 向导借用普通层设置窗，不能拿它当置顶前驱。只让挡住前台向导的插件暂时隐藏。
+    fn guide_area(&self) -> Option<RECT> {
+        let p = [&self.prefs, &self.pop].into_iter().flatten()
+            .find(|p| p.guide.as_ref().is_some_and(|g| !g.paused) && !p.min && p.surf.shown.get())?;
+        (unsafe { GetForegroundWindow() } == p.surf.hwnd).then(|| p.surf.bounds())
+    }
     /// 顶栏上的小窗至少要多高（物理像素），0 是不限
     pub fn slot_tall(&self) -> i32 { self.slot_height(&self.id, !self.away(), self.scale) }
     fn slot_height(&self, id: &str, home: bool, scale: f32) -> i32 {
@@ -434,10 +447,11 @@ impl App {
         let old = effects(&self.layers);
         self.layer_clean();
         self.sync_layer_effects(old);
+        let guide = self.guide_area();
         let mut v = std::mem::take(&mut self.layers);
         for l in &mut v {
             // 那块屏拔掉了、被全屏占着：先藏起来，回来了再画
-            let Some(p) = self.layer_spot(&l.screen).filter(|p| !p.full) else {
+            let Some(p) = self.layer_spot(&l.screen).filter(|p| !p.full && !l.over_guide(guide, p)) else {
                 self.hide_layer(l);
                 l.dirty = true;
                 if rested(&mut l.hid, l.surf.shown.get(), Instant::now()) { l.rest(); }
@@ -593,6 +607,7 @@ impl App {
         if self.away() { return self.home(|a| a.layer_put()); }
         let old_effects = effects(&self.layers);
         self.layer_clean();
+        let guide = self.guide_area();
         let mut layers = std::mem::take(&mut self.layers);
         // 按最大的那块屏算，挪到小屏上不会因此放不下
         let most = self.spots().map(|(_, p)| { let (w, h) = p.size(); w * h }).fold(0.0, f32::max);
@@ -668,7 +683,11 @@ impl App {
             // 正被拖着走：Windows 10 上先去掉玻璃再动，松手恢复
             if l.down && l.at != at && l.surf.lift(true) { l.dirty = true; }
             // 只是挪动就不重画
-            if !l.dirty && l.at != at { let (x, y) = to.pos(l.at); l.surf.shift(x, y); }
+            if !l.dirty && l.at != at {
+                if l.over_guide(guide, &to) { self.hide_layer(l); continue; }
+                let (x, y) = to.pos(l.at);
+                l.surf.shift(x, y);
+            }
         }
         self.layers = layers;
         self.sync_layer_effects(old_effects);
@@ -692,10 +711,11 @@ impl App {
         self.layer_due = false;
         if !self.layers.iter().any(|l| l.dirty) { return; }
         let t0 = Instant::now();
+        let guide = self.guide_area();
         let mut v = std::mem::take(&mut self.layers);
         let mut newly_shown_top = Vec::new();
         for l in v.iter_mut().filter(|l| l.dirty) {
-            let Some(p) = self.layer_spot(&l.screen).filter(|p| !p.full) else { self.hide_layer(l); continue };
+            let Some(p) = self.layer_spot(&l.screen).filter(|p| !p.full && !l.over_guide(guide, p)) else { self.hide_layer(l); continue };
             if t0.elapsed().as_micros() > 3000 { self.layer_due = true; break; }
             let (s, q, mon, tall) = (p.scale, p.rect, p.mon, self.layer_tall(&p));
             if l.size.0 < 1.0 || l.size.1 < 1.0 || l.draw.is_empty() && l.glass.is_none() { self.hide_layer(l); l.dirty = false; continue; }
@@ -1000,26 +1020,28 @@ pub(crate) fn desktop_shell() -> Option<(HWND, u32)> {
     let pid = crate::taskbar::pid_of(shell);
     (pid != 0).then_some((shell, pid))
 }
-/// 其他进程也能创建同名窗口，只信任系统桌面壳进程的宿主。
+/// 只信任桌面壳进程。FWF_NOICONS 可以隐藏图标视图，只查子窗是否存在，显隐看宿主。
 pub(crate) fn hosts_desktop(h: HWND, shell_pid: u32) -> bool {
     crate::taskbar::pid_of(h) == shell_pid
         && unsafe { FindWindowExW(Some(h), None, windows::core::w!("SHELLDLL_DefView"), None) }.is_ok_and(|c| !c.0.is_null())
 }
-/// 桌面图标通常在 Progman 下，也可能由同一进程的顶层 WorkerW 承载。
-pub(crate) fn desktop_shell_front() -> Option<(HWND, RECT)> {
-    let (shell, shell_pid) = desktop_shell()?;
-    let host = |h| unsafe {
+pub(crate) fn desktop_host(h: HWND, shell_pid: u32) -> Option<(HWND, RECT)> {
+    unsafe {
         if !hosts_desktop(h, shell_pid) || !IsWindowVisible(h).as_bool() || crate::tasks::cloaked(h) != 0 { return None; }
         let mut r = RECT::default();
         GetWindowRect(h, &mut r).ok()?;
         (r.right > r.left && r.bottom > r.top).then_some((h, r))
-    };
-    if let Some(desk) = host(shell) { return Some(desk); }
+    }
+}
+/// 桌面图标通常在 Progman 下，也可能由同一进程的顶层 WorkerW 承载。
+pub(crate) fn desktop_shell_front() -> Option<(HWND, RECT)> {
+    let (shell, shell_pid) = desktop_shell()?;
+    if let Some(desk) = desktop_host(shell, shell_pid) { return Some(desk); }
     let mut after = None;
     for _ in 0..64 {
         let h = unsafe { FindWindowExW(None, after, windows::core::w!("WorkerW"), None) }.ok()?;
         if h.0.is_null() || Some(h) == after { break; }
-        if let Some(desk) = host(h) { return Some(desk); }
+        if let Some(desk) = desktop_host(h, shell_pid) { return Some(desk); }
         after = Some(h);
     }
     None
@@ -1415,6 +1437,20 @@ mod tests {
             grab: (0.0, 0.0), from: (0.0, 0.0), said: vec![], drag: false, off: (0.0, 0.0), place: None, pick: None, hid: None,
         }
     }
+    #[test]
+    fn only_top_layers_overlapping_the_guide_step_aside() {
+        let _lock = crate::fx::z_test_lock();
+        let mut l = test_layer();
+        let side = Spot { at: Some(0), mon: 2, rect: RECT { left: -1920, top: 200, right: 0, bottom: 1280 }, scale: 1.5, hz: 120, full: false };
+        let guide = Some(RECT { left: -1470, top: 250, right: -400, bottom: 950 });
+        assert!(!l.over_guide(guide, &side));
+        l.at.0 = 1.0;
+        assert!(l.over_guide(guide, &side));
+        assert!(!l.over_guide(None, &side));
+        l.deep = true;
+        assert!(!l.over_guide(guide, &side));
+    }
+
     #[test]
     fn secondary_press_ends_once_in_its_own_coordinates() {
         let _lock = crate::fx::z_test_lock();

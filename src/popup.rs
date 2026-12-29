@@ -56,6 +56,8 @@ pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32,
 
 #[derive(Clone, Debug)]
 pub enum Act {
+    Guide(crate::settings::onboarding::Action),
+    ResetOption(&'static str),
     DockWake(String, isize, u32),
     None, InputFocus, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
@@ -365,6 +367,8 @@ pub struct Popup {
     pub find: String,
     pub found: Vec<crate::settings::Found>,
     pub finding: bool,
+    pub guide: Option<Box<crate::settings::onboarding::Guide>>,
+    pub new_features: bool,
     pub base: R,
     /// 从设置窗口里打开的：关闭时焦点还给它（App::fg 只记别的应用的窗口）
     from: isize,
@@ -407,7 +411,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, refocus: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, prefs_pressed: false, refocus: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     /// 内容换成了 id 这一页：view 里接下来画的整块淡入。返回进度，小于 1 时画完要 unlayer
     pub fn turn(&self, g: &Gfx, id: &str, view: R) -> f32 {
@@ -2525,6 +2529,10 @@ impl App {
         let has_input = self.panel_input().is_some();
         let Some(p) = &mut self.pop else { return };
         let key = VIRTUAL_KEY(k);
+        if let Some(guide) = p.guide.as_deref().filter(|g| !g.paused) {
+            if let Some(action) = guide.key(key) { self.setting(Act::Guide(action)); }
+            return;
+        }
         let multiline = matches!(p.kind, Kind::Settings) && p.focus.as_deref() == Some(crate::feedback::FOCUS);
         let editing = match p.kind {
             Kind::Settings => p.focus.is_some(),
@@ -2795,6 +2803,7 @@ impl App {
         // 留在面板内的操作
         match &a {
             Act::Vol | Act::Bright | Act::CtlSlide(_) | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_) | Act::None => return,
+            Act::Guide(_) | Act::ResetOption(_) => return self.setting(a),
             Act::Bug(k) => { crate::feedback::act(*k, &self.cfg); return self.draw_pop(); }
             Act::Update(k) => return self.update_do(*k, true),
             // 自己的更新横幅，不在系统的通知列表里

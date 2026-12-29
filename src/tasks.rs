@@ -328,7 +328,14 @@ pub fn key_for(exe: &str, aumid: &str) -> String {
     if aumid.contains('!') { return aumid.to_lowercase(); }
     let e = steady(exe).to_lowercase();
     // 浏览器安装的网页应用各自独立成组
-    if aumid.contains("_crx_") || aumid.contains("-pwa") { return format!("{e}|{}", aumid.to_lowercase()); }
+    if aumid.contains("_crx_") || aumid.contains("-pwa") {
+        // Chrome 的网页快捷方式用同目录的代理启动。只对齐归组键，保留快捷方式和启动参数。
+        let id = aumid.to_lowercase();
+        if let Some(dir) = e.strip_suffix("chrome_proxy.exe").filter(|s| s.is_empty() || s.ends_with(['\\', '/'])) {
+            return format!("{dir}chrome.exe|{id}");
+        }
+        return format!("{e}|{id}");
+    }
     e
 }
 
@@ -2546,6 +2553,20 @@ mod prog_tests {
     fn live_hosted_windows() {
         unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
         for w in Tasks::new().list().iter().filter(|w| host(&w.exe).is_some()) { println!("{} | {} | {:?}", w.title, w.key, w.open); }
+    }
+
+    #[test]
+    fn chrome_pwa_proxy_matches_only_its_own_window() {
+        let proxy = r"C:\Chrome\Application\Chrome_Proxy.exe";
+        let chrome = r"C:\Chrome\Application\chrome.exe";
+        let id = "Chrome._crx_mail";
+        let key = key_for(proxy, id);
+        assert_eq!(key, key_for(chrome, id));
+        assert_ne!(key, key_for(chrome, "Chrome._crx_chat"));
+        assert_ne!(key, key_for(chrome, "Chrome"));
+        assert_ne!(key, key_for(r"D:\Chrome\Application\chrome.exe", id));
+        assert_eq!(key_for(proxy, ""), proxy.to_lowercase());
+        assert_eq!(key_for("other_chrome_proxy.exe", id), "other_chrome_proxy.exe|chrome._crx_mail");
     }
 
     #[test]

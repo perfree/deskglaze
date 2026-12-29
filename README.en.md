@@ -31,8 +31,10 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 ## Getting started
 
 1. On **Windows 11 or Windows 10 22H2**, download DeskGlaze from [GitHub Releases](https://github.com/perfree/deskglaze/releases/latest) or the [CNB mirror](https://cnb.cool/deskglaze/deskglaze/-/releases). We recommend the `setup.exe` installer, which covers both x64 and ARM. Once it is installed, skip to step 3. For a portable copy, choose `x64.zip` for most PCs or `arm64.zip` for Windows on ARM.
-2. For the portable copy, **extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable. By default, DeskGlaze hides the Windows taskbar and shows the top bar and Dock.
-3. Windows may ask to install the admin helper on first launch. This lets DeskGlaze control elevated windows. You can decline and enable it later under **Settings → System → General**.
+2. For the portable copy, **extract the entire archive** and keep `恢复系统任务栏.cmd` next to `deskglaze.exe`. Double-click the executable.
+3. On first launch, the Dock appears above the Windows taskbar. Quick start lets you preview layouts and styles, explore the desktop and review your choices before applying them. Admin Helper and notification access are optional. Skipping or closing discards pending choices. Language changes and edits made in full Settings take effect immediately.
+
+Reopen Quick start or What's new in **DeskGlaze Settings → About**. Use the left and right arrow keys to move between steps or press `Esc` to skip. Select **Resume** after visiting Settings or the plugin store. In Settings, a curved arrow beside a changed option restores its default value.
 
 | Task | How |
 | --- | --- |
@@ -51,6 +53,9 @@ Scroll down to **My setups** under **Appearance → Themes** to save up to three
 | Dock | Drag in apps, folders or web shortcuts to pin them. Hold one icon over another to make a group. Hover for window previews and playback controls for apps that support Windows media controls |
 | Dock → Behavior | Adjust magnification, use the wheel to switch between an app’s windows, or hide the Dock when a window covers it, is maximized or goes full screen |
 | Top bar → Items | Drag Start, task icons, the tray, the clock and plugins to the left, center or right, or hide them |
+| Top bar → Actions | Set **Double-click** to **Task Manager** to open it from an empty part of the DeskGlaze bar, at the top or bottom of the screen |
+| Plugins → Dynamic island | Turn off **Show timer and stopwatch** to hide the shortcuts. Active timers keep running, and you can still start timers from the right-click menu |
+| System → General | Enable double-clicking empty desktop space to show or hide icons. Turning this off or quitting restores the original state. The watchdog restores it after a crash |
 | App panel | Choose Grid, List, Full screen, Start menu, Columns, Compact list or Spotlight. Search by name, pinyin or initials. Group apps, files and folders together |
 | Window switcher | Enable the experimental `Alt+Tab` preview cards and adjust their size, rows and columns. It’s off by default. You can keep the Windows switcher for full-screen apps |
 | Appearance → Material & edges | Adjust glass, opacity, shadow direction and distance. **Real liquid glass** is off by default. Live refraction needs Windows 11, a supported GPU and transparency effects. Windows 10 uses regular blur |

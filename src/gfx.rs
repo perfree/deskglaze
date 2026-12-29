@@ -2353,6 +2353,13 @@ mod tests {
             let make = || CreateWindowExW(WS_EX_NOACTIVATE, w!("Static"), None, WS_POPUP,
                 -27000, -27000, 16, 16, None, None, None, None).unwrap();
             let (desk, app, hidden) = (make(), make(), make());
+            // 只在离屏测试窗里模拟图标视图，不能改变真实桌面的图标开关。
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let class = w!("SHELLDLL_DefView");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: class, ..Default::default() });
+            let view = CreateWindowExW(Default::default(), class, None, WS_CHILD | WS_VISIBLE,
+                0, 0, 16, 16, Some(desk), None, Some(hi), None).unwrap();
             let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
             let put = |h, z| SetWindowPos(h, Some(z), 0, 0, 0, 0, f | SWP_SHOWWINDOW).unwrap();
             let component = || {
@@ -2365,7 +2372,10 @@ mod tests {
                 s
             };
             let (a, b) = (component(), component());
-            let follow = |s: &Surface| s.follow_desktop(desk, |p| p == app);
+            let follow = |s: &Surface| {
+                let (host, _) = crate::layer::desktop_host(desk, std::process::id()).unwrap();
+                s.follow_desktop(host, |p| p == app)
+            };
             let verify = |behind_app| {
                 for s in [&a, &b] { assert!(follow(s)); }
                 let ranks = crate::layer::win_z_ranks();
@@ -2382,6 +2392,11 @@ mod tests {
             SetWindowPos(hidden, Some(HWND_TOP), 0, 0, 0, 0, f).unwrap();
             put(desk, hidden);
             verify(false);
+            assert!(IsWindowVisible(view).as_bool());
+            let _ = ShowWindow(view, SW_HIDE);
+            assert!(!IsWindowVisible(view).as_bool());
+            assert!(crate::layer::desktop_host(desk, 0).is_none());
+            assert!(!follow(&a) && !follow(&b));
             // 普通窗落在组件与壁纸之间，再切回显示桌面。
             put(app, hidden);
             put(desk, app);

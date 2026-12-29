@@ -1699,33 +1699,35 @@ impl App {
                             g.text(&day_near(&n, k - today).to_string(), R::new(q.x, q.y + 20.0, dw, 27.0), 12.5, on, Al::C, if on { rgba(0, 0.9) } else { white });
                         }
                         // 快捷开关
-                        let fit = iw > 440.0;
-                        let w = 43.0;
+                        let w = if self.cfg.isle_timers { 43.0 } else { iw / 6.0 };
                         for (k, (ic, t, on)) in [(0xE7ED, t!("island.quick.dnd"), dnd), (if muted { 0xE74F } else { 0xE767 }, t!("island.mute"), muted), (0xE708, t!("island.quick.dark"), dark), (0xE7C5, t!("island.quick.shot"), false), (0xE72E, t!("island.quick.lock"), false), (0xE9D9, t!("island.quick.monitor"), false)].into_iter().enumerate() {
-                            let q = R::new(x + k as f32 * w, y0 + 60.0, 38.0, 38.0);
+                            let offset = if self.cfg.isle_timers { 0.0 } else { (w - 38.0) / 2.0 };
+                            let q = R::new(x + k as f32 * w + offset, y0 + 60.0, 38.0, 38.0);
                             g.fill(q, 19.0, if on { vol } else { rgba(0xFFFFFF, if over(q) { 0.24 } else { 0.12 }) });
                             g.glyph(ic, q, 15.5, if on { rgba(0, 0.88) } else { white });
                             g.text(t, R::new(q.x - 8.0, q.y + 39.0, 54.0, 16.0), 10.5, false, Al::C, dim);
                             hits.push((q, Do::Quick(k as u8)));
                         }
-                        // 倒计时
-                        let v = if fit { vec![(t!("island.min5"), Do::Timer(300)), (t!("island.min10"), Do::Timer(600)), (t!("island.min25"), Do::Timer(1500)), (t!("island.min45"), Do::Timer(2700)), (t!("island.quick.watch"), Do::Watch)] } else { vec![(t!("island.min5"), Do::Timer(300)), (t!("island.min25"), Do::Timer(1500)), (t!("island.quick.watch"), Do::Watch)] };
-                        let left = x + 6.0 * w + 8.0;
-                        let bw = (r.x + r.w - 18.0 - left - (v.len() - 1) as f32 * 5.0) / v.len() as f32;
-                        let mins = if st.mins == 0 { 15 } else { st.mins };
-                        let mid = left + (r.x + r.w - 18.0 - left) / 2.0;
-                        for (dx, ic, d) in [(-70.0, 0xE738, Do::Mins(false)), (48.0, 0xE710, Do::Mins(true))] {
-                            let q = R::new(mid + dx, y0 + 97.0, 22.0, 22.0);
-                            if over(q) { g.fill(q, 11.0, faint); }
-                            g.glyph(ic, q, 9.0, dim);
-                            hits.push((q, d));
+                        if self.cfg.isle_timers {
+                            let fit = iw > 440.0;
+                            let v = if fit { vec![(t!("island.min5"), Do::Timer(300)), (t!("island.min10"), Do::Timer(600)), (t!("island.min25"), Do::Timer(1500)), (t!("island.min45"), Do::Timer(2700)), (t!("island.quick.watch"), Do::Watch)] } else { vec![(t!("island.min5"), Do::Timer(300)), (t!("island.min25"), Do::Timer(1500)), (t!("island.quick.watch"), Do::Watch)] };
+                            let left = x + 6.0 * w + 8.0;
+                            let bw = (r.x + r.w - 18.0 - left - (v.len() - 1) as f32 * 5.0) / v.len() as f32;
+                            let mins = if st.mins == 0 { 15 } else { st.mins };
+                            let mid = left + (r.x + r.w - 18.0 - left) / 2.0;
+                            for (dx, ic, d) in [(-70.0, 0xE738, Do::Mins(false)), (48.0, 0xE710, Do::Mins(true))] {
+                                let q = R::new(mid + dx, y0 + 97.0, 22.0, 22.0);
+                                if over(q) { g.fill(q, 11.0, faint); }
+                                g.glyph(ic, q, 9.0, dim);
+                                hits.push((q, d));
+                            }
+                            let q = R::new(mid - 46.0, y0 + 98.0, 92.0, 20.0);
+                            if over(q) { g.fill(q, 10.0, faint); }
+                            g.text(&t!("island.timer.own", mins), q, 11.0, true, Al::C, or);
+                            hits.push((q, Do::Timer(mins * 60)));
+                            let last = v.len() - 1;
+                            for (k, (t, d)) in v.into_iter().enumerate() { btn(g, &mut hits, R::new(left + k as f32 * (bw + 5.0), y0 + 64.0, bw, 30.0), t, if k == last { white } else { or }, d); }
                         }
-                        let q = R::new(mid - 46.0, y0 + 98.0, 92.0, 20.0);
-                        if over(q) { g.fill(q, 10.0, faint); }
-                        g.text(&t!("island.timer.own", mins), q, 11.0, true, Al::C, or);
-                        hits.push((q, Do::Timer(mins * 60)));
-                        let last = v.len() - 1;
-                        for (k, (t, d)) in v.into_iter().enumerate() { btn(g, &mut hits, R::new(left + k as f32 * (bw + 5.0), y0 + 64.0, bw, 30.0), t, if k == last { white } else { or }, d); }
                     }
                 }
                 // 展开时的提示：在最下面一行，点了和收起时的提示一样
@@ -2156,6 +2158,16 @@ pub fn audit(a: &mut App) -> Vec<String> {
     open(a, A::Tools);
     paint(a);
     let spot = |a: &App| a.island.as_ref().unwrap().hits.iter().find(|h| h.1 == Do::Page(A::Shelf)).map(|h| h.0.y);
+    let timers = |a: &App| a.island.as_ref().unwrap().hits.iter().any(|h| matches!(h.1, Do::Timer(_) | Do::Mins(_) | Do::Watch));
+    let saved = a.cfg.isle_timers;
+    a.cfg.isle_timers = false;
+    paint(a);
+    ck("隐藏计时按钮保留六个快捷开关", !timers(a) && a.island.as_ref().unwrap().hits.iter().filter(|h| matches!(h.1, Do::Quick(_))).count() == 6);
+    a.cfg.isle_timers = true;
+    paint(a);
+    ck("恢复计时按钮", timers(a));
+    a.cfg.isle_timers = saved;
+    paint(a);
     let y = spot(a);
     a.island_flash(msg("一"));
     paint(a);

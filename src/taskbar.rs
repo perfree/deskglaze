@@ -346,12 +346,15 @@ pub fn watchdog(pid: u32, recovered: bool) {
     crate::fx::rescue();
     // 主进程没来得及还的系统横幅
     crate::notify::quit();
-    // Explorer 可能正在重启，多试几次
+    // 两种恢复彼此独立，保留系统任务栏的用户也可能隐藏了桌面图标。
+    let com = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) }.is_ok();
     for _ in 0..40 {
-        if !state_file().exists() { break; }
-        restore(false);
+        if state_file().exists() { restore(false); }
+        let icons = crate::desk::restore_visibility(Some(pid));
+        if icons && !state_file().exists() { break; }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+    if com { unsafe { windows::Win32::System::Com::CoUninitialize(); } }
     if revive {
         let r = std::env::current_exe().and_then(|e| std::process::Command::new(e).arg(AGAIN).spawn());
         if let Err(e) = r { crate::config::log(&format!("重新启动失败: {e}")); }
@@ -360,6 +363,15 @@ pub fn watchdog(pid: u32, recovered: bool) {
 
 /// 守护进程的编号，更新后重启时要等它退出
 pub static GUARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn guard_alive() -> bool {
+    let pid = GUARD.load(std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        let _ = CloseHandle(h);
+        alive
+    }
+}
 pub fn spawn_watchdog() -> bool {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if DONE.load(std::sync::atomic::Ordering::Relaxed) { return true; }

@@ -111,6 +111,7 @@ pub fn rest() {
     if let Some(t) = &*TX.lock().unwrap() { if t.send(Cmd::Rest).is_ok() { wake(); } }
 }
 pub fn stop() {
+    desktop_clicks(false);
     arm(false);
     shield_down(0, false);
     if let Some(t) = TX.lock().unwrap().take() { let _ = t.send(Cmd::Quit); wake(); }
@@ -839,6 +840,10 @@ static MOVED: AtomicU32 = AtomicU32::new(0);
 /// 兜底监听标题栏右上角左键按下：部分自绘标题栏框架（如 GPUI）会吞掉 WM_NCLBUTTONDOWN 而不调 SetCapture，
 /// 收不到 EVENT_SYSTEM_CAPTURESTART。回调内不做锁、SendMessage 或耗时操作，只异步投递 NOTE_PRESS。
 unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && lp.0 != 0 && DESKTOP_CLICKS.load(Ordering::Relaxed)
+        && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        crate::desk::mouse(wp.0 as u32, &*(lp.0 as *const MSLLHOOKSTRUCT));
+    }
     // 鼠标在动：每隔几十毫秒把位置告诉眼线程，停到标题栏按钮上就提前取画面，手再快也赶得上。
     // 这里只读两个数、发一条消息，不能拖慢鼠标
     if code >= 0 && wp.0 == WM_MOUSEMOVE as usize && lp.0 != 0 && HOVER.load(Ordering::Relaxed) && ARMED.load(Ordering::Relaxed) {
@@ -866,6 +871,14 @@ unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
 }
 /// 低级鼠标钩子单独用一个线程：全系统的鼠标移动都要等它返回，不能和会等别的窗口回话的眼线程放在一起
 static MOUSE_TID: AtomicU32 = AtomicU32::new(0);
+static DESKTOP_CLICKS: AtomicBool = AtomicBool::new(false);
+
+/// 桌面和窗口动画共用一个鼠标钩子，任一功能单独开启时也能工作。
+pub fn desktop_clicks(on: bool) {
+    if cfg!(feature = "shot") || DESKTOP_CLICKS.swap(on, Ordering::SeqCst) == on { return; }
+    if on { mouse_watch(); }
+    mouse_look();
+}
 /// 鼠标停到标题栏按钮上时提前取画面。Windows 10 上取画面要让窗口自己重画一遍，只是路过就不打扰它
 static HOVER: AtomicBool = AtomicBool::new(false);
 /// 鼠标现在停在哪：停在别人窗口的最小化 / 关闭按钮一带就叫动画线程预热
@@ -889,6 +902,10 @@ fn mouse_look() {
 fn mouse_watch() {
     #[cfg(feature = "shot")]
     if crate::shot::real().is_none() { return; }
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(start_mouse_watch);
+}
+fn start_mouse_watch() {
     let _ = std::thread::Builder::new().name("mouse".into()).stack_size(128 * 1024).spawn(|| unsafe {
         // 全系统的鼠标移动都等着它：处理器忙的时候也要先轮到它，不然鼠标会一顿一顿的
         let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
@@ -899,7 +916,7 @@ fn mouse_watch() {
         HOVER.store(!crate::sys::win10(), Ordering::Relaxed);
         let mut hook: Option<HHOOK> = None;
         loop {
-            let on = ARMED.load(Ordering::SeqCst);
+            let on = ARMED.load(Ordering::SeqCst) || DESKTOP_CLICKS.load(Ordering::SeqCst);
             if on && hook.is_none() {
                 hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), None, 0).ok();
             } else if !on {

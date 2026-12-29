@@ -141,7 +141,7 @@ opts! {
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
         slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
-        desk_ink = false, isle_multi = false, dock_tray = false,
+        desk_ink = false, desk_dbl = false, isle_multi = false, isle_timers = true, dock_tray = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -159,7 +159,7 @@ opts! {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
-        lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
+        lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
         render = 0, 4; finish = 0, 9; win_btn = 0, 2;
     }
@@ -372,7 +372,11 @@ impl Config {
         // 先定语言：没写在文件里的默认值（时间格式、农历）跟着语言走
         let s = std::fs::read_to_string(dir().join("config.ini"));
         crate::lang::set(s.as_deref().map_or(0, Self::lang_in));
-        let mut c = match s { Ok(s) => Self::parse(&s), Err(_) => Config::default() };
+        // 无法读取旧文件不等于初次使用，不能在启动时用新用户配置覆盖它。
+        let mut c = match s {
+            Ok(s) => Self::parse(&s),
+            Err(e) => Config { first_run: e.kind() == std::io::ErrorKind::NotFound, ..Default::default() },
+        };
         c.settle();
         c
     }
@@ -801,6 +805,15 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_and_island_shortcuts_round_trip() {
+        let old = Config::parse("bar_dbl=3");
+        assert!(!old.desk_dbl && old.isle_timers && old.bar_dbl == 3);
+        let c = Config::parse("desk_dbl=1\nisle_timers=0\nbar_dbl=4");
+        let saved = Config::parse(&c.text());
+        assert!(saved.desk_dbl && !saved.isle_timers && saved.bar_dbl == 4);
+        assert_eq!(Config::parse("bar_dbl=5").bar_dbl, 0);
+    }
     #[test]
     fn compatibility_and_slot_screen_round_trip() {
         let mut c = Config::default();

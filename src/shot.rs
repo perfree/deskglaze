@@ -110,6 +110,35 @@ pub fn run() {
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
         match k {
+            "guide" => {
+                use settings::onboarding::Action;
+                let mut old = None;
+                with(|a| {
+                    old = Some(a.cfg.clone());
+                    settings::onboarding::prepare(&mut a.cfg);
+                    a.open_guide();
+                });
+                for i in 0..=7 {
+                    with(|a| a.in_prefs(|a| a.setting(popup::Act::Guide(if i == 7 { Action::News } else { Action::Step(i) }))));
+                    pump(650);
+                    save(&format!("guide-{i}"));
+                }
+                with(|a| {
+                    // 走实际的设置事件分发，不向系统申请权限或修改登录项。
+                    let safe = a.cfg.clone();
+                    a.in_prefs(|a| {
+                        for action in [Action::Skip, Action::Start, Action::Step(1), Action::Layout(1),
+                            Action::Step(3), Action::Spot(4), Action::Settings(settings::APPS),
+                            Action::Resume, Action::Step(4), Action::Toggle("admin"), Action::Skip] {
+                            a.run(popup::Act::Guide(action));
+                        }
+                    });
+                    assert_eq!(a.cfg, safe);
+                    assert!(a.prefs.as_ref().is_some_and(|p| p.guide.is_none() && p.tab == settings::APPS));
+                    a.cfg = old.take().unwrap();
+                    a.draw_prefs();
+                });
+            }
             // 开始菜单固定的应用，和用快捷键打开指定样式
             "startpins" => {
                 let was = { let mut n = 0; with(|a| n = a.cfg.apps_view); n };

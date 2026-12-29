@@ -159,6 +159,7 @@ pub const NOTE_HOT: usize = 41;
 pub const NOTE_ICONSET: usize = 61;
 /// 中转站里哪些文件已经不在了，查好了
 pub const NOTE_SHELF: usize = 64;
+pub const NOTE_DESKTOP_CLICK: usize = 65;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
@@ -363,6 +364,8 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 fn shutdown_clean(keep_shots: bool) {
+    fx::desktop_clicks(false);
+    desk::restore_visibility(None);
     if !cfg!(feature = "shot") {
         if keep_shots { tasks::save_shots(); } else { tasks::set_shots_enabled(false); }
     }
@@ -477,6 +480,7 @@ unsafe fn run() -> windows::core::Result<()> {
     windows::Win32::System::Ole::OleInitialize(None)?;
     // 上次若异常退出，先还原，再取得真实的任务栏状态
     taskbar::restore(false);
+    desk::restore_visibility(None);
     fx::rescue();
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
     let icon = LoadIconW(Some(hi), PCWSTR(1 as _)).unwrap_or_default();

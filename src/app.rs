@@ -1117,6 +1117,7 @@ impl App {
         let fell = crate::lens::recover(&mut cfg);
         if cfg.first_run {
             cfg.pins = import_pins();
+            if !cfg!(feature = "shot") { crate::settings::onboarding::prepare(&mut cfg); }
             cfg.save();
         }
         crate::catalog::recover(&crate::config::dir());
@@ -1180,6 +1181,7 @@ impl App {
         a.timer(T_DESK, 3000);
         if !cfg!(feature = "shot") { a.timer(T_UPDATE, 30_000); }
         crate::watch_windows(a.cfg.genie, a.cfg.wobble);
+        fx::desktop_clicks(a.cfg.desk_dbl);
         crate::winkey::set_target(ctl);
         crate::winkey::ui_heartbeat();
         a.hotkeys();
@@ -1193,6 +1195,7 @@ impl App {
             notify::FRESH.lock().unwrap().push(notify::Note { id: crate::update::NOTE_LENS, app: "DeskGlaze".into(), aumid: String::new(), title: t!("lens.fell").into(), body: t!("lens.fell.sub").into(), time: 0 });
             a.timer(T_TOAST, 4000);
         }
+        if a.cfg.first_run && !cfg!(feature = "shot") { a.open_guide(); }
         Ok(a)
     }
 
@@ -1539,6 +1542,8 @@ impl App {
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
         if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
         crate::watch_windows(n.genie && !self.game.active, n.wobble && !self.game.active);
+        fx::desktop_clicks(n.desk_dbl);
+        if old.desk_dbl && !n.desk_dbl { crate::desk::restore_visibility(None); }
         self.save_cfg();
         // 换主位、改界面缩放要重建界面，放到这次操作之后
         if n.home != old.home || ui != view::ui() { self.timer(T_DISPLAY, 10); }
@@ -1546,7 +1551,7 @@ impl App {
         self.arts_sync();
         self.sync_dock();
         self.plug_sync();
-        if n.isle_multi != old.isle_multi { self.island_update(); }
+        if n.isle_multi != old.isle_multi || n.isle_timers != old.isle_timers { self.island_update(); }
         let layer_look = |c: &Config| (
             (c.desk_ink, c.style, c.alpha, c.blur, c.finish, c.edge, c.shadow, c.shadow_dist, c.shadow_angle),
             (c.theme, c.palette, c.accent, c.accent_auto, c.tones, c.font),
@@ -3097,6 +3102,7 @@ impl App {
             NOTE_TASKS => { self.busy_tick(); self.dirty_docks(); if self.shows("tasks") { self.draw_bars(); } self.isle_progress(); }
             NOTE_BADGE => self.each(|a| a.dock_badges()),
             NOTE_EXPLORER => {
+                crate::desk::restore_visibility(None);
                 // Explorer 重启：任务栏会重新出现，再次隐藏并重新占位
                 if self.cfg.hide_taskbar { taskbar::hide(); }
                 self.each(|a| { a.top.release(); a.bot.release(); });
@@ -3167,6 +3173,7 @@ impl App {
             }
             NOTE_CLIP => self.isle_clip(),
             NOTE_SHELF => self.isle_gone(),
+            NOTE_DESKTOP_CLICK => crate::desk::double_click(self.cfg.desk_dbl),
             NOTE_MON => self.mon_tick(),
             NOTE_WIFI => self.wifi_tick(),
             NOTE_SLOT => { self.draw_bars(); self.draw_prefs(); }
