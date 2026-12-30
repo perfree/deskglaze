@@ -118,6 +118,8 @@ pub fn cascade_pos(pl: f32, pr: f32, py: f32, w: f32, h: f32, sw: f32, sh: f32) 
     let ry = (py - 5.0).min((sh - h - 6.0).max(6.0)) - M;
     (rx, ry)
 }
+/// 顶部 Dock 的横向占位 (左, 右) 与弹层 (左, 右) 有没有重叠；没有重叠就不必被 Dock 顶下去
+pub fn dock_blocks(l: f32, r: f32, dl: f32, dr: f32) -> bool { l < dr && r > dl }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum MenuAct { Keep, Done, Refocus, Close }
@@ -1467,13 +1469,21 @@ impl App {
         };
         let (fw, fh) = (w + 2.0 * M, h + 2.0 * M);
         let top = self.ceiling(false);
+        // 顶部 Dock 只占横向中间一段：弹层和它错开时照常贴着顶栏，不被 Dock 的占位整体压低
+        let top_at = |x0: f32| {
+            let t = self.ceiling(false);
+            if t <= self.cfg.bar_top() { return t; }
+            let d = self.dock_area();
+            let (dl, dr) = ((d.left - self.screen.left) as f32 / s, (d.right - self.screen.left) as f32 / s);
+            if dock_blocks(x0, x0 + fw, dl, dr) { t } else { self.cfg.bar_top() }
+        };
         // 设置窗口可以拖到别的屏，它的菜单也跟着去：位置和边界都按那块屏算，算完再换回来
         let on = |x: f32, y: f32| self.other(crate::view::mon_at(self.screen.left + (x * s) as i32, self.screen.top + (y * s) as i32));
         let there = match p.at { At::Free(..) => self.other(self.prefs_on), At::Point(x, y) => on(x, y), At::Side(l, r, y) => on((l + r) / 2.0, y), _ => None };
         let (ox, oy, sw, sh, top) = there.map_or((0.0, 0.0, sw, sh, top), |(b, k)| (b.x, b.y, b.w, b.h, k.y - b.y));
         let at = match p.at { At::Free(x, y) => At::Free(x - ox, y - oy), At::Point(x, y) => At::Point(x - ox, y - oy), At::Side(l, r, y) => At::Side(l - ox, r - ox, y - oy), a => a };
         // 顶栏在底部时向上弹出
-        let hang = |d: f32| if self.cfg.low() { sh - self.cfg.bar_bot() - d - h - M } else { top + d - M };
+        let hang = |d: f32, x0: f32| if self.cfg.low() { sh - self.cfg.bar_bot() - d - h - M } else { top_at(x0) + d - M };
         // 全屏的应用面板铺满屏幕
         let full = matches!(p.kind, Kind::Apps) && self.view() == 2;
         let spot = matches!(p.kind, Kind::Apps) && self.view() == 6;
@@ -1487,13 +1497,13 @@ impl App {
         } else {
             match if full { At::Center } else { at } {
                 _ if spot => ((sw - fw) / 2.0, sh * 0.20),
-                At::Below(x) => (x - M, hang(4.0)),
-                At::BelowRight(x) => (x - w - M, hang(6.0)),
-                At::Mid(x) => (x - fw / 2.0, hang(6.0)),
+                At::Below(x) => { let x0 = x - M; (x0, hang(4.0, x0)) },
+                At::BelowRight(x) => { let x0 = x - w - M; (x0, hang(6.0, x0)) },
+                At::Mid(x) => { let x0 = x - fw / 2.0; (x0, hang(6.0, x0)) },
                 At::Beside(y, d, right) => (if right { sw - d - fw + M } else { d - M }, (y - fh / 2.0).min(sh - fh + M - 6.0)),
-                At::Corner(0) => (sw - w - 4.0 - M, top + 6.0 - M),
-                At::Corner(1) => ((sw - fw) / 2.0, top + 6.0 - M),
-                At::Corner(2) => (4.0 - M, top + 6.0 - M),
+                At::Corner(0) => { let x0 = sw - w - 4.0 - M; (x0, top_at(x0) + 6.0 - M) },
+                At::Corner(1) => { let x0 = (sw - fw) / 2.0; (x0, top_at(x0) + 6.0 - M) },
+                At::Corner(2) => { let x0 = 4.0 - M; (x0, top_at(x0) + 6.0 - M) },
                 At::Corner(_) => (sw - w - 4.0 - M, sh - self.floor(true) - fh + M - 4.0),
                 At::Under(cx, t) => (cx - fw / 2.0, (t - M).min(sh - fh + M - 6.0)),
                 At::Above(cx, b) => (cx - fw / 2.0, sh - b - fh + M),
@@ -4427,5 +4437,13 @@ mod tests {
         assert!(is_recent_system_note(&sys, now));
         assert!(!is_recent_system_note(&old, now));
         assert!(!is_recent_system_note(&loc, now));
+    }
+    #[test]
+    fn top_dock_only_pushes_down_overlapping_popups() {
+        // 顶部 Dock 在中间 (700..1100)，两侧的状态区弹层照常贴着顶栏
+        assert!(!super::dock_blocks(1300.0, 1600.0, 700.0, 1100.0));
+        assert!(!super::dock_blocks(0.0, 300.0, 700.0, 1100.0));
+        assert!(super::dock_blocks(600.0, 800.0, 700.0, 1100.0));
+        assert!(super::dock_blocks(100.0, 1200.0, 700.0, 1100.0));
     }
 }
