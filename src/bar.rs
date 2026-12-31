@@ -661,6 +661,10 @@ impl App {
             for (z, &(mut x, from, to)) in pos.iter().enumerate() { for p in &zones[z][from..to] { row.push((p, x, x)); x += p.w; } }
             // 点击范围延伸到屏幕边缘；拖动时也按各自的位置算
             hits = row.iter().filter(|p| !matches!(p.0.d, D::Gap | D::Line | D::Slot | D::TraySpace)).map(|p| (R::new(p.1, 0.0, p.0.w, h), p.0.hit.clone())).collect();
+            // 分层窗口的全透明像素会穿透鼠标，给托盘箭头的点击区垫一层最小可见度。
+            if let Some((r, _)) = hits.iter().find(|(_, hit)| *hit == Hit::More) {
+                g.fill(R::new(r.x, slide, r.w, r.h), 0.0, rgba(0, 0.005));
+            }
             // 拖动排序：拿着的跟着鼠标，同类的滑过去让位
             let mut held = None;
             if let Some(k) = &b.carry {
