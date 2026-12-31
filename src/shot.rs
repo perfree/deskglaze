@@ -176,6 +176,29 @@ pub fn run() {
                 with(|a| a.check_settings_layouts());
                 say(format!("设置入口验证通过，共 {} 套布局", layout::LAYOUTS.len()));
             }
+            // 与实际顶栏共用 DirectWrite 和电池绘制代码，不改变显示器 DPI。
+            "batterygrid" => with(|a| {
+                use crate::gfx::{rgba, R, Surface};
+                let g = &a.g;
+                let cases = [(0, true), (9, false), (10, true), (50, false), (80, true), (99, false), (100, true), (100, false)];
+                for scale in [1.0, 1.25, 1.5] {
+                    let mut surface = Surface::bare(SURF_CLASS, false, scale).unwrap();
+                    surface.place(0, 0, (352.0*scale) as i32, (112.0*scale) as i32);
+                    surface.draw_hidden(g, 255, |g| {
+                        for row in 0..4 {
+                            let y = row as f32 * 28.0;
+                            let dark = row % 2 == 0;
+                            g.fill(R::new(0.0, y, 352.0, 28.0), 0.0, rgba(if dark { 0x313131 } else { 0xE9EAEC }, 1.0));
+                            let prev = g.ink.replace(if dark { 1 } else { 2 });
+                            for (i, &state) in cases.iter().enumerate() {
+                                bar::battery(g, 22.0 + 44.0*i as f32, y + 14.0, scale, state, row < 2, g.fg());
+                            }
+                            g.ink.set(prev);
+                        }
+                    });
+                    surface.save(&out.join(format!("battery-{}.bmp", (scale*100.0) as u32)));
+                }
+            }),
             "statusicons" => {
                 with(|a| {
                     let old = (a.st.net, a.st.battery, a.cfg.st_percent);
@@ -191,11 +214,14 @@ pub fn run() {
                     ] {
                         a.st.net = net;
                         a.st.battery = Some(battery);
-                        a.cfg.st_percent = true;
-                        a.draw_bar();
-                        a.bar.surf.save(&out.join(format!("{name}-bar.bmp")));
+                        for (show, suffix) in [(true, ""), (false, "-plain")] {
+                            a.cfg.st_percent = show;
+                            a.draw_bar();
+                            a.bar.surf.save(&out.join(format!("{name}{suffix}-bar.bmp")));
+                        }
                     }
                     (a.st.net, a.st.battery, a.cfg.st_percent) = old;
+                    a.draw_bar();
                 });
             }
             // Exercise real popup routing without sending any keys to the desktop.

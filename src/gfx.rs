@@ -48,6 +48,9 @@ pub const fn rgba(hex: u32, a: f32) -> C {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Al { L, C, R }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Face { Text, Icon, Digit }
+
 #[cfg(feature = "shot")]
 pub static CUT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
@@ -211,7 +214,7 @@ pub struct Gfx {
     p_bold: IDWriteRenderingParams,
     p_smooth: IDWriteRenderingParams,
     rmode: std::cell::Cell<u8>,
-    fmts: RefCell<HashMap<(u32, u32, bool, Al), IDWriteTextFormat>>,
+    fmts: RefCell<HashMap<(u32, u32, Face, Al), IDWriteTextFormat>>,
     /// 量过的文字宽度，键是 (文字, 字号, 粗细) 的散列
     widths: RefCell<HashMap<u64, f32>>,
     /// 排好版的文字，键再加上对齐和框的大小；整页重画时不必每次重排
@@ -557,15 +560,15 @@ impl Gfx {
     pub fn path(&self, p: &ID2D1Geometry, c: C) { unsafe { self.rt.FillGeometry(p, self.br(c), None) } }
     pub fn line_path(&self, p: &ID2D1Geometry, c: C, w: f32) { unsafe { self.rt.DrawGeometry(p, self.br(c), w, None) } }
     /// 充电闪电。上下两半绕中心旋转对称，外折角与尖端略微收圆。
-    pub fn charge_bolt(&self, cx: f32, cy: f32) -> Option<ID2D1Geometry> {
+    pub fn charge_bolt(&self, cx: f32, cy: f32, scale: f32) -> Option<ID2D1Geometry> {
         if self.dry.get() { return None; }
         unsafe {
             let path = self.rt.GetFactory().ok()?.CreatePathGeometry().ok()?;
             let sink = path.Open().ok()?;
             let waist = (0.42, -1.08);
-            sink.BeginFigure(Vector2 { X: cx + waist.0, Y: cy + waist.1 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.BeginFigure(Vector2 { X: cx + scale * waist.0, Y: cy + scale * waist.1 }, D2D1_FIGURE_BEGIN_FILLED);
             for sign in [1.0, -1.0] {
-                let v = |x: f32, y: f32| Vector2 { X: cx + sign * x, Y: cy + sign * y };
+                let v = |x: f32, y: f32| Vector2 { X: cx + sign * scale * x, Y: cy + sign * scale * y };
                 sink.AddLine(v(3.45, -1.08));
                 sink.AddBezier(&D2D1_BEZIER_SEGMENT {
                     point1: v(4.04, -1.08), point2: v(4.19, -0.55), point3: v(3.82, -0.10),
@@ -729,11 +732,15 @@ impl Gfx {
     }
 
     pub fn set_font(&mut self, f: u8) { if self.font != f { self.font = f; self.fmts.borrow_mut().clear(); self.widths.borrow_mut().clear(); self.lines.borrow_mut().clear(); } }
-    fn fmt(&self, size: f32, weight: u32, icon: bool, al: Al) -> Option<IDWriteTextFormat> {
-        let k = ((size * 4.0) as u32, weight, icon, al);
+    fn fmt(&self, size: f32, weight: u32, face: Face, al: Al) -> Option<IDWriteTextFormat> {
+        let k = ((size * 4.0) as u32, weight, face, al);
         if let Some(f) = self.fmts.borrow().get(&k) { return Some(f.clone()); }
         unsafe {
-            let fam = if icon { self.fams.1 } else { [self.fams.0, w!("Microsoft YaHei UI"), w!("DengXian"), w!("SimSun"), w!("KaiTi")][self.font as usize % 5] };
+            let fam = match face {
+                Face::Icon => self.fams.1,
+                Face::Digit => self.fams.0,
+                Face::Text => [self.fams.0, w!("Microsoft YaHei UI"), w!("DengXian"), w!("SimSun"), w!("KaiTi")][self.font as usize % 5],
+            };
             let f = self.dw.CreateTextFormat(fam, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN")).ok()?;
             let _ = f.SetTextAlignment(match al { Al::L => DWRITE_TEXT_ALIGNMENT_LEADING, Al::C => DWRITE_TEXT_ALIGNMENT_CENTER, Al::R => DWRITE_TEXT_ALIGNMENT_TRAILING });
             let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -755,14 +762,21 @@ impl Gfx {
         if self.dry.get() || s.is_empty() { return; }
         #[cfg(feature = "shot")]
         { let n = self.width(s, size, bold); if n > r.w + 0.5 { CUT.lock().unwrap().insert(format!("{s} ({n:.0} > {:.0})", r.w)); } }
+        self.draw_text(s, r, size, if bold { 600 } else { 400 }, Face::Text, al, c);
+    }
+    /// 独立于用户选择的正文字体，复用每个数字的排版缓存。
+    pub fn digit(&self, digit: &str, r: R, size: f32, c: C) {
+        if !self.dry.get() { self.draw_text(digit, r, size, 650, Face::Digit, Al::C, c); }
+    }
+    fn draw_text(&self, s: &str, r: R, size: f32, weight: u32, face: Face, al: Al, c: C) {
         if self.out(r, 1.0) { return; }
         use std::hash::{Hash, Hasher};
         let mut k = std::hash::DefaultHasher::new();
-        (s, size.to_bits(), bold, al, r.w.to_bits(), r.h.to_bits()).hash(&mut k);
+        (s, size.to_bits(), weight, face, al, r.w.to_bits(), r.h.to_bits()).hash(&mut k);
         let k = k.finish();
         let old = self.lines.borrow().get(&k).cloned();
         let l = old.or_else(|| {
-            let f = self.fmt(size, if bold { 600 } else { 400 }, false, al)?;
+            let f = self.fmt(size, weight, face, al)?;
             let u: Vec<u16> = s.encode_utf16().collect();
             let l = unsafe { self.dw.CreateTextLayout(&u, &f, r.w.max(0.0), r.h.max(0.0)) }.ok()?;
             let mut m = self.lines.borrow_mut();
@@ -772,7 +786,7 @@ impl Gfx {
             Some(l)
         });
         let Some(l) = l else { return };
-        self.set_rmode(if size > CRISP_MAX { 0 } else if bold { 2 } else { 1 });
+        self.set_rmode(if size > CRISP_MAX { 0 } else if weight >= 600 { 2 } else { 1 });
         unsafe { self.rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
     }
     /// Segoe Fluent Icons（Win10 为 Segoe MDL2 Assets）字形，居中于 r
@@ -780,7 +794,7 @@ impl Gfx {
         // 旧字体里唯一缺的一个：划掉的眼睛，用锁代替
         let code = if code == 0xED1A && self.old_icons { 0xE72E } else { code };
         if self.dry.get() || self.out(r, size) { return; }
-        let Some(f) = self.fmt(size, 400, true, Al::C) else { return };
+        let Some(f) = self.fmt(size, 400, Face::Icon, Al::C) else { return };
         self.set_rmode(0);
         let mut b = [0u16; 2];
         let u = char::from_u32(code).unwrap_or(' ').encode_utf16(&mut b);
@@ -801,7 +815,7 @@ impl Gfx {
         w
     }
     fn measure(&self, s: &str, size: f32, bold: bool) -> f32 {
-        let Some(f) = self.fmt(size, if bold { 600 } else { 400 }, false, Al::L) else { return 0.0 };
+        let Some(f) = self.fmt(size, if bold { 600 } else { 400 }, Face::Text, Al::L) else { return 0.0 };
         let u: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             let Ok(l) = self.dw.CreateTextLayout(&u, &f, 4000.0, 100.0) else { return 0.0 };

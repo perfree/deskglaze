@@ -1598,7 +1598,7 @@ impl App {
                     "#prefs" => crate::dock::prefs_icon(g, q),
                     "#apps" => crate::dock::apps_icon(g, q),
                     "#logo" => crate::bar::logo(g, self.cfg.logo, q.x + q.w / 2.0, q.y + q.h / 2.0, g.fg(), 1.3),
-                    "#control" => crate::bar::control_icon(g, q.x + q.w / 2.0, q.y + q.h / 2.0, 18.0, g.fg()),
+                    "#control" => g.glyph(0xE9E9, q, 18.0, g.fg()),
                     "#bell" => g.glyph(0xEA8F, q, 18.0, g.fg()),
                     _ => if let Some(b) = bin(if k == "#bin" { "bin:0" } else { "bin:1" }) { g.image(&b, q, 1.0) },
                 }

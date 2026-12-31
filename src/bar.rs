@@ -394,7 +394,7 @@ impl App {
             }
             "status" => {
                 let n = c.st_net as u8 as f32 + c.st_volume as u8 as f32 + c.st_control as u8 as f32;
-                let bat = st.battery.filter(|_| c.st_battery).map(|p| 40.0 + if c.st_percent { g.width(&format!("{}%", p.0), f - 1.0, false) + 6.0 } else { 0.0 }).unwrap_or(0.0);
+                let bat = if c.st_battery && st.battery.is_some() { BATTERY_SLOT } else { 0.0 };
                 if n + bat == 0.0 { vec![] } else { vec![Piece { w: n * (c.bar_icon + 11.0) + bat + 6.0, hit: Hit::Control, d: D::Status }] }
             }
             "notif" => vec![Piece { w: c.bar_icon + 13.0, hit: Hit::Bell, d: D::Bell(notify::LIST.lock().unwrap().len()) }],
@@ -865,29 +865,17 @@ impl App {
                         D::Status => {
                             let mut k = x + 3.0;
                             if let Some((p, ac)) = st.battery.filter(|_| c.st_battery) {
-                                if c.st_percent {
-                                    let t = format!("{p}%");
-                                    let w = g.width(&t, f - 1.0, false);
-                                    g.text(&t, R::new(k + 4.0, y, w + 1.0, bh), f - 1.0, false, Al::L, fg);
-                                    k += w + 6.0;
-                                }
-                                battery(g, k + 6.0, mid, p, ac, fg);
-                                k += 40.0;
+                                battery(g, k + BATTERY_SLOT / 2.0, mid, s, (p, ac), c.st_percent, fg);
+                                k += BATTERY_SLOT;
                             }
                             if c.st_net {
                                 network(g, k + (c.bar_icon + 11.0) * 0.5, mid, c.bar_icon, st.net, fg);
                                 k += c.bar_icon + 11.0;
                             }
-                            if c.st_volume {
-                                g.glyph(vol_glyph(st.vol), R::new(k, y, c.bar_icon + 11.0, bh), c.bar_icon, fg);
+                            for (on, gl) in [(c.st_volume, vol_glyph(st.vol)), (c.st_control, 0xE9E9)] {
+                                if !on { continue; }
+                                if let (0xE9E9, Some(b)) = (gl, &pics[2]) { g.image(b, R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), 1.0); } else { g.glyph(gl, R::new(k, y, c.bar_icon + 11.0, bh), c.bar_icon, fg); }
                                 k += c.bar_icon + 11.0;
-                            }
-                            if c.st_control {
-                                if let Some(b) = &pics[2] {
-                                    g.image(b, R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), 1.0);
-                                } else {
-                                    control_icon(g, k + (c.bar_icon + 11.0) / 2.0, mid, c.bar_icon, fg);
-                                }
                             }
                         }
                     }
@@ -1578,39 +1566,63 @@ pub fn logo(g: &Gfx, kind: u8, cx: f32, cy: f32, c: C, k: f32) {
     }
 }
 
-pub(crate) fn control_icon(g: &Gfx, cx: f32, cy: f32, size: f32, fg: C) {
-    let scale = size / 16.0;
-    let width = 16.0 * scale;
-    let height = 5.8 * scale;
-    let radius = height / 2.0;
-    let left = cx - width / 2.0;
-    let offset = 3.85 * scale;
-    let top = R::new(left, cy - offset - radius, width, height);
-    let bottom = R::new(left, cy + offset - radius, width, height);
-    g.stroke(top, radius, fg, 1.25 * scale);
-    g.fill(bottom, radius, opacity(fg, 0.22));
-    g.stroke(bottom, radius, fg, 1.25 * scale);
-    g.circle(left + 3.4 * scale, cy - offset, 1.45 * scale, fg);
-    g.circle(left + width - 3.4 * scale, cy + offset, 1.45 * scale, fg);
+const BATTERY_SLOT: f32 = 40.0;
+
+// 150% 下为 36 × 19 像素。低 DPI 留足 12 像素字号，凸头也算在固定槽位内。
+fn battery_frame(cx: f32, cy: f32, s: f32) -> R {
+    let w = (24.0 * s).round().max(29.0);
+    let h = (w * 19.0 / 36.0).round();
+    R::new((cx * s - w * 0.55).round() / s, (cy * s - h * 0.5).round() / s, w / s, h / s)
 }
 
-fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool, fg: C) {
-    let case = opacity(fg, 0.55);
-    let frame = R::new(x + 0.5, cy - 5.75, 23.5, 11.5);
-    g.fill(R::new(x + 25.3, cy - 2.1, 1.8, 4.2), 0.9, case);
-    let charge = if ac { rgba(0x31C95B, 1.0) } else if p <= 20 { rgba(0xFF453A, 1.0) } else { fg };
-    let w = (20.5 * p.min(100) as f32 / 100.0).max(1.5);
-    let fill = R::new(x + 2.0, cy - 4.25, w, 8.5);
-    let radius = 1.95f32.min(w * 0.5);
-    // 边框和电量一起裁剪。即使电量为零，闪电两端也有相同的开口。
-    let bolt = if ac { g.charge_bolt(frame.x + frame.w * 0.5, cy) } else { None };
-    let bounds = frame.inset(-2.0);
-    let mask = bolt.as_ref().and_then(|b| g.mask_around(bounds, b, 1.0).ok());
+pub(crate) fn battery(g: &Gfx, x: f32, y: f32, s: f32, (p, ac): (u8, bool), percent: bool, fg: C) {
+    let frame = battery_frame(x, y, s);
+    let u = frame.w / 36.0;
+    let (cx, cy) = (frame.x + frame.w * 0.5, frame.y + frame.h * 0.5);
+    let p = p.min(100);
+    let light = crate::wall::lum(fg.b, fg.g, fg.r) > 0.5;
+    let empty = rgba(if light { 0xADADB1 } else { 0x68686D }, 1.0);
+    let text = rgba(if light { 0x151517 } else { 0xFFFFFF }, 1.0);
+    let charge = if !ac && p <= 20 { rgba(if light { 0xFF6056 } else { 0xBC292B }, 1.0) } else { fg };
+    g.fill(R::new(cx + 19.5*u, cy - 3.5*u, 2.5*u, 7.0*u), 1.25*u, opacity(fg, 0.55));
+
+    // 无数字时在闪电边缘镂空，保留透明顶栏下的壁纸。
+    let bolt = if ac && !percent { g.charge_bolt(cx, cy, 1.83*u) } else { None };
+    let bounds = frame.inset(-3.0*u);
+    let mask = bolt.as_ref().and_then(|b| g.mask_around(bounds, b, 1.5*u).ok());
     if let Some(mask) = &mask { g.layer(bounds, mask, 1.0); }
-    g.stroke(frame, 3.4, case, 1.15);
-    if p > 0 { g.fill(fill, radius, charge); }
+    // 分界对齐物理像素；两个互补裁剪共用圆角轮廓，避免重叠的半透明边缘。
+    let pixels = (frame.w * s).round();
+    let split = match p {
+        0 => 0.0,
+        100 => frame.w,
+        _ => (pixels * p as f32 / 100.0).round().clamp(1.0, pixels - 1.0) / s,
+    };
+    for (left, width, color) in [(frame.x, split, charge), (frame.x + split, frame.w - split, empty)] {
+        if width <= 0.0 { continue; }
+        g.clip(Some(R::new(left, frame.y, width, frame.h)));
+        g.fill(frame, 6.0*u, color);
+        g.clip(None);
+    }
     if mask.is_some() { g.unlayer(); }
-    if let Some(bolt) = &bolt { g.path(bolt, fg); }
+    if let Some(bolt) = &bolt { g.path(bolt, if mask.is_some() { fg } else { text }); }
+    if !percent { return; }
+
+    // 数字与小闪电整体居中。每位用固定步长，100 略收紧，首位 1 修正视觉重心。
+    let digits = p.to_string();
+    let n = digits.len();
+    let step = if n == 3 { 8.25 } else { 8.8 };
+    let offset = if digits.starts_with('1') { 0.5 } else { 0.0 };
+    let start = (n - 1) as f32 * step / 2.0 + offset + if ac { 4.1 } else { 0.0 };
+    for i in 0..n {
+        let dx = i as f32 * step - start;
+        // DirectWrite 的行框在数字上方多留了一点空间。
+        g.digit(&digits[i..i+1], R::new(cx + (dx - 7.5)*u, cy - 11.3*u, 15.0*u, 21.0*u), 15.0*u, text);
+    }
+    if ac {
+        let dx = [4.8, 8.8, 12.6][n-1];
+        if let Some(b) = g.charge_bolt(cx + dx*u, cy, 0.82*u) { g.path(&b, text); }
+    }
 }
 
 fn network(g: &Gfx, x: f32, y: f32, size: f32, net: sys::Net, fg: C) {
@@ -1637,6 +1649,19 @@ fn network(g: &Gfx, x: f32, y: f32, size: f32, net: sys::Net, fg: C) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn battery_aligns_to_pixels_and_stays_inside_slot() {
+        for s in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
+            let r = super::battery_frame(20.0, 12.0, s);
+            for v in [r.x, r.y, r.w, r.h] {
+                assert!((v * s - (v * s).round()).abs() < 0.001);
+            }
+            assert!(r.x > 0.0 && r.x + r.w * 40.0 / 36.0 < super::BATTERY_SLOT);
+            assert!(r.h * s >= 15.0);
+            if s == 1.5 { assert_eq!((r.w*s, r.h*s), (36.0, 19.0)); }
+        }
+    }
+
     #[test]
     fn ime_separate_targets() {
         let pieces = |mode, name, icon| super::ime_pieces(mode, name, icon, false, |_| 14.0);
