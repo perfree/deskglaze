@@ -1822,7 +1822,7 @@ impl App {
         if n.plug().is_some() { return None; }
         // Resolve app IDs against known executables. Never use the display name
         // as a path or change the launch target of a notification.
-        let direct = n.aumid.contains(":\\");
+        let direct = !tasks::is_notify_icon_aumid(&n.aumid) && n.aumid.contains(":\\");
         let mapped = if direct || !n.has_chat_alias() { None } else {
             self.wins.iter().find(|w| n.matches_icon(&w.exe, &w.aumid)).map(|w| w.exe.clone())
                 .or_else(|| self.dock.items.iter().find(|i| n.matches_icon(&i.exe, &i.aumid)).map(|i| i.exe.clone()))
@@ -1832,12 +1832,17 @@ impl App {
         if n.aumid.is_empty() && mapped.is_none() { return None; }
         let t = crate::notify::target(&n.aumid);
         let source = mapped.as_deref().unwrap_or(&t);
-        // 代记的名字后面可能带着编号，图标包里没有，去掉再找一遍；也有程序本来就叫这样的名字，所以原样的在前
-        let app = if n.is_local() { crate::tray::bare(&n.app) } else { &n.app };
-        let names = || { let exe = APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.exe.clone()).unwrap_or_default(); vec![n.app.clone(), app.to_string(), crate::iconset::prog(&t), crate::iconset::prog(source), exe] };
-        self.art(&[&t,source],names).and_then(|f| self.icons.custom(f))
-            .or_else(|| self.icons.get(source,source,0,64))
-            .or_else(|| if source!=t && !n.aumid.is_empty() { self.icons.get(&t,&t,0,64) } else {None})
+        let (id_buf, id_len) = note_art_ids(&t, source);
+        let names = || {
+            let exe = if t.is_empty() { String::new() } else {
+                APPS.lock().unwrap().iter().find(|a| a.target == t).map(|a| a.exe.clone()).unwrap_or_default()
+            };
+            note_icon_names(n, &t, source, exe)
+        };
+        let (primary, secondary) = note_shell_targets(&t, source);
+        self.art(&id_buf[..id_len], names).and_then(|f| self.icons.custom(f))
+            .or_else(|| primary.and_then(|s| self.icons.get(s, s, 0, 64)))
+            .or_else(|| secondary.and_then(|s| self.icons.get(s, s, 0, 64)))
     }
     /// 托盘图标。启用了图标包时，应用平时的那张换成和 Dock 上一样的
     pub fn tray_pic(&self, i: &crate::tray::Icon) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
@@ -2952,9 +2957,49 @@ mod tests {
     }
 }
 
+fn note_art_ids<'a>(t: &'a str, source: &'a str) -> ([&'a str; 2], usize) {
+    let mut ids = [""; 2];
+    let mut len = 0;
+    if !t.is_empty() { ids[len] = t; len += 1; }
+    if !source.is_empty() && source != t { ids[len] = source; len += 1; }
+    (ids, len)
+}
+
+fn note_icon_names(n: &crate::notify::Note, t: &str, source: &str, app_exe: String) -> Vec<String> {
+    // 代记的名字后面可能带着编号，图标包里没有，去掉再找一遍；也有程序本来就叫这样的名字，所以原样的在前
+    let app = if n.is_local() { crate::tray::bare(&n.app) } else { &n.app };
+    vec![n.app.clone(), app.to_string(), crate::iconset::prog(t), crate::iconset::prog(source), app_exe]
+}
+
+fn note_shell_targets<'a>(t: &'a str, source: &'a str) -> (Option<&'a str>, Option<&'a str>) {
+    let primary = (!source.is_empty()).then_some(source);
+    let secondary = (source != t && !t.is_empty()).then_some(t);
+    (primary, secondary)
+}
+
 #[cfg(test)]
 mod groups {
     use super::*;
+    #[test]
+    fn note_pic_keeps_icon_pack_match_when_synthetic_aumid_unresolved() {
+        let n = notify::Note { pid: 0, id: 9, app: "DemoTool".into(), aumid: "NotifyIconGeneratedAumid_9999".into(), title: "".into(), body: "".into(), time: 1 };
+        let (ids, len) = note_art_ids("", "");
+        assert_eq!(len, 0);
+        assert!(ids[..len].is_empty());
+        assert_eq!(note_shell_targets("", ""), (None, None));
+        let names = note_icon_names(&n, "", "", String::new());
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let pack = HashMap::from([("demotool".to_string(), "demo.png".to_string())]);
+        assert_eq!(crate::iconset::find(&pack, &[], &refs), Some("demo.png"));
+
+        let (ids, len) = note_art_ids("D:\\Tools\\demo.exe", "D:\\Tools\\demo.exe");
+        assert_eq!(&ids[..len], &["D:\\Tools\\demo.exe"]);
+        assert_eq!(note_shell_targets("D:\\Tools\\demo.exe", "D:\\Tools\\demo.exe"), (Some("D:\\Tools\\demo.exe"), None));
+
+        let (ids, len) = note_art_ids("", "C:\\Apps\\Weixin.exe");
+        assert_eq!(&ids[..len], &["C:\\Apps\\Weixin.exe"]);
+        assert_eq!(note_shell_targets("", "C:\\Apps\\Weixin.exe"), (Some("C:\\Apps\\Weixin.exe"), None));
+    }
     #[test]
     fn message_bounce_hits_app_or_group_but_not_foreground_or_sibling_pwa() {
         let n = notify::Note { pid: 0, id: 15, app: "微信".into(), aumid: "Tencent.Weixin".into(), title: "".into(), body: "".into(), time: 1 };

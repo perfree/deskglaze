@@ -376,8 +376,38 @@ fn queue_banners(fresh: &mut Vec<Note>, seen: &HashSet<u32>, all: &[Note], silen
         && !silent.contains(&n.id) && !crate::update::own_note(n.id)).cloned());
 }
 
-/// 取图标、打开应用用的目标：系统通知给的是应用标识，代记的是程序路径
-pub fn target(aumid: &str) -> String { if aumid.contains(":\\") { aumid.into() } else { format!("shell:AppsFolder\\{}", aumid.replace('/', "\\")) } }
+fn target_with(aumid: &str, resolve_notify: impl Fn(&str) -> Option<String>) -> String {
+    if aumid.is_empty() { return String::new(); }
+    if crate::tasks::is_notify_icon_aumid(aumid) {
+        return resolve_notify(aumid).unwrap_or_default();
+    }
+    if aumid.contains(":\\") { return aumid.into(); }
+    format!("shell:AppsFolder\\{}", aumid.replace('/', "\\"))
+}
+
+fn launch_target_with(
+    aumid: &str,
+    resolve_notify: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let t = target_with(aumid, resolve_notify);
+    if t.is_empty() { return None; }
+    if crate::tasks::is_notify_icon_aumid(aumid) && !exists(&t) { return None; }
+    Some(t)
+}
+
+/// 取图标、打开应用用的目标：系统通知给的是应用标识，代记的是程序路径；
+/// `NotifyIconGeneratedAumid_*` 不在 `shell:AppsFolder` 里，改为从托盘设置反查真实程序路径
+pub fn target(aumid: &str) -> String { target_with(aumid, crate::tasks::aumid_exe) }
+
+fn is_local_exe_file(path: &str) -> bool {
+    crate::config::local_exe_path(path) && std::path::Path::new(path).is_file()
+}
+
+/// 点击通知回退启动时使用的目标：绕过短缓存重查注册表，无法解析或非现存本地可执行文件时返回 None
+pub(crate) fn launch_target(aumid: &str) -> Option<String> {
+    launch_target_with(aumid, crate::tasks::notify_icon_aumid_exe_fresh, is_local_exe_file)
+}
 
 // ---------- 系统横幅 ----------
 // 自己显示横幅时，把各应用的系统横幅关掉：就是「设置 → 通知 → 某应用 → 显示通知横幅」那个开关，
@@ -506,13 +536,9 @@ pub fn logo(id: u32) -> Option<(String, bool)> { LOGOS.lock().unwrap().iter().fi
 pub fn fake_logo(id: u32, file: &str, round: bool) { LOGOS.lock().unwrap().push((id, file.into(), round)); }
 
 fn fallback_open(app: &str, fallback_win: Option<isize>, fallback_tray: Option<(isize, u32)>) {
-    if let Some(h) = fallback_win {
-        crate::tasks::activate(h);
-    } else if let Some((h, u)) = fallback_tray {
-        if !crate::tray::wake(h, u) && !app.is_empty() { crate::tasks::launch(&target(app), ""); }
-    } else if !app.is_empty() {
-        crate::tasks::launch(&target(app), "");
-    }
+    if let Some(h) = fallback_win { return crate::tasks::activate(h); }
+    if fallback_tray.is_some_and(|(h, u)| crate::tray::wake(h, u)) { return; }
+    if let Some(t) = launch_target(app) { crate::tasks::launch(&t, ""); }
 }
 
 /// 传空用户输入列表时显式传 NULL（不传 Rust 空切片的悬空对齐地址），避免跨进程 COM 封送异常
@@ -1436,6 +1462,43 @@ mod tests {
     fn target_and_local_cleanup() {
         assert_eq!(target("C:\\App\\a.exe"), "C:\\App\\a.exe");
         assert_eq!(target("{6D80}/Nutstore/NutstoreClient.exe"), "shell:AppsFolder\\{6D80}\\Nutstore\\NutstoreClient.exe");
+        assert_eq!(target("Vendor.App!Main"), "shell:AppsFolder\\Vendor.App!Main");
+        assert_eq!(
+            target_with("NotifyIconGeneratedAumid_1001", |_| Some("D:\\Tools\\demo.exe".into())),
+            "D:\\Tools\\demo.exe"
+        );
+        assert_eq!(
+            launch_target_with("NotifyIconGeneratedAumid_1001", |_| Some("D:\\Tools\\demo.exe".into()), |p| p == "D:\\Tools\\demo.exe"),
+            Some("D:\\Tools\\demo.exe".into())
+        );
+        assert_eq!(
+            launch_target_with("NotifyIconGeneratedAumid_1001", |_| Some("D:\\Tools\\missing.exe".into()), |_| false),
+            None
+        );
+        assert_eq!(target_with("NotifyIconGeneratedAumid_9999", |_| None), "");
+        assert_eq!(launch_target_with("NotifyIconGeneratedAumid_9999", |_| None, |_| true), None);
+        // 中文标识跨越第 25 字节不 panic，中文路径原样返回
+        let zh_boundary = format!("{}中", "A".repeat(24));
+        assert_eq!(target_with(&zh_boundary, |_| None), format!("shell:AppsFolder\\{zh_boundary}"));
+        assert_eq!(launch_target_with(&zh_boundary, |_| None, |_| false), Some(format!("shell:AppsFolder\\{zh_boundary}")));
+        assert_eq!(target("C:\\工具\\示例.exe"), "C:\\工具\\示例.exe");
+        assert_eq!(launch_target_with("C:\\工具\\示例.exe", |_| None, |_| false), Some("C:\\工具\\示例.exe".into()));
+        // 畸形合成标识即使含 `:\` 也按合成标识拦截
+        assert_eq!(target_with("NotifyIconGeneratedAumid_C:\\foo.exe", |_| None), "");
+        assert_eq!(launch_target_with("NotifyIconGeneratedAumid_C:\\foo.exe", |_| None, |_| true), None);
+        // 现存本地可执行文件可通过生产校验；同名 .exe 目录不得通过
+        let cur_exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            launch_target_with("NotifyIconGeneratedAumid_1001", |_| Some(cur_exe.clone()), is_local_exe_file),
+            Some(cur_exe)
+        );
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("deskglaze_dir_test_{}_{nanos}.exe", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let got_dir = launch_target_with("NotifyIconGeneratedAumid_1001", |_| Some(dir_str.clone()), is_local_exe_file);
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(got_dir, None);
         let exe = "C:\\DeskGlazeTest\\SeenCleanup.exe";
         let sys_aumid = "deskglaze.test.seen";
         let sys_note = Note { pid: 0, id: 42, app: "Demo".into(), aumid: sys_aumid.into(), title: "hi".into(), body: "body".into(), time: 1 };
