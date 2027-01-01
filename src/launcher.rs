@@ -595,16 +595,18 @@ fn typo(word: &str, q: &str) -> bool {
 
 /// 搜索：名称、全拼、拼音首字母、程序名。正好是整个名称或程序名的排最前，其次是开头匹配的
 fn rank(i: &Item, q: &str) -> Option<u8> {
+    let e = !i.exe.is_empty();
+    if e && (i.exe == q || q.strip_suffix(".exe") == Some(i.exe.as_str())) { return Some(0); }
     let label = i.label();
     if label != i.name && label.to_lowercase().contains(q) { return Some(if label == q { 0 } else { 1 }); }
     let n = i.name.to_lowercase();
     let p = crate::pinyin::hit(&i.name, &i.full, q);
-    let e = !i.exe.is_empty();
-    if n == q || p == Some(0) || e && (i.exe == q || q.strip_suffix(".exe") == Some(i.exe.as_str())) { Some(0) }
+    let multi = q.chars().nth(1).is_some();
+    if n == q || p == Some(0) { Some(0) }
     else if n.starts_with(q) { Some(1) }
     else if p == Some(1) || i.py.starts_with(q) || e && i.exe.starts_with(q) { Some(2) }
     else if n.contains(q) { Some(3) }
-    else if p.is_some() || q.len() > 1 && (i.py.contains(q) || e && i.exe.contains(q)) { Some(4) }
+    else if p.is_some() || multi && (i.py.contains(q) || e && i.exe.contains(q)) { Some(4) }
     else if i.target.starts_with(PREFIX) && n.split(|c:char| !c.is_alphanumeric()).any(|w| typo(w,q)) { Some(5) }
     else { None }
 }
@@ -2960,6 +2962,14 @@ mod tests {
         assert_eq!(rank(&notepad, "pad"), Some(4));
         assert_eq!(rank(&notepad, "p"), None);
         assert_eq!(rank(&with_args, "cmd"), None);
+
+        let cjk_exe = it("快捷入口", "x\\app", "D:\\演示工具.exe", "");
+        assert_eq!(rank(&cjk_exe, "工"), None);
+        assert_eq!(rank(&cjk_exe, "工具"), Some(4));
+
+        let explorer = it("文件资源管理器", "Microsoft.Windows.Explorer", "C:\\Windows\\explorer.exe", "");
+        assert_eq!(rank(&explorer, "explorer"), Some(0));
+        assert_eq!(rank(&explorer, "explorer.exe"), Some(0));
 
         let all = [it("CMD Helper", "helper", "", ""), cmd, notepad];
         let hits = sections(&all, "cmd", 1, &Config::default(), &Used::default(), 0);
