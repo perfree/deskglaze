@@ -330,7 +330,7 @@ pub struct Item {
 impl Item {
     /// id 是 AppsFolder 里的标识，path / args 是快捷方式指向的目标
     pub fn new(name: &str, id: &str, path: &str, args: &str) -> Item {
-        Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name), full: crate::pinyin::read(name), exe: if args.is_empty() { exe(path) } else { String::new() } }
+        Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name), full: crate::pinyin::read(name), exe: if args.is_empty() { exe(if path.is_empty() { id } else { path }) } else { String::new() } }
     }
     /// 开始菜单里固定的、应用列表里没有的快捷方式
     pub fn link(name: &str, path: &str) -> Item { Item { name: name.into(), py: initials(name), full: crate::pinyin::read(name), ..Item::file(path) } }
@@ -593,14 +593,20 @@ fn typo(word: &str, q: &str) -> bool {
     }
 }
 
-/// 搜索：名称、全拼、拼音首字母。正好是整个名称的排最前，其次是开头匹配的
+/// 搜索：名称、全拼、拼音首字母、程序名。正好是整个名称或程序名的排最前，其次是开头匹配的
 fn rank(i: &Item, q: &str) -> Option<u8> {
     let label = i.label();
     if label != i.name && label.to_lowercase().contains(q) { return Some(if label == q { 0 } else { 1 }); }
     let n = i.name.to_lowercase();
     let p = crate::pinyin::hit(&i.name, &i.full, q);
-    if n == q || p == Some(0) { Some(0) } else if n.starts_with(q) { Some(1) } else if p == Some(1) || i.py.starts_with(q) { Some(2) } else if n.contains(q) { Some(3) } else if p.is_some() || q.len() > 1 && i.py.contains(q) { Some(4) }
-    else if i.target.starts_with(PREFIX) && n.split(|c:char| !c.is_alphanumeric()).any(|w| typo(w,q)) { Some(5) } else { None }
+    let e = !i.exe.is_empty();
+    if n == q || p == Some(0) || e && (i.exe == q || q.strip_suffix(".exe") == Some(i.exe.as_str())) { Some(0) }
+    else if n.starts_with(q) { Some(1) }
+    else if p == Some(1) || i.py.starts_with(q) || e && i.exe.starts_with(q) { Some(2) }
+    else if n.contains(q) { Some(3) }
+    else if p.is_some() || q.len() > 1 && (i.py.contains(q) || e && i.exe.contains(q)) { Some(4) }
+    else if i.target.starts_with(PREFIX) && n.split(|c:char| !c.is_alphanumeric()).any(|w| typo(w,q)) { Some(5) }
+    else { None }
 }
 
 /// 频率衰减分：越久没用，次数的分量越轻（常用页与排序共用同一口径）
@@ -2933,5 +2939,30 @@ mod tests {
         assert_eq!(rename_scroll_nudge(R::new(20.0, 280.0, 720.0, 30.0), vp), None);
         assert_eq!(rename_scroll_nudge(R::new(20.0, 50.0, 720.0, 30.0), vp), Some(-12.0));
         assert_eq!(rename_scroll_nudge(R::new(20.0, 505.0, 720.0, 30.0), vp), Some(17.0));
+    }
+
+    #[test]
+    fn search_by_exe_name() {
+        let cmd = it("命令提示符", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe", "C:\\Windows\\system32\\cmd.exe", "");
+        let cmd_id_only = it("命令提示符", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe", "", "");
+        let notepad = it("记事本", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\notepad.exe", "C:\\Windows\\system32\\notepad.exe", "");
+        let with_args = it("帮助文档", "x\\help", "C:\\Windows\\cmd.exe", "/c help");
+
+        assert_eq!(cmd.exe, "cmd");
+        assert_eq!(cmd_id_only.exe, "cmd");
+        assert_eq!(with_args.exe, "");
+
+        assert_eq!(rank(&cmd, "cmd"), Some(0));
+        assert_eq!(rank(&cmd, "cmd.exe"), Some(0));
+        assert_eq!(rank(&cmd, "cm"), Some(2));
+        assert_eq!(rank(&cmd, ".exe"), None);
+        assert_eq!(rank(&notepad, "note"), Some(2));
+        assert_eq!(rank(&notepad, "pad"), Some(4));
+        assert_eq!(rank(&notepad, "p"), None);
+        assert_eq!(rank(&with_args, "cmd"), None);
+
+        let all = [it("CMD Helper", "helper", "", ""), cmd, notepad];
+        let hits = sections(&all, "cmd", 1, &Config::default(), &Used::default(), 0);
+        assert_eq!(hits[0].1, [1, 0]);
     }
 }
