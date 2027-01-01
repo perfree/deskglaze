@@ -8,7 +8,7 @@
 
 </div>
 
-- **轻量常驻**　采用 Rust 和 Win32 原生开发，日常内存占用约 **15–50 MB**，连续预览窗口或播放动画时可能更高。
+- **轻量常驻**　采用 Rust 和 Win32 原生开发，日常内存占用约 **15–50 MB**。安装的插件较多时，内存占用会相应增加。
 - **独立运行**　DeskGlaze 不替换或结束 `explorer.exe`，也不向它注入代码。若隐藏了系统任务栏，退出时会恢复原来的状态。
 - **自定义桌面**　可在每块屏幕上分别开关 Dock 和顶栏。预览 [14 种布局](docs/guide.md#布局)和 [23 套风格](docs/guide.md#整套风格)。
 - **快速启动**　把应用和文件夹拖进 Dock，用名称、拼音或首字母搜索应用。
@@ -25,6 +25,8 @@
 1. 在 **Windows 11 或 Windows 10 22H2** 上，推荐使用以 `setup.exe` 结尾的安装包，兼容 x64 和 ARM64。便携版按架构选择 `x64.zip` 或 `arm64.zip`，完整解压后运行 `deskglaze.exe`。
 2. 首次启动保留系统任务栏。引导中默认勾选「登录时自动启动」「允许控制管理员窗口」和「用 Dock 样式显示通知」，确认前可单独取消。
 3. 右键 Dock 或顶栏空白处打开「DeskGlaze 设置」，按 `Ctrl+F` 搜索选项。退出时选择「退出并恢复系统任务栏」。
+
+**界面语言**　支持简体中文、繁體中文、English、日本語、한국어、Français、Deutsch 和 Español。默认跟随 Windows 显示语言，未匹配时使用英语。可在首次引导或「设置 → 系统 → 常规 → 界面语言」中切换，立即生效。
 
 任务栏未恢复时，双击程序目录中的 `恢复系统任务栏.cmd`，或在该目录的 PowerShell 中运行 `.\deskglaze.exe --restore`。
 
@@ -48,6 +50,17 @@
 感谢每一位为 DeskGlaze 提交代码、完善文档和反馈问题的朋友。[查看全部贡献者](https://github.com/perfree/deskglaze/graphs/contributors)
 
 [![DeskGlaze 贡献者头像](https://contrib.rocks/image?repo=perfree/deskglaze)](https://github.com/perfree/deskglaze/graphs/contributors)
+
+## Star 趋势
+
+<p align="center">
+  <a href="https://www.star-history.com/?repos=perfree%2Fdeskglaze&amp;type=date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=perfree/deskglaze&amp;type=Date&amp;theme=dark">
+      <img src="https://api.star-history.com/svg?repos=perfree/deskglaze&amp;type=Date" alt="DeskGlaze 在 GitHub 上的 Star 数量变化趋势">
+    </picture>
+  </a>
+</p>
 
 ## 致谢与许可
 

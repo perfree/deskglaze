@@ -64,6 +64,7 @@ pub enum Resource {
     Volume,
     VolumePercent,
     Notification(usize),
+    Clipboard(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +101,12 @@ impl Visual {
             Some(Some("media.words")) => Resource::Words,
             Some(Some("audio.volume")) => Resource::Volume,
             Some(Some("audio.percent")) => Resource::VolumePercent,
+            Some(Some(s)) if s.starts_with("clipboard.") => Resource::Clipboard(
+                s.strip_prefix("clipboard.")?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n < 6)?,
+            ),
             Some(Some(s)) => Resource::Notification(
                 s.strip_prefix("notification.")?
                     .parse::<usize>()

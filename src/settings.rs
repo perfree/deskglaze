@@ -40,6 +40,7 @@ const LEAST: (f32, f32) = (716.0, 420.0);
 const WIDE: f32 = 820.0;
 /// 搜索框的输入焦点，与插件的键区分开
 pub const FIND: &str = "#find";
+pub const CLOCK_FORMAT: &str = "#clock_format";
 use crate::lang::tr;
 const TABS: [(&str, u32, u32); 14] = [
     ("nav.style", 0xE790, 0xBF5AF2),
@@ -149,6 +150,10 @@ struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, b
 /// 前 OLD 套的数值不要改：有人正用着。后面几套各有各的轮廓，不带配色
 #[cfg(test)]
 const OLD: usize = 15;
+fn material_alpha(style: u8) -> f32 {
+    match style { LIQUID => 0.24, CLEAR => 0.0, SOLID => 1.0, _ => 0.42 }
+}
+
 const fn fresh(name: &'static str, note: &'static str, (style, alpha): (u8, f32), radius: f32, bar: (u8, f32), float: (f32, f32), finish: u8) -> Preset {
     Preset { name, note, style, alpha, blur: 1.0, radius, margin: 0.0, bar, tile: true, look: 0, pill: 0, pal: 0, finish, float: Some(float) }
 }
@@ -818,10 +823,28 @@ impl Rows<'_> {
         (n, (self.w - 36.0 - 12.0 * (n - 1) as f32) / n as f32)
     }
     fn field(&mut self, t: &str, v: &str, on: bool, a: Act) {
+        self.text_field(t, v, on, a, false);
+    }
+    fn text_field(&mut self, t: &str, v: &str, on: bool, a: Act, compact: bool) {
         self.row();
         let g = self.g;
-        self.label(t);
-        let r = R::new(self.l(), self.y + 6.0, self.e() - self.l(), 26.0);
+        self.seen(t, "");
+        let x = self.x();
+        let available = self.e() - x;
+        let label = g.width(t, LABEL_SIZE, false).ceil() + 12.;
+        let left = field_start(available, self.l() - x, label, compact);
+        if let Some(w) = left {
+            g.text(t, R::new(x, self.y, w, CONTROL_ROW), LABEL_SIZE, false, Al::L, g.fg());
+        } else {
+            // 窄窗口保留完整说明，输入框换到下一行。
+            self.y += 6.;
+            for line in crate::panel::wrap_kept(g, t, LABEL_SIZE, available, usize::MAX).iter() {
+                g.text(line, R::new(x, self.y, available, 18.), LABEL_SIZE, false, Al::L, g.fg());
+                self.y += 18.;
+            }
+        }
+        let start = x + left.unwrap_or(0.);
+        let r = R::new(start, self.y + 6.0, self.e() - start, 26.0);
         g.fill(r, 7.0, g.track());
         if on { g.stroke(r.inset(0.5), 6.5, g.accent, 1.6); }
         let cx = self.cursor.draw(g, v, R::new(r.x + 9.0, r.y, r.w - 18.0, r.h), 12.5, false, on);
@@ -848,6 +871,11 @@ impl Rows<'_> {
         self.hit(b, drop_a);
         self.y += 38.0;
     }
+}
+
+fn field_start(width: f32, default: f32, label: f32, compact: bool) -> Option<f32> {
+    let left = if compact { (width - 196.).max(label) } else { default.max(label) };
+    (left + 100. <= width).then_some(left)
 }
 
 /// 方案文件，就是一份完整的配置
@@ -1535,6 +1563,8 @@ impl App {
             r.dots(t!("set.accent"), &cs, (!self.cfg.accent_auto).then_some(self.cfg.accent), |c| Act::Accent(c.unwrap_or(u32::MAX)));
             r.note(t!("set.accent.note"));
             r.pick(t!("set.font"), "font", &[t!("set.font.system"), t!("set.font.yahei"), t!("set.font.dengxian"), t!("set.font.song"), t!("set.font.kai")]);
+            let custom = self.cfg.font == 5 && !self.cfg.custom_font.is_empty();
+            r.choice_row(t!("set.font.custom"), if custom { &self.cfg.custom_font } else { t!("set.font.choose") }, custom, Act::PickFont);
             r.switch(t!("set.desk.ink"), t!("set.desk.ink.sub"), self.cfg.desk_ink, Act::Toggle("desk_ink"));
             r.pick(t!("set.win.btn"), "win_btn", &["macOS", "Windows"]);
             r.head(t!("set.ui"));
@@ -1598,7 +1628,7 @@ impl App {
                     "#prefs" => crate::dock::prefs_icon(g, q),
                     "#apps" => crate::dock::apps_icon(g, q),
                     "#logo" => crate::bar::logo(g, self.cfg.logo, q.x + q.w / 2.0, q.y + q.h / 2.0, g.fg(), 1.3),
-                    "#control" => g.glyph(0xE9E9, q, 18.0, g.fg()),
+                    "#control" => crate::bar::control_icon(g, q.x + q.w / 2.0, q.y + q.h / 2.0, 18.0, g.fg()),
                     "#bell" => g.glyph(0xEA8F, q, 18.0, g.fg()),
                     _ => if let Some(b) = bin(if k == "#bin" { "bin:0" } else { "bin:1" }) { g.image(&b, q, 1.0) },
                 }
@@ -1789,6 +1819,7 @@ impl App {
             r.head(t!("set.dock.dimensions"));
             r.slide(t!("set.icon.size"), "icon", pixels);
             r.slide(t!("set.icon.gap"), "gap", pixels);
+            r.slide(t!("set.divider.width"), "divider_width", pixels);
             r.slide(t!("set.dock.min"), "dock_w", |v| if v == 0.0 { t!("set.auto").into() } else { format!("{v:.0}%") });
             r.slide(t!("set.dock.extra"), "dock_h", pixels);
             r.slide(t!("set.radius"), "radius", |v| pc(v * 2.0));
@@ -1812,10 +1843,17 @@ impl App {
             if self.cfg.autohide {
                 r.pick(t!("set.dock.hide.when"), "hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
                 r.slide(t!("set.dock.hide.wait"), "hide_wait", |v| t!("set.dock.hide.secs", format!("{v:.1}")));
-            } else { r.switch(t!("set.dock.float"), t!("set.dock.float.sub"), self.cfg.dock_float, Act::Toggle("dock_float")); }
+            } else {
+                r.switch(t!("set.dock.float"), t!("set.dock.float.sub"), self.cfg.dock_float, Act::Toggle("dock_float"));
+                if self.cfg.dock_float {
+                    r.slide(t!("set.dock.visible"), "dock_visible", |v| format!("{v:.0}%"));
+                    r.note(t!("set.dock.visible.sub"));
+                }
+            }
             r.head(t!("set.actions"));
             r.switch(t!("set.dock.lock"), t!("set.dock.lock.sub"), self.cfg.dock_lock, Act::Toggle("dock_lock"));
             r.switch(t!("set.stack"), t!("set.stack.sub"), self.cfg.stack, Act::Toggle("stack"));
+            r.switch(t!("set.stack.hover"), t!("set.stack.hover.sub"), self.cfg.stack_hover, Act::Toggle("stack_hover"));
             r.flip(t!("set.wheel"), "wheel");
             self.task_actions(r);
             return;
@@ -1875,6 +1913,7 @@ impl App {
             r.flip(t!("set.bar.hide"), "bar_autohide");
             if self.cfg.bar_autohide {
                 r.pick(t!("set.dock.hide.when"), "bar_hide_when", &[t!("set.always"), t!("set.dock.hide.max"), t!("set.dock.hide.cover")]);
+                r.slide(t!("set.bar.reveal"), "bar_reveal_ms", |v| format!("{v:.0} ms"));
                 r.note(t!("set.bar.hide.note"));
                 r.switch(t!("set.bar.sliver"), t!("set.bar.sliver.sub"), self.cfg.bar_sliver, Act::Toggle("bar_sliver"));
             }
@@ -1923,11 +1962,20 @@ impl App {
         if r.sec == 3 {
             r.seen(t!("set.clock"), "");
             let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-            let base = self.cfg.clock.replace(":ss", "").replace(" {lunar}", "");
+            let focused = r.focus == Some(CLOCK_FORMAT);
+            let value = r.draft.filter(|_| focused).unwrap_or(&self.cfg.clock);
+            let format = value.trim();
+            let base = format.replace(":ss", "").replace(" {lunar}", "");
             let fs = crate::lang::CLOCKS.map(tr);
             r.tiles(3, &fs.map(|f| fmt_time(f, &t)), fs.iter().position(|f| base == *f), |i| Act::ClockFmt(fs[i]));
             r.shut();
-            r.switch(t!("set.secs"), t!("set.secs.sub"), self.cfg.secs(), Act::Toggle("secs"));
+            r.field(t!("set.clock.custom"), value, focused, Act::PlugFocus(CLOCK_FORMAT.into()));
+            r.info(t!("set.clock.preview"), &fmt_time(if format.is_empty() { &self.cfg.clock } else { format }, &t), None);
+            r.note(t!("set.clock.help"));
+            // 非标准秒位（如“ss 秒”）只能在格式框里修改，避免开关误改用户的分隔符。
+            if self.cfg.clock.contains("mm") && !self.cfg.clock.replace("mm:ss", "").contains('s') {
+                r.switch(t!("set.secs"), t!("set.secs.sub"), self.cfg.secs(), Act::Toggle("secs"));
+            }
             r.switch(t!("set.clock_lunar"), "", self.cfg.clock_lunar(), Act::Toggle("clock_lunar"));
             r.note(t!("set.time.note"));
             return;
@@ -2089,6 +2137,18 @@ impl App {
         r.flip(t!("set.apps.junk"), "apps_junk");
         if !self.cfg.hidden.is_empty() { let fg = r.g.fg(); r.btns(vec![(&t!("set.apps.unhide", self.cfg.hidden.len()), fg, Act::AppsUnhide)]); }
         r.note(t!("set.apps.note"));
+        r.head(t!("set.apps.custom"));
+        for path in &self.cfg.custom_apps {
+            r.row();
+            let file = crate::launcher::Item::file(path);
+            r.seen(&file.name, path);
+            let w = (r.e() - r.x() - 108.).max(0.);
+            r.g.text(&file.name, R::new(r.x(), r.y + 3., w, 21.), LABEL_SIZE, false, Al::L, r.g.fg());
+            r.g.text(path, R::new(r.x(), r.y + 24., w, 17.), 11., false, Al::L, r.g.fg2());
+            r.btn(R::new(r.e() - 96., r.y + 9., 96., 27.), t!("set.apps.remove"), r.g.fg(), Act::RemoveApp(path.clone()));
+            r.y += 46.;
+        }
+        r.btns(vec![(t!("set.apps.add"), r.g.fg(), Act::AddApps)]);
     }
 
     /// 文件夹展开面板的实时效果预览：拖动图标大小、间距、圆角、背景透明度滑块时逐帧同步展示
@@ -2195,6 +2255,15 @@ impl App {
             r.switch(t!("set.lunar"), t!("set.lunar.sub"), self.cfg.lunar, Act::Toggle("lunar"));
             r.switch(t!("set.cal_show"), t!("set.cal_show.sub"), self.cfg.cal_show, Act::Toggle("cal_show"));
             r.flip(t!("set.week_sun"), "week_sun");
+            r.flip(t!("set.cal.badges"), "cal_badges");
+            if self.cfg.cal_badges {
+                let sources = crate::caldav::sources();
+                let source = sources.iter().find(|s| s.enabled && s.id == self.cfg.badge_source);
+                if sources.iter().any(|s| s.enabled) {
+                    r.choice_row(t!("set.cal.source"), source.map_or(t!("set.cal.choose"), |s| s.name.as_str()), source.is_some(), Act::BadgeMenu);
+                }
+                r.note(t!("set.cal.badges.sub"));
+            }
             r.head(t!("cal.sec"));
             self.calendar_list(r);
             r.note(t!("cal.foot"));
@@ -2253,12 +2322,14 @@ impl App {
             _ => {}
         }
         r.head(t!("set.lang"));
-        let names: Vec<&str> = std::iter::once(t!("set.mode.auto")).chain(crate::lang::LANGS.iter().map(|l| l.1)).collect();
-        r.seg(t!("set.lang.pick"), r.l(), &names, Some(self.cfg.lang as usize), |i| Act::Pick("lang", i as u8));
+        r.dropdown(t!("set.lang.pick"), "lang", &crate::lang::OPTIONS);
         r.switch(t!("set.mac.names"), t!("set.mac.names.sub"), self.cfg.plugins.iter().any(|id| id == plugin::MAC_NAMES), Act::Plug(plugin::MAC_NAMES.into()));
         r.head(t!("tab.system"));
         r.flip(t!("set.taskbar"), "hide_taskbar");
         r.switch(t!("set.desk.dbl"), t!("set.desk.dbl.sub"), self.cfg.desk_dbl, Act::Toggle("desk_dbl"));
+        if self.cfg.desk_dbl {
+            r.switch(t!("set.desk.remember"), t!("set.desk.remember.sub"), self.cfg.desk_remember, Act::Toggle("desk_remember"));
+        }
         r.flip(t!("set.tray.host"), "tray_host");
         r.switch(t!("set.admin"), t!("set.admin.sub"), self.cfg.admin, Act::Toggle("admin"));
         if self.cfg.admin && crate::admin::stale() {
@@ -2507,6 +2578,8 @@ impl App {
     }
 
     fn tab_switcher(&self, r: &mut Rows) {
+        use crate::switcher::views::{View, NAMES};
+        let view = View::from_id(self.cfg.switcher_view);
         if r.sec == 0 {
             r.head_badge(t!("set.apps.open"), t!("set.experimental"));
             self.switcher_hotkey(r);
@@ -2520,9 +2593,41 @@ impl App {
                 r.switch(t!("set.switcher.skip_full"), t!("set.switcher.skip_full.sub"), self.cfg.alt_tab_skip_full, Act::Toggle("alt_tab_skip_full"));
             }
             r.head(t!("set.apps.view"));
+            r.dropdown(t!("set.switcher.view"), "switcher_view", &NAMES);
             r.pick(t!("set.material"), "switcher_style", &[t!("set.same.panel"), t!("set.frost"), t!("set.liquid.short"), t!("set.clear"), t!("set.solid")]);
             if self.cfg.switcher_style != 0 { r.slide(t!("set.tint"), "switcher_alpha", pc); }
-            r.slide(t!("set.radius"), "switcher_radius", auto_px);
+            if !view.full() { r.slide(t!("set.radius"), "switcher_radius", auto_px); }
+            return;
+        }
+        r.head(t!("set.switcher.view"));
+        r.seen(t!("set.switcher.view"), &NAMES.map(tr).join(" "));
+        r.bind("switcher_view");
+        let cols = if r.w >= 540. { 4 } else { 3 };
+        let width = (r.w - 36. - 8. * (cols - 1) as f32) / cols as f32;
+        let height = (width * 0.56).clamp(56., 90.) + 32.;
+        for (i, key) in NAMES.iter().enumerate() {
+            let q = R::new(r.cx + 18. + (i % cols) as f32 * (width + 8.),
+                r.y + (i / cols) as f32 * (height + 8.), width, height);
+            if !r.g.dry.get() && q.y < r.bot && q.y + q.h > r.top {
+                let selected = i == self.cfg.switcher_view as usize;
+                let g = r.g;
+                g.fill(q, 10., if selected { opacity(g.accent, 0.16) } else if r.over(q) { g.hover() } else { g.card() });
+                if selected { g.stroke(q.inset(0.8), 9., g.accent, 1.6); }
+                crate::switcher::views::sample(g, View::from_id(i as u8),
+                    R::new(q.x + 6., q.y + 6., width - 12., height - 34.), self.cfg.switcher_side == 1);
+                let label = tr(key);
+                let size = if g.width(label, 12., selected) > width - 6. { 10.5 } else { 12. };
+                g.text(label, R::new(q.x + 2., q.y + height - 27., width - 4., 24.), size, selected, Al::C, g.fg());
+            }
+            r.hit(q, Act::Pick("switcher_view", i as u8));
+        }
+        r.y += NAMES.len().div_ceil(cols) as f32 * (height + 8.);
+        if view == View::Sidebar {
+            r.pick(t!("set.position"), "switcher_side", &[t!("set.left.side"), t!("set.right.side")]);
+        }
+        if view == View::Icons { r.note(t!("set.switcher.icons.note")); }
+        if view != View::Grid {
+            r.note(t!("set.switcher.note"));
             return;
         }
         r.slide(t!("set.switcher.size"), "switcher_w", px);
@@ -2636,6 +2741,10 @@ impl App {
         if r.log.is_none() { self.apps_key(r); }
         self.hotkey_row(r, t!("set.hotkey.clips"), crate::island::CLIPS_KEY);
         if !self.isle_clips_available() { r.note(t!("set.hotkey.clips.need")); }
+        r.switch(t!("set.hotkey.winv"), t!("set.hotkey.winv.sub"), self.cfg.win_v, Act::Toggle("win_v"));
+        if self.cfg.win_v {
+            r.switch(t!("set.hotkey.winv.paste"), t!("set.hotkey.winv.paste.sub"), self.cfg.win_v_paste, Act::Toggle("win_v_paste"));
+        }
         r.switch(t!("set.hotkey.dock"), t!("set.hotkey.dock.sub"), self.cfg.dock_numbers, Act::Toggle("dock_numbers"));
         let plugs: Vec<(String, String)> = self.plugins.list.iter().filter(|p| p.on && p.panel == "custom").map(|p| (p.id.clone(), p.name.clone())).collect();
         if !plugs.is_empty() {
@@ -2855,6 +2964,7 @@ impl App {
         // 分类和商店的是同一套
         let ups = tips.values().filter(|t| t.up.is_some()).count();
         if !oops.is_empty() { r.note(&oops); }
+        r.note(t!("set.plugins.resources"));
         // 选着的那一类可能随着最后一个插件卸载、更新完没有了
         let pick = if r.plug == HAVE || r.plug == UP && ups > 0 || kinds.iter().any(|k| k.0 == r.plug) { r.plug } else { "" };
         if !kind.is_empty() {
@@ -3135,6 +3245,11 @@ impl App {
         if !x.version.is_empty() { r.info(t!("set.plugins.ver"), &x.version, None); }
         r.end();
         if let Some(oops) = oops { r.note(&oops); }
+        // 展开页只展示摘要。即使隐藏了顶栏，也能从插件详情打开完整编辑面板。
+        if x.on && x.isle_expanded && x.panel == "custom" && !x.too_new() {
+            r.btns(vec![(t!("menu.plugin.panel"), r.g.fg(), Act::PlugOpen(x.id.clone()))]);
+            r.end();
+        }
         let mut group_parent: Option<&str> = None;
         let mut group_top = 0.0f32;
         let mut group_bot = 0.0f32;
@@ -3145,10 +3260,22 @@ impl App {
             }
         };
         let shown = x.fields_shown(|k| self.cfg.val(&x.id, k));
-        for (fi, f) in x.fields.iter().enumerate() {
+        let multi = |r: &mut Rows| r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
+        let mut multi_shown = false;
+        for (fi, root) in x.field_rows() {
+            let f = &x.fields[fi];
             if !shown.get(fi).copied().unwrap_or(false) { continue; }
-            let is_sub = !f.when.is_empty();
-            let parent = f.when.first().map(|(k, _)| k.as_str());
+            if f.isle_multi {
+                if !multi_shown {
+                    flush_group(r, &mut group_parent, group_top, group_bot);
+                    r.sub = false;
+                    multi(r);
+                    multi_shown = true;
+                }
+                if !self.cfg.isle_multi { continue; }
+            }
+            let parent = if f.isle_multi { Some(":isle_multi") } else { root.map(|i| x.fields[i].key.as_str()) };
+            let is_sub = parent.is_some();
             if group_parent != parent {
                 flush_group(r, &mut group_parent, group_top, group_bot);
             }
@@ -3180,7 +3307,7 @@ impl App {
                         let ph = opts.iter().find(|(_, val)| val.is_empty()).map(|(label, _)| label.as_str());
                         r.field_combo(&f.name, cur, ph, focused, Act::PlugFocus(k.clone()), Act::PlugFieldDrop(k));
                     } else {
-                        r.field(&f.name, cur, focused, Act::PlugFocus(k));
+                        r.text_field(&f.name, cur, focused, Act::PlugFocus(k), x.is_provider());
                     }
                 }
             }
@@ -3190,6 +3317,13 @@ impl App {
                     group_top = r.last;
                 }
                 group_bot = r.y;
+            }
+            // 跟在提供者的双行歌词选项下，切换灵动岛插件时沿用同一个开关。
+            if v == "{lyric}" && matches!(f.ctl, Ctl::Choice(_)) && x.is_provider() && x.may("media") {
+                r.sub = true;
+                r.switch(t!("set.isle.lyric.progress"), t!("set.isle.lyric.progress.sub"),
+                    self.cfg.isle_lyric_progress, Act::Toggle("isle_lyric_progress"));
+                if is_sub { group_bot = r.y; }
             }
         }
         flush_group(r, &mut group_parent, group_top, group_bot);
@@ -3245,14 +3379,21 @@ impl App {
             let active = self.plugins.isle().is_some_and(|p| p.id == x.id);
             if x.on && !active { r.btns(vec![(t!("set.isle.select"), r.g.fg(), Act::PlugSet(plugin::PROVIDER.into(), x.id.clone()))]); }
             if active { r.note(t!("set.isle.active")); }
-            r.switch(t!("set.isle.multi"), t!("set.isle.multi.sub"), self.cfg.isle_multi, Act::Toggle("isle_multi"));
+            if !multi_shown { multi(r); }
             r.switch(t!("set.isle.fullscreen"), t!("set.isle.fullscreen.sub"), self.cfg.isle_fullscreen, Act::Toggle("isle_fullscreen"));
             r.switch(t!("set.isle.motion"), t!("set.isle.motion.sub"), self.cfg.isle_motion, Act::Toggle("isle_motion"));
-            r.switch(t!("set.isle.shots"), t!("set.isle.shots.sub"), self.cfg.isle_shots, Act::Toggle("isle_shots"));
+            r.dropdown(t!("set.isle.shots"), "isle_shot_secs", &["set.off", "set.sec.1", "set.sec.2", "set.sec.3", "set.sec.4", "set.sec.5"]);
+            r.note(t!("set.isle.shots.sub"));
             r.switch(t!("set.isle.timers"), t!("set.isle.timers.sub"), self.cfg.isle_timers, Act::Toggle("isle_timers"));
             r.pick(t!("set.isle.dark"), "isle_dark_scope", &[t!("set.isle.dark.both"), t!("set.isle.dark.apps"), t!("set.isle.dark.system")]);
             let smart = self.cfg.val(plugin::ISLE_PREFS, plugin::ISLE_SMART) != Some("0");
-            if active { self.hotkey_row(r, t!("set.hotkey.clips"), crate::island::CLIPS_KEY); }
+            if active {
+                self.hotkey_row(r, t!("set.hotkey.clips"), crate::island::CLIPS_KEY);
+                r.switch(t!("set.hotkey.winv"), t!("set.hotkey.winv.sub"), self.cfg.win_v, Act::Toggle("win_v"));
+                if self.cfg.win_v {
+                    r.switch(t!("set.hotkey.winv.paste"), t!("set.hotkey.winv.paste.sub"), self.cfg.win_v_paste, Act::Toggle("win_v_paste"));
+                }
+            }
             r.switch(t!("set.isle.smart"), t!("set.isle.smart.sub"), smart, Act::PlugSet(plugin::ISLE_SMART.into(), if smart { "0" } else { "1" }.into()));
             self.isle_order(r);
             self.isle_hush(r);
@@ -3505,7 +3646,7 @@ impl App {
                 let tag = badge_tag(e, w);
                 if !compact {
                     let ink = g.ink.replace(1);
-                    let meta = format!("{} · {}", by(e), t!("set.store.times", store::times(e.installs, crate::lang::zh())));
+                    let meta = format!("{} · {}", by(e), t!("set.store.times", store::times(e.installs)));
                     r.maker(R::new(x, y + 30.0, w, 17.0), &meta, e.page());
                     g.ink.set(ink);
                 }
@@ -3572,7 +3713,7 @@ impl App {
                     g.text(t, q, 10.5, true, Al::C, rgba(0x3A2500, 1.0));
                 }
                 {
-                    let t = t!("set.store.times", store::times(e.installs, crate::lang::code() == "zh"));
+                    let t = t!("set.store.times", store::times(e.installs));
                     let w = g.width(&t, 10.5, false) + 16.0;
                     let q = R::new(c.x + 8.0, c.y + ph - 28.0, w, 20.0);
                     g.fill(q, 10.0, rgba(0, 0.55));
@@ -3736,7 +3877,7 @@ impl App {
         let tx = iq.x + iq.w + 12.0;
         let tw = (bt.x - tx - 14.0).max(80.0);
         g.text(&e.name, R::new(tx, c.y + ph + 15.0, tw, 22.0), GROUP_TITLE, true, Al::L, g.fg());
-        let sub = [by, kind_label.clone(), t!("set.store.times", store::times(e.installs, crate::lang::code() == "zh"))].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        let sub = [by, kind_label.clone(), t!("set.store.times", store::times(e.installs))].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
         g.text(&sub, R::new(tx, c.y + ph + 40.0, tw, 18.0), 12.0, false, Al::L, g.fg2());
         r.y = c.y + c.h + 12.0;
 
@@ -3866,7 +4007,7 @@ impl App {
             r.info(t!("set.plugins.ver"), &ver, None);
         }
         r.info(t!("set.store.kind"), &kind_label, None);
-        r.info(t!("set.store.times.label"), &store::times(e.installs, crate::lang::code() == "zh"), None);
+        r.info(t!("set.store.times.label"), &store::times(e.installs), None);
         let bytes = e.pick.as_ref().map_or_else(|| e.files.iter().map(|f| f.size).sum::<usize>(), |pk| pk.pack.size);
         let size_text = if bytes >= 1 << 20 { format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0)) } else if bytes >= 1024 { format!("{:.1} KB", bytes as f64 / 1024.0) } else { format!("{bytes} B") };
         r.info(t!("set.store.size"), &size_text, None);
@@ -3995,6 +4136,7 @@ impl App {
     fn show_prefs(&mut self, first: bool) {
         // 设置窗口只在主位的屏上
         if self.away() { return self.home(|a| a.show_prefs(first)); }
+        self.close_win_v_clips();
         self.pop_fx();
         let fresh = self.prefs.is_none();
         if fresh {
@@ -4132,6 +4274,17 @@ impl App {
         let draft = p.draft.take();
         p.cursor = input::Cursor::default();
         unsafe { let _ = ImmAssociateContextEx(hwnd, Default::default(), 0); }
+        if k == CLOCK_FORMAT {
+            let format = draft.as_deref().unwrap_or_default().trim();
+            if format.is_empty() || format == self.cfg.clock {
+                self.draw_prefs_now();
+            } else {
+                let old = self.cfg.clone();
+                self.cfg.clock = format.into();
+                self.apply(&old);
+            }
+            return true;
+        }
         if let Some((id, field)) = cal_target(&k) {
             let src = crate::caldav::sources().into_iter().find(|s| s.id == id);
             let mut changed = false;
@@ -4202,6 +4355,15 @@ impl App {
     pub fn edit(&mut self, action: input::Edit) {
         let Some(p) = self.prefs_mut() else { return };
         let reading = matches!(action, input::Edit::Copy | input::Edit::SelectAll);
+        if p.focus.as_deref() == Some(CLOCK_FORMAT) {
+            let mut value = p.draft.take().unwrap_or_else(|| self.cfg.clock.clone());
+            if let Some(p) = self.prefs_mut() {
+                p.cursor.edit(&mut value, action, 128);
+                value.retain(|c| !c.is_control());
+                p.draft = Some(value);
+            }
+            return self.draw_prefs_now();
+        }
         if let Some((id, field)) = p.focus.as_deref().and_then(cal_target) {
             let mut v = p.draft.clone().unwrap_or_else(|| cal_value(id, field));
             let limit = if field == "url" { 2048 } else { 300 };
@@ -4335,6 +4497,7 @@ impl App {
                             crate::config::log(&format!("日历：删除来源失败 {e}"));
                             return self.draw_prefs_now();
                         }
+                        if self.cfg.badge_source == id { self.cfg.badge_source.clear(); self.save_cfg(); }
                         crate::caldav::refresh(self.ctl.0 as isize);
                         if let Some(p) = self.prefs_mut() { if p.cal_src == id { p.cal_src.clear(); } p.focus = None; p.draft = None; p.cal_auth = false; p.scroll = 0.0; }
                         self.calendar_timer();
@@ -4494,8 +4657,7 @@ impl App {
                 if k == "motion_style" { self.glide.put("motion-demo", 0.0); }
                 if k == "palette" { self.cfg.set_pal(i); } else if let Some((v, _)) = self.cfg.pick(k) { *v = i; }
                 // 换材质时给一个合适的起始浓度，之后可再细调
-                let a = |s: u8| match s { LIQUID => 0.24, CLEAR => 0.0, SOLID => 1.0, _ => 0.42 };
-                if k == "style" { self.cfg.alpha = a(i); self.cfg.blur = 1.0; }
+                if k == "style" { self.cfg.alpha = material_alpha(i); self.cfg.blur = 1.0; }
                 let b = |s: u8| match s { LIQUID => 0.70, CLEAR => 0.45, SOLID => 1.0, _ => 0.80 };
                 if k == "panel_style" && i > 0 { self.cfg.panel_alpha = b(i - 1); }
                 if k == "apps_view" { if let Some(p) = self.prefs.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) { (p.tab, p.scroll) = (0, 0.0); p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
@@ -4505,7 +4667,7 @@ impl App {
                 }
                 if k == "apps_style" && i > 0 { self.cfg.apps_alpha = b(i - 1); }
                 if k == "switcher_style" && i > 0 { self.cfg.switcher_alpha = b(i - 1); }
-                if k == "bar_style" && i > 0 { self.cfg.bar_alpha = a(i - 1); }
+                if k == "bar_style" && i > 0 { self.cfg.bar_alpha = material_alpha(i - 1); }
             }
             Act::SwitcherKey(on) => {
                 if self.cfg.alt_tab == on { return; }
@@ -4527,6 +4689,8 @@ impl App {
             Act::Layout(i) => { self.undo_look = None; if self.undo.is_none() { self.undo = Some(old.clone()); } crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg); }
             Act::IconReset => { self.cfg.icons.clear(); self.cfg.pins.iter_mut().for_each(|p| p.icon.clear()); }
             Act::AppsUnhide => self.cfg.hidden.clear(),
+            Act::RemoveApp(path) => self.cfg.custom_apps.retain(|p| p != &path),
+            Act::BadgeSource(id) => self.cfg.badge_source = id,
             Act::PickDotColor => {
                 let Some(owner) = self.prefs_mut().map(|p| p.surf.hwnd.0 as isize) else { return };
                 let ui = self.ctl.0 as isize;
@@ -4621,6 +4785,7 @@ fn validate_plug_text_visible(plugins: &[plugin::Plugin], cfg: &Config, id: &str
         .unwrap_or(false)
 }
 fn validate_plug_focus(plugins: &[plugin::Plugin], cfg: &Config, page: &str, store_src: usize, k: &str) -> bool {
+    if k == CLOCK_FORMAT { return page.is_empty(); }
     if k == FIND || k == feedback::FOCUS || crate::dav::mine(k) || cal_target(k).is_some() { return true; }
     if page == crate::store::PAGE { return k == "find" || (k == "url" && store_src == 5); }
     if page.is_empty() || page.starts_with(':') { return false; }
@@ -4651,6 +4816,13 @@ fn validate_plug_set(plugins: &[plugin::Plugin], cfg: &Config, page: &str, k: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_fields_keep_their_full_labels() {
+        assert_eq!(field_start(690., 214., 243., true), Some(494.));
+        assert_eq!(field_start(400., 142., 243., true), Some(243.));
+        assert_eq!(field_start(320., 142., 243., true), None);
+        assert_eq!(field_start(690., 214., 155., false), Some(214.));
+    }
     #[test]
     fn plugin_toggle_only_hits_the_switch() {
         let row = R::new(18., 50., 500., 56.);
@@ -4762,6 +4934,17 @@ mod tests {
         assert_eq!(Config::parse(&c.text()).zones, c.zones);
         c.flip_user();
         assert_eq!(c.zones[0], left);
+    }
+    #[test]
+    fn dock_margin_and_material_reset() {
+        assert_eq!(Config::parse("margin=140").margin, 100.0);
+        assert_eq!(Config::parse("margin=65").margin, 65.0);
+        for (style, expected) in [(FROST, 0.42), (LIQUID, 0.24), (CLEAR, 0.0), (SOLID, 1.0)] {
+            let mut o = Opts { style, bar_style: style + 1, ..Opts::default() };
+            onboarding::reset(&mut o, "alpha");
+            onboarding::reset(&mut o, "bar_alpha");
+            assert_eq!((o.alpha, o.bar_alpha), (expected, expected));
+        }
     }
     #[test]
     fn presets() {

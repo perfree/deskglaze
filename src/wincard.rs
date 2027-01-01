@@ -83,6 +83,14 @@ pub(crate) fn shot_bitmap(cache: &ShotBitmaps, g: &Gfx, hwnd: isize) -> Option<I
     cached_shot(cache, hwnd, tasks::shot(hwnd), |w, h, px| g.bitmap_wh(w, h, px))
 }
 
+/// 只计本帧实际上传的截图。小批量沿用常规位图，大批量才付出动态纹理的创建成本。
+pub(crate) fn page_shot(cache: &ShotBitmaps, g: &Gfx, hwnd: isize, uploads: &mut usize) -> Option<ID2D1Bitmap> {
+    cached_shot(cache, hwnd, tasks::shot(hwnd), |w, h, px| {
+        *uploads += 1;
+        if *uploads <= 8 { g.bitmap_wh(w, h, px) } else { g.switcher_bitmap(w, h, px) }
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct CardCache {
     pub shot_bmps: ShotBitmaps,
@@ -90,6 +98,13 @@ pub struct CardCache {
 }
 
 impl CardCache {
+    pub(crate) fn icon(&self, hwnd: isize, load: impl FnOnce() -> Option<ID2D1Bitmap>) -> Option<ID2D1Bitmap> {
+        if let Some(b) = self.icon_bmps.borrow().get(&hwnd) { return Some(b.clone()); }
+        let b = load()?;
+        self.icon_bmps.borrow_mut().insert(hwnd, b.clone());
+        Some(b)
+    }
+
     pub fn clear(&self) {
         self.shot_bmps.borrow_mut().clear();
         self.icon_bmps.borrow_mut().clear();
@@ -278,9 +293,10 @@ pub fn icon_for_card(app: &App, card: &Card) -> Option<ID2D1Bitmap> {
 pub fn draw_card(
     g: &Gfx,
     card: &Card,
+    title: &str,
     r: R,
     vis: CardVisual,
-    cache: &CardCache,
+    load_shot: impl FnOnce(isize) -> Option<ID2D1Bitmap>,
     load_icon: impl FnOnce() -> Option<ID2D1Bitmap>,
     want_thumb: bool,
     thumbs: &mut Vec<(isize, R, bool)>,
@@ -306,20 +322,13 @@ pub fn draw_card(
         crate::dock::prefs_icon(g, ir);
         None
     } else {
-        let cached = cache.icon_bmps.borrow().get(&card.hwnd).cloned();
-        let ic = cached.or_else(|| {
-            let loaded = load_icon();
-            if let Some(b) = &loaded {
-                cache.icon_bmps.borrow_mut().insert(card.hwnd, b.clone());
-            }
-            loaded
-        });
+        let ic = load_icon();
         if let Some(b) = &ic { g.image(b, ir, 1.0); }
         ic
     };
 
     let title_w = r.w - PAD * 2.0 - 22.0 - if vis.show_close { 22.0 } else { 0.0 };
-    g.text(&card.title, R::new(r.x + PAD + 22.0, r.y + 3.0, title_w, 22.0), 12.0, vis.selected, Al::L, fg);
+    g.text(title, R::new(r.x + PAD + 22.0, r.y + 3.0, title_w, 22.0), 12.0, vis.selected, Al::L, fg);
 
     if vis.show_close {
         g.circle(c.x + 10.0, c.y + 10.0, 8.5, if vis.hover_close { rgba(0xFF5F57, 1.0) } else { g.hover() });
@@ -361,7 +370,7 @@ pub fn draw_card(
                     g.image(ic, R::new(t.x + t.w / 2. - 16., t.y + t.h / 2. - 16., 32., 32.), 0.92);
                 }
             } else {
-                if let Some(b) = shot_bitmap(&cache.shot_bmps, g, hwnd) {
+                if let Some(b) = load_shot(hwnd) {
                     let sz = unsafe { b.GetPixelSize() };
                     let (pw, ph) = (sz.width as f32, sz.height as f32);
                     if pw > 0.0 && ph > 0.0 {

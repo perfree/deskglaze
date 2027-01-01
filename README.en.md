@@ -8,7 +8,7 @@
 
 </div>
 
-- **Lightweight.** Built with Rust and Win32, DeskGlaze uses about **15–50 MB** of memory in everyday use. Repeated window previews and animations can raise usage.
+- **Lightweight.** Built with Rust and Win32, DeskGlaze uses about **15–50 MB** of memory in everyday use. Usage goes up as you install more plugins.
 - **Runs alongside Explorer.** DeskGlaze runs independently without replacing, stopping or injecting code into `explorer.exe`. If you hide the Windows taskbar, DeskGlaze restores its previous state when you quit.
 - **Customize your desktop.** Show or hide the Dock and top bar on each display. Preview [14 layouts](docs/guide.en.md#layout) and [23 themes](docs/guide.en.md#themes).
 - **Launch apps.** Pin apps and folders by dragging them onto the Dock. Search by name, Pinyin or initials.
@@ -25,6 +25,8 @@
 1. On **Windows 11 or Windows 10 22H2**, download the installer ending in `-setup.exe` for either x64 or ARM64. For a portable copy, extract the entire `-x64.zip` or `-arm64.zip` archive and run `deskglaze.exe`.
 2. The Windows taskbar stays visible on first launch. Quick start preselects **Start when I sign in**, **Allow control of administrator windows**, and **Show notifications in the Dock style**. You can clear any of them before confirming.
 3. Right-click an empty area of the Dock or top bar to open **DeskGlaze settings**. Press `Ctrl+F` to find an option. To exit, choose **Quit and restore the taskbar** from the same menu.
+
+**Display language.** Choose 简体中文, 繁體中文, English, 日本語, 한국어, Français, Deutsch or Español in Quick start or **Settings → System → General → Display language**. Changes take effect immediately. By default, DeskGlaze follows the Windows display language and uses English if there’s no match.
 
 If the taskbar stays hidden, double-click `恢复系统任务栏.cmd` in the program folder or run `.\deskglaze.exe --restore` there in PowerShell.
 
@@ -48,6 +50,17 @@ No account is required. The Dock, app search and window switching work offline.
 Thank you to everyone who contributed code, improved the documentation or reported issues. [View all contributors](https://github.com/perfree/deskglaze/graphs/contributors)
 
 [![DeskGlaze contributors](https://contrib.rocks/image?repo=perfree/deskglaze)](https://github.com/perfree/deskglaze/graphs/contributors)
+
+## Star history
+
+<p align="center">
+  <a href="https://www.star-history.com/?repos=perfree%2Fdeskglaze&amp;type=date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=perfree/deskglaze&amp;type=Date&amp;theme=dark">
+      <img src="https://api.star-history.com/svg?repos=perfree/deskglaze&amp;type=Date" alt="GitHub stars for DeskGlaze over time">
+    </picture>
+  </a>
+</p>
 
 ## Credits and license
 

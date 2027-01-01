@@ -81,6 +81,20 @@ fn event_days(e: &crate::caldav::Event) -> (i64, i64) {
     let end = crate::caldav::day_of_at(e.end - 1, crate::caldav::offset_at(e.end - 1)).max(start);
     (start, end)
 }
+// 只接受所选订阅里有明确标记的全天事件。个人日程、普通周末、模糊标题仍只画日程点。
+fn holiday_badge(e: &crate::caldav::Event, source: &str) -> Option<&'static str> {
+    if source.is_empty() || e.source_id != source || !e.all_day { return None; }
+    let title = e.title.trim();
+    let tag = title.split_whitespace().next_back()?;
+    match tag {
+        "假期" | "放假" | "休息日" | "调休休息" | "休" => Some("休"),
+        "补班" | "调休上班" | "班" => Some("班"),
+        _ if title.starts_with("【休】") || title.starts_with("[休]") => Some("休"),
+        _ if title.starts_with("【班】") || title.starts_with("[班]") => Some("班"),
+        _ => None,
+    }
+}
+
 fn prev_month(y: i32, m: i32) -> (i32, i32) { if m == 1 { (y - 1, 12) } else { (y, m - 1) } }
 fn next_month(y: i32, m: i32) -> (i32, i32) { if m == 12 { (y + 1, 1) } else { (y, m + 1) } }
 fn prev_days(y: i32, m: i32) -> i32 { let (py, pm) = prev_month(y, m); days(py, pm) }
@@ -304,9 +318,16 @@ impl App {
         let (yr, mo) = (k.div_euclid(12), k.rem_euclid(12) + 1);
         let x0 = M + 14.0;
         let mut y = M + 16.0;
-        let ev = if self.cfg.cal_show { crate::caldav::events() } else { vec![] };
+        let show_badges = self.cfg.cal_badges && !self.cfg.badge_source.is_empty();
+        let ev = if self.cfg.cal_show || show_badges { crate::caldav::events() } else { vec![] };
         let today = day_num(t.wYear as i32, t.wMonth as i32, t.wDay as i32);
         let spans: Vec<(i64, i64)> = ev.iter().map(event_days).collect();
+        let mut badges = Vec::new();
+        if show_badges {
+            for (e, &span) in ev.iter().zip(&spans) {
+                if let Some(tag) = holiday_badge(e, &self.cfg.badge_source) { badges.push((span, tag)); }
+            }
+        }
         // 选中的日期：只要还在当前网格里（含前后月份补位的格子）就保留；
         // 翻月后选中的日期不在网格里，就回到今天或本月 1 号。
         let in_grid = |d: i64| {
@@ -371,7 +392,7 @@ impl App {
             if !is_selected && r.has(mx, my) { g.circle(cx, cy, cr, g.hover()); }
             let (s, col) = if d < 1 { (prev + d, C { a: 0.25, ..g.fg() }) } else if d > n { (d - n, C { a: 0.25, ..g.fg() }) }
                 else { (d, if is_selected { rgba(0xFFFFFF, 1.0) } else if is_today { rgba(0xFF3B30, 1.0) } else if matches!((c as usize + ws) % 7, 0 | 6) { g.fg2() } else { g.fg() }) };
-            let has_event = spans.iter().any(|(from, to)| *from <= day && day <= *to);
+            let has_event = self.cfg.cal_show && spans.iter().any(|(from, to)| *from <= day && day <= *to);
             g.text(&s.to_string(), R::new(r.x, r.y + 2.0, r.w, 18.0), 13.0, is_selected || is_today, Al::C, col);
             if lunar {
                 let k = k + if d < 1 { -1 } else if d > n { 1 } else { 0 };
@@ -379,13 +400,20 @@ impl App {
                 let lc = if is_selected { rgba(0xFFFFFF, 0.7) } else if fest { C { a: col.a, ..g.accent } } else { C { a: col.a * 0.55, ..col } };
                 g.text(&lt, R::new(r.x, r.y + 25.0, r.w, 12.0), 9.5, false, Al::C, lc);
             }
+            let mut marks = badges.iter().filter(|((from,to),_)| *from <= day && day <= *to).map(|x| x.1);
+            if let Some(tag) = marks.next().filter(|t| marks.all(|other| other == *t)) {
+                let color = if tag == "班" { 0x006DD9 } else { 0xD72B26 };
+                let badge = R::new(r.x + r.w - 13., r.y, 13., 13.);
+                g.fill(badge, 4., rgba(color, 1.));
+                g.text(tag, badge, 9., true, Al::C, rgba(0xFFFFFF, 1.));
+            }
             if has_event { g.circle(cx, r.y + if lunar { 23.0 } else { rh - 6.0 }, if lunar { 1.7 } else { 2.0 }, if is_selected { rgba(0xFFFFFF, 0.9) } else { rgba(0xFF453A, 0.9) }); }
         }
         g.clip(None);
         if turn < 1.0 { g.unlayer(); }
         let mut bottom = y + 6.0 * rh + 4.0;
-        let day_events: Vec<_> = ev.iter().zip(spans.iter()).filter(|(_, (from, to))| *from <= selected && selected <= *to).map(|(e, _)| e).collect();
-        if !ev.is_empty() {
+        if self.cfg.cal_show && !ev.is_empty() {
+            let day_events: Vec<_> = ev.iter().zip(spans.iter()).filter(|(_, (from, to))| *from <= selected && selected <= *to).map(|(e, _)| e).collect();
             g.fill(R::new(x0, bottom - 2.0, w - 36.0, 1.0), 0.0, g.line());
             bottom += 7.0;
             let heading = crate::config::fmt_time(t!("date.day"), &sel_t(sy, sm, sd));
@@ -452,7 +480,24 @@ mod tests {
         assert_eq!(exit_progress(0.321, 23), 1.0);
     }
     fn ev(start: i64, end: i64) -> crate::caldav::Event {
-        crate::caldav::Event { title: String::new(), calendar: String::new(), start, end, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() }
+        crate::caldav::Event { title: String::new(), calendar: String::new(), start, end, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }
+    }
+    #[test]
+    fn holiday_badges_only_use_explicit_all_day_events_from_the_selected_source() {
+        let mut e = ev(4 * 86400, 13 * 86400);
+        e.title = "春节 假期".into();
+        e.source_id = "cn".into();
+        assert_eq!(holiday_badge(&e, "cn"), None);
+        e.all_day = true;
+        assert_eq!(event_days(&e), (4, 12));
+        assert_eq!(holiday_badge(&e, "personal"), None);
+        assert_eq!(holiday_badge(&e, "cn"), Some("休"));
+        e.title = "春节 补班".into();
+        assert_eq!(holiday_badge(&e, "cn"), Some("班"));
+        for title in ["周末加班", "请假", "春节", "调休", "补班提醒"] {
+            e.title = title.into();
+            assert_eq!(holiday_badge(&e, "cn"), None);
+        }
     }
     #[test]
     fn event_end_day_uses_the_offset_at_the_end_instant() {

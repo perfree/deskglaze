@@ -25,7 +25,7 @@ pub(super) fn alert(h: &Headset) -> Flash {
 impl App {
     pub(super) fn sync_headsets(&mut self) {
         let wanted = self.island.is_some()
-            && self.feat("headset")
+            && self.module_on("show_audio") && self.feat("headset")
             && self.plugins.isle().is_some_and(|p| p.may("devices") && p.may("audio") && p.may("island"));
         if !wanted {
             self.isle.headsets = None;

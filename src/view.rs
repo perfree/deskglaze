@@ -367,6 +367,8 @@ impl App {
     }
 
     pub fn draw_bars(&mut self) { self.each(|a| a.draw_bar()); }
+    /// 所有顶栏只补画一部分
+    pub fn draw_bars_in(&mut self, part: crate::bar::Part) { self.each(|a| a.draw_bar_in(Some(part))); }
     /// 所有顶栏下一帧都重画
     pub fn dirty_bars(&mut self) { self.each(|a| a.bar.dirty = true); }
     /// 所有 Dock 下一帧都重画

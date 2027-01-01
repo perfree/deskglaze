@@ -34,15 +34,16 @@ impl Item {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Field { Args, Directory }
+pub enum Field { Args, Directory, Name }
 
 impl Field {
-    pub fn next(self) -> Self { if self == Self::Args { Self::Directory } else { Self::Args } }
+    pub fn next(self) -> Self { match self { Self::Args => Self::Directory, Self::Directory => Self::Args, Self::Name => Self::Name } }
 }
 
 #[derive(Clone, Debug)]
 pub struct Draft {
     original: Pin,
+    alias: String,
     args: String,
     cwd: String,
     pub focus: Field,
@@ -51,19 +52,23 @@ pub struct Draft {
 
 impl Draft {
     pub fn new(pin: Pin) -> Self {
-        Self { args: pin.args.clone(), cwd: pin.cwd.clone(), original: pin, focus: Field::Args, error: None }
+        Self { args: pin.args.clone(), cwd: pin.cwd.clone(), alias: pin.alias.clone(), original: pin, focus: Field::Args, error: None }
+    }
+
+    pub fn rename(pin: Pin) -> Self {
+        Self { focus: Field::Name, ..Self::new(pin) }
     }
 
     fn edit(&mut self, cursor: &Cursor, action: Edit) {
         self.error = None;
-        let value = match self.focus { Field::Args => &mut self.args, Field::Directory => &mut self.cwd };
-        cursor.edit(value, action, 32767);
+        let value = match self.focus { Field::Args => &mut self.args, Field::Directory => &mut self.cwd, Field::Name => &mut self.alias };
+        cursor.edit(value, action, if self.focus == Field::Name { 64 } else { 32767 });
     }
 
     fn save(&self, cfg: &mut Config, write: impl FnOnce(&Config) -> bool) -> Result<(), &'static str> {
         let dir = self.cwd.trim();
         let dir = dir.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(dir);
-        if !dir.is_empty() {
+        if self.focus != Field::Name && !dir.is_empty() {
             let path = tasks::env_path(dir);
             if !std::path::Path::new(&path).is_absolute() || path.contains(['|', '"', '<', '>', '*', '\n', '\r']) {
                 return Err(t!("launch.invalid"));
@@ -72,8 +77,13 @@ impl Draft {
         // 面板打开时可能切换了布局。用原固定项核对，避免覆盖另一个应用的设置。
         let Some(index) = cfg.pins.iter().position(|p| p == &self.original) else { return Err(t!("launch.changed")); };
         let pin = &mut cfg.pins[index];
-        pin.args = self.args.trim().to_owned();
-        pin.cwd = dir.into();
+        if self.focus == Field::Name {
+            pin.alias = self.alias.replace(['\n', '\r'], " ").trim().to_owned();
+            if pin.alias == pin.name { pin.alias.clear(); }
+        } else {
+            pin.args = self.args.trim().to_owned();
+            pin.cwd = dir.into();
+        }
         if *pin != self.original && !write(cfg) {
             cfg.pins[index] = self.original.clone();
             return Err(t!("launch.failed"));
@@ -99,10 +109,14 @@ impl App {
                 Err(error) => d.error = Some(error),
             },
             Act::LaunchReset => {
-                d.args.clear();
-                d.cwd.clear();
+                if d.focus == Field::Name {
+                    d.alias.clear();
+                } else {
+                    d.args.clear();
+                    d.cwd.clear();
+                    d.focus = Field::Args;
+                }
                 d.error = None;
-                d.focus = Field::Args;
                 *cursor = Cursor::default();
             }
             Act::LaunchField(field) if *field != d.focus => {
@@ -118,12 +132,16 @@ impl App {
     pub fn launch_settings(&self, g: &Gfx, p: &Popup, d: &Draft, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let w = 480.0;
         let (x, width) = (M + 20.0, w - 40.0);
-        g.text(t!("launch.title"), R::new(x, M + 14.0, width, 25.0), 16.0, true, Al::L, g.fg());
+        let rename = d.focus == Field::Name;
+        let title = if rename { t!("dock.rename") } else { t!("launch.title") };
+        g.text(title, R::new(x, M + 14.0, width, 25.0), 16.0, true, Al::L, g.fg());
         g.text(&d.original.name, R::new(x, M + 39.0, width, 20.0), 12.5, false, Al::L, g.fg2());
         let target = &d.original.target;
         let link = target.to_ascii_lowercase().ends_with(".lnk") || target.starts_with(crate::launcher::PREFIX);
         let args = if link { t!("launch.extra") } else { t!("launch.args") };
-        for (field, label, text, y) in [(Field::Args, args, &d.args, 70.0), (Field::Directory, t!("launch.dir"), &d.cwd, 139.0)] {
+        let fields = [(Field::Name, t!("dock.alias"), &d.alias, 70.0), (Field::Args, args, &d.args, 70.0), (Field::Directory, t!("launch.dir"), &d.cwd, 139.0)];
+        for (field, label, text, y) in fields {
+            if (field == Field::Name) != rename { continue; }
             let on = field == d.focus;
             g.text(label, R::new(x, M + y, width, 20.0), 12.5, true, Al::L, g.fg());
             let r = R::new(x, M + y + 24.0, width, 32.0);
@@ -138,15 +156,16 @@ impl App {
             }
             hits.push((r, Act::LaunchField(field)));
         }
-        let note = d.error.unwrap_or_else(|| t!("launch.note"));
+        let offset = if rename { 69.0 } else { 0.0 };
+        let note = d.error.unwrap_or_else(|| if rename { t!("dock.rename.note") } else { t!("launch.note") });
         let color = if d.error.is_some() { rgba(0xe25448, 1.0) } else { g.fg2() };
-        g.text(note, R::new(x, M + 201.0, width, 22.0), 11.5, false, Al::L, color);
+        g.text(note, R::new(x, M + 201.0 - offset, width, 22.0), 11.5, false, Al::L, color);
         for (label, act, left, span) in [
-            (t!("set.reset"), Act::LaunchReset, x, 124.0),
+            (if rename { t!("dock.rename.reset") } else { t!("set.reset") }, Act::LaunchReset, x, 124.0),
             (t!("island.cancel"), Act::LaunchCancel, x + width - 178.0, 84.0),
             (t!("set.slot.save"), Act::LaunchSave, x + width - 84.0, 84.0),
         ] {
-            let r = R::new(left, M + 237.0, span, 32.0);
+            let r = R::new(left, M + 237.0 - offset, span, 32.0);
             let primary = matches!(act, Act::LaunchSave);
             if primary { g.fill(r, 8.0, g.accent); }
             else if matches!(act, Act::LaunchCancel) { g.fill(r, 8.0, g.track()); }
@@ -154,7 +173,7 @@ impl App {
             g.text(label, r, 12.5, primary, Al::C, if primary { rgba(0xffffff, 1.0) } else { g.fg() });
             hits.push((r, act));
         }
-        (w, 287.0, 0.0)
+        (w, 287.0 - offset, 0.0)
     }
 }
 
@@ -184,6 +203,23 @@ mod tests {
         assert!(matches!(it.launch_act(), Act::LaunchPin(_, a, d) if a.is_empty() && d == it.cwd));
         it.args = "--profile dev".into();
         assert_eq!(it.with_file(r"C:\My files\test.rs"), r#"--profile dev "C:\My files\test.rs""#);
+    }
+
+    #[test]
+    fn rename_preserves_launch_identity_and_original_name() {
+        let mut cfg = Config::parse("pin=Editor|a.exe||icon.ico|1|C:\\app|--filter=a|b\npin=Other|b.exe");
+        let original = cfg.pins.clone();
+        let mut d = Draft::rename(original[0].clone());
+        d.edit(&Cursor::default(), Edit::Insert(" 编辑器 | 1 "));
+        assert!(d.save(&mut cfg, |_| false).is_err());
+        assert_eq!(cfg.pins, original);
+        d.save(&mut cfg, |_| true).unwrap();
+        let mut cfg = Config::parse(&cfg.text());
+        assert_eq!(cfg.pins[0].alias, "编辑器 | 1");
+        let mut reset = Draft::rename(cfg.pins[0].clone());
+        reset.alias.clear();
+        reset.save(&mut cfg, |_| true).unwrap();
+        assert_eq!(cfg.pins, original);
     }
 
     #[test]

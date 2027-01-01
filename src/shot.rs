@@ -94,12 +94,31 @@ fn check_mixer_scroll(a: &mut app::App) {
     a.close_pop();
     let old = (a.cfg.clone(), a.screen, a.scale, a.audio.take());
     a.cfg.mixer_open = false;
-    a.cfg.sound_folded = false;
     a.cfg.control = config::Config::parse("control2=sound,wifi,bt,dark,net,shot,cast,night,power,sys").control;
+    // 只检查点击目标，不打开系统窗口或切换静音。
+    let check_links = |p: &popup::Popup, folded: bool| {
+        let fold = p.find(&|a| matches!(a, Act::SoundFold)).unwrap();
+        let mute = p.find(&|a| matches!(a, Act::Mute)).unwrap();
+        let settings = p.find(&|a| matches!(a, Act::Launch(exe, arg)
+            if exe == r"%SystemRoot%\System32\control.exe" && arg == "mmsys.cpl")).unwrap();
+        assert!(fold.x + fold.w <= mute.x && mute.x + mute.w <= settings.x);
+        let mixer = p.find(&|a| matches!(a, Act::Mixer)).unwrap();
+        let target = if sys::win10() { "sndvol.exe" } else { "ms-settings:apps-volume" };
+        let volume = p.find(&|a| matches!(a, Act::Launch(exe, arg) if exe == target && arg.is_empty())).unwrap();
+        assert!(mixer.x + mixer.w <= volume.x && settings.y + settings.h <= volume.y);
+        let slider = p.find(&|a| matches!(a, Act::Vol));
+        assert_eq!(slider.is_none(), folded);
+        if let Some(r) = slider { assert!(settings.y + settings.h <= r.y); }
+    };
     for (w, h, scale, rows) in [(3840, 2160, 2.5, 4), (1280, 720, 2.0, 1)] {
         a.screen = RECT { left: 0, top: 0, right: w, bottom: h };
         a.scale = scale;
+        a.cfg.sound_folded = true;
         a.toggle(Kind::Control, At::BelowRight(w as f32 / scale - 8.0));
+        a.pop.as_mut().unwrap().go = Default::default();
+        a.draw_pop();
+        check_links(a.pop.as_ref().unwrap(), true);
+        a.cfg.sound_folded = false;
         let mut mix = Mixer::sample();
         let sample = mix.rows[0].clone();
         for n in 4..=100 {
@@ -111,6 +130,7 @@ fn check_mixer_scroll(a: &mut app::App) {
         p.go = Default::default();
         a.draw_pop();
         let p = a.pop.as_mut().unwrap();
+        check_links(p, false);
         let rail = p.mixer.as_ref().unwrap().list.rail.get().unwrap();
         assert_eq!(rail.bot - rail.top, rows as f32 * ROW_H);
         assert!(p.surf.y >= 0 && p.surf.y + p.visible_h <= h);
@@ -157,7 +177,10 @@ pub fn run() {
         a.draw_bar();
         a.bar.surf.save(&out.join(format!("{n}-bar.bmp")));
         a.dock.surf.save(&out.join(format!("{n}-dock.bmp")));
-        if let Some(i) = &a.island { i.surf.save(&out.join(format!("{n}-island.bmp"))); }
+        if let Some(i) = &a.island {
+            i.surf.save(&out.join(format!("{n}-island.bmp")));
+            if let Some(p) = &i.preview { if p.shown.get() { p.save(&out.join(format!("{n}-isle-preview.bmp"))); } }
+        }
         for l in &a.layers { a.save_plugin_surface(l, &out.join(format!("{n}-layer-{}.bmp", l.name))); }
         if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("{n}-set.bmp"))); }
         if let Some(p) = &a.pop { p.surf.save(&out.join(format!("{n}-pop.bmp"))); }
@@ -176,29 +199,73 @@ pub fn run() {
                 with(|a| a.check_settings_layouts());
                 say(format!("设置入口验证通过，共 {} 套布局", layout::LAYOUTS.len()));
             }
-            // 与实际顶栏共用 DirectWrite 和电池绘制代码，不改变显示器 DPI。
-            "batterygrid" => with(|a| {
-                use crate::gfx::{rgba, R, Surface};
-                let g = &a.g;
-                let cases = [(0, true), (9, false), (10, true), (50, false), (80, true), (99, false), (100, true), (100, false)];
-                for scale in [1.0, 1.25, 1.5] {
-                    let mut surface = Surface::bare(SURF_CLASS, false, scale).unwrap();
-                    surface.place(0, 0, (352.0*scale) as i32, (112.0*scale) as i32);
-                    surface.draw_hidden(g, 255, |g| {
-                        for row in 0..4 {
-                            let y = row as f32 * 28.0;
-                            let dark = row % 2 == 0;
-                            g.fill(R::new(0.0, y, 352.0, 28.0), 0.0, rgba(if dark { 0x313131 } else { 0xE9EAEC }, 1.0));
-                            let prev = g.ink.replace(if dark { 1 } else { 2 });
-                            for (i, &state) in cases.iter().enumerate() {
-                                bar::battery(g, 22.0 + 44.0*i as f32, y + 14.0, scale, state, row < 2, g.fg());
-                            }
-                            g.ink.set(prev);
-                        }
+            // 只补画一块的顶栏，和整条重画的一样。电池边缘的抗锯齿取整，每个颜色最多差 1
+            "barpart" => {
+                pump(600);
+                let mut clock = String::new();
+                with(|a| clock = a.cfg.clock.clone());
+                for (n, (part, text)) in [(bar::Part::Clock, "HH:mm"), (bar::Part::Clock, "mm:HH"), (bar::Part::Clock, "yyyy-MM-dd HH:mm"), (bar::Part::Plugins, "↓120K/s  ↑35K/s"), (bar::Part::Plugins, "↓9K/s  ↑1K/s"), (bar::Part::Clock, "HH:mm")].into_iter().enumerate() {
+                    with(|a| {
+                        let file = |a: &app::App, k: &str| { let f = out.join(format!("barpart{n}-{k}.bmp")); a.bar.surf.save(&f); std::fs::read(f).unwrap_or_default() };
+                        a.st.battery = Some((60, true));
+                        a.bar.dirty = false;
+                        a.draw_bar();
+                        if part == bar::Part::Clock { a.cfg.clock = text.into(); } else { for p in &mut a.plugins.list { p.bar.text = text.into(); } }
+                        let t = Instant::now();
+                        a.draw_bar_in(Some(part));
+                        let (short, bit) = (t.elapsed(), a.bar.patched.map(|r| (r.x.round(), r.w.round())));
+                        let one = file(a, "part");
+                        let t = Instant::now();
+                        a.draw_bar();
+                        let long = t.elapsed();
+                        let all = file(a, "full");
+                        let off = one.iter().zip(&all).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255);
+                        say(format!("barpart {n} {part:?} 范围={bit:?} 最多差={off} 相同={} 补画={:.2}ms 整条={:.2}ms", one.len() == all.len() && off <= 1, short.as_secs_f64() * 1e3, long.as_secs_f64() * 1e3));
                     });
-                    surface.save(&out.join(format!("battery-{}.bmp", (scale*100.0) as u32)));
                 }
-            }),
+                with(|a| a.cfg.clock = clock);
+            }
+            // 图标晃动时只画一块的 Dock，和整个重画的一样。抗锯齿取整，每个颜色最多差 1
+            "dockpart" => {
+                pump(600);
+                with(|a| {
+                    let file = |a: &app::App, k: &str| { let f = out.join(format!("dockpart-{k}.bmp")); a.dock.surf.save(&f); std::fs::read(f).unwrap_or_default() };
+                    let ids: Vec<u32> = a.dock.spots().iter().map(|s| dock::tag_of(&s.0.key)).collect();
+                    a.draw_dock();
+                    let rest = file(a, "rest");
+                    let (mut worst, mut tried, mut cut, mut moved) = (0, 0, 0, 0);
+                    for (n, on) in [vec![0], vec![ids.len() - 1], (0..ids.len()).collect::<Vec<_>>(), (0..ids.len()).step_by(3).collect()].into_iter().enumerate() {
+                        for i in on { a.dock.poke(ids[i], if n % 2 == 0 { None } else { Some((9.0, -14.0)) }); }
+                        for t in [0.02, 0.08, 0.15, 0.24, 0.33, 0.5, 0.9, 9.0] {
+                            a.dock.sway_at = Some(t);
+                            a.dock.only_sway = true;
+                            let t0 = Instant::now();
+                            a.draw_dock();
+                            let short = t0.elapsed();
+                            let bit = a.dock.patched;
+                            let one = file(a, "part");
+                            let t0 = Instant::now();
+                            a.draw_dock();
+                            let long = t0.elapsed();
+                            let all = file(a, "full");
+                            let off = if one.len() == all.len() { one.iter().zip(&all).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255) } else { 255 };
+                            if off > 1 {
+                                let w = a.dock.surf.w as usize;
+                                let at: Vec<_> = one[54..].iter().zip(&all[54..]).enumerate().filter(|(_, (a, b))| a.abs_diff(**b) > 1).map(|(i, (a, b))| (i / 4 % w, i / 4 / w, i % 4, *a, *b)).collect();
+                                say(format!("dockpart 差得多的 {} 处，窗口 {}×{} 缩放 {}：{:?}", at.len(), w, a.dock.surf.h, a.scale, &at[..at.len().min(12)]));
+                            }
+                            tried += 1;
+                            cut += bit.is_some() as i32;
+                            moved += (all != rest) as i32;
+                            worst = worst.max(off);
+                            say(format!("dockpart {n} t={t} 范围={:?} 最多差={off} 只画一块={:.2}ms 整个={:.2}ms", bit.map(|r| (r.x.round(), r.y.round(), r.w.round(), r.h.round())), short.as_secs_f64() * 1e3, long.as_secs_f64() * 1e3));
+                        }
+                        a.dock.clear_pokes();
+                    }
+                    a.dock.sway_at = None;
+                    say(format!("dockpart 共 {tried} 次 只画一块 {cut} 次 图标真的动了 {moved} 次 最多差={worst} 通过={}", tried == cut && moved > tried / 2 && worst <= 1));
+                });
+            }
             "statusicons" => {
                 with(|a| {
                     let old = (a.st.net, a.st.battery, a.cfg.st_percent);
@@ -214,14 +281,11 @@ pub fn run() {
                     ] {
                         a.st.net = net;
                         a.st.battery = Some(battery);
-                        for (show, suffix) in [(true, ""), (false, "-plain")] {
-                            a.cfg.st_percent = show;
-                            a.draw_bar();
-                            a.bar.surf.save(&out.join(format!("{name}{suffix}-bar.bmp")));
-                        }
+                        a.cfg.st_percent = true;
+                        a.draw_bar();
+                        a.bar.surf.save(&out.join(format!("{name}-bar.bmp")));
                     }
                     (a.st.net, a.st.battery, a.cfg.st_percent) = old;
-                    a.draw_bar();
                 });
             }
             // Exercise real popup routing without sending any keys to the desktop.
@@ -773,11 +837,29 @@ pub fn run() {
                 });
                 pump(50);
             }
-            // 顶栏收起后把鼠标移到边缘的感应条上：先 tuck:1
+            // 顶栏收起后模拟指针移到边缘。只对自检窗口注入事件，不移动系统鼠标。
             "peek" => {
-                let mut h = 0;
-                with(|a| { let (q, s) = (&a.bar.sensor, a.screen); h = q.hwnd.0 as isize; say(format!("感应条 显示={} 位置 {:?}，离屏幕右边 {}", q.shown.get(), (q.x, q.y, q.w, q.h), s.right - q.x - q.w)); });
-                emit(Ev::Move(h, 50, 1));
+                with(|a| {
+                    if a.bar.edge.is_none() {
+                        assert!(a.bar.sensor.shown.get());
+                        a.wake_bar_from_sensor();
+                        return;
+                    }
+                    assert!(!a.bar.sensor.shown.get());
+                    let pt = POINT { x: a.bar.span.0 + 50, y: if a.cfg.low() { a.screen.bottom - 1 } else { a.screen.top } };
+                    let delay = Duration::from_millis(a.cfg.bar_reveal_ms.round() as u64);
+                    let t = Instant::now();
+                    a.bar_edge_at(pt, false, t);
+                    assert!(!a.bar.mouse);
+                    a.bar_edge_at(pt, true, t);
+                    a.bar_edge_at(pt, false, t + delay);
+                    assert!(!a.bar.mouse);
+                    a.bar_edge_at(POINT { y: (a.screen.top + a.screen.bottom) / 2, ..pt }, false, t + delay);
+                    a.bar_edge_at(pt, false, t + delay);
+                    a.bar_edge_at(pt, false, t + delay * 2);
+                    assert!(a.bar.mouse);
+                    say(format!("顶栏等待 {} ms，点击穿透且离开再进入后正常唤出", delay.as_millis()));
+                });
                 pump(350);
                 with(|a| say(format!("移上去后 收起={:.2} 顶栏显示={} 感应条显示={}", a.bar.hide, a.bar.surf.shown.get(), a.bar.sensor.shown.get())));
                 pump(1200);
@@ -1567,6 +1649,29 @@ pub fn run() {
                 say(format!("岛在顶栏上面: {above}"));
             }),
             "fit" => with(|a| say(format!("Dock 区域 {:?} 被挡={} 隐藏时机={}", a.dock_area(), a.dock.blocked, a.cfg.hide_when))),
+            "traytip" => {
+                // 配合 trayset 和 open:5 验证顶栏和收起区的文字提示。
+                let mut point = None;
+                with(|a| {
+                    let (surf, r) = if let Some(p) = a.pop.as_ref().filter(|p| matches!(p.kind, popup::Kind::Tray)) {
+                        (&p.surf, p.find(&|act| matches!(act, popup::Act::Tray(..))).unwrap())
+                    } else {
+                        (&a.bar.surf, a.bar.hits.iter().find(|(_, h)| matches!(h, bar::Hit::Tray(..))).unwrap().0)
+                    };
+                    point = Some((surf.hwnd.0 as isize, ((r.x + r.w / 2.) * surf.scale) as i32, ((r.y + r.h / 2.) * surf.scale) as i32));
+                });
+                let (h, x, y) = point.unwrap();
+                emit(Ev::Move(h, x, y));
+                with(|a| assert!(a.tray_tip_surface().is_none()));
+                pump(500);
+                with(|a| {
+                    let tip = a.tray_tip_surface().expect("未显示托盘提示");
+                    tip.save(&out.join(format!("{v}-tip.bmp")));
+                    assert!(tip.w > 0 && tip.h > 0);
+                });
+                emit(Ev::Leave(h));
+                with(|a| assert!(a.tray_tip_surface().is_none()));
+            }
             // 托盘：应用收到的消息必须跟着真实的按下、松开走；随后出现的菜单窗口不做动画
             "trayseq" => unsafe {
                 let h = CreateWindowExW(Default::default(), w!("Static"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
@@ -1584,6 +1689,18 @@ pub fn run() {
                 emit(Ev::Dbl(b, x, y)); let dd = got(); emit(Ev::Up(b, 0, x, y)); let du = got();
                 emit(Ev::Down(b, 1, x, y)); let _ = got(); emit(Ev::Up(b, 1, x - 900, y)); let away = got();
                 say(format!("图标宽 {w}；右键按下 [{d}] 松开 [{u}]；左键 [{l}]；双击 [{dd}] [{du}]；移开松手 [{away}]"));
+                emit(Ev::Down(b, 1, x, y)); let _ = got();
+                let _ = ReleaseCapture();
+                with(|a| assert!(a.bar.hold.is_none()));
+                emit(Ev::Up(b, 1, x, y));
+                assert_eq!(got(), "");
+                // 右键按下时仅有占位图标，松手之前才补到回调。
+                tray::ICONS.lock().unwrap()[0].cbmsg = 0;
+                emit(Ev::Down(b, 1, x, y));
+                assert_eq!(got(), "");
+                tray::ICONS.lock().unwrap()[0].cbmsg = CB;
+                emit(Ev::Up(b, 1, x, y));
+                assert_eq!(got(), "0x200,0x204,0x205");
                 emit(Ev::Down(b, 1, x, y)); emit(Ev::Up(b, 1, x, y));
                 emit(Ev::Shell(1, id));
                 let mut on = false; with(|a| on = a.no_fx.contains(&id));
@@ -1591,6 +1708,61 @@ pub fn run() {
                 emit(Ev::Shell(1, id));
                 let mut off = true; with(|a| off = a.no_fx.contains(&id));
                 say(format!("托盘菜单跳过动画={on}；之后的普通窗口跳过={off}；测试窗口像菜单={}", fx::menuish(h)));
+                // 按住期间更换编号仍能右击。若换成另一进程或同一 PID 的新实例，不能误发。
+                for (pid, start, expected) in [(1, 10, "0x205"), (2, 10, ""), (1, 11, "")] {
+                    let change = |uid, pid, start| {
+                        {
+                            let mut icons = tray::ICONS.lock().unwrap();
+                            let i = &mut icons[0];
+                            (i.tip, i.uid, i.seat.pid, i.seat.start) = ("影子锁屏".into(), uid, pid, start);
+                        }
+                        with(|a| a.draw_bar());
+                    };
+                    change(5, 1, 10);
+                    emit(Ev::Down(b, 1, x, y));
+                    let _ = got();
+                    change(6, pid, start);
+                    emit(Ev::Up(b, 1, x, y));
+                    assert_eq!(got(), expected);
+                }
+                // 溢出面板也要按住就收到 Down，实际松开才收到 Up。v4 坐标必须来自本次消息。
+                let mut restore = None;
+                with(|a| {
+                    let mut icons = tray::ICONS.lock().unwrap();
+                    let i = &mut icons[0];
+                    (i.version, i.promoted) = (4, false);
+                    restore = Some((a.cfg.tray_max, std::mem::take(&mut a.cfg.trays)));
+                    a.cfg.tray_max = 0.;
+                    drop(icons);
+                    a.draw_bar();
+                    a.open_by_code(5);
+                });
+                pump(350);
+                let mut point = None;
+                with(|a| {
+                    let p = a.pop.as_ref().unwrap();
+                    let r = p.find(&|act| matches!(act, popup::Act::Tray(..))).unwrap();
+                    point = Some((p.surf.hwnd.0 as isize, p.surf.x, p.surf.y,
+                        ((r.x + r.w / 2.) * a.scale) as i32, ((r.y + r.h / 2.) * a.scale) as i32));
+                });
+                let (ph, ox, oy, x, y) = point.unwrap();
+                let expect = |x, events: &[u32]| {
+                    for &event in events {
+                        let mut msg = MSG::default();
+                        assert!(PeekMessageW(&mut msg, Some(h), CB, CB, PM_REMOVE).as_bool());
+                        assert_eq!(msg.lParam.0 as u32, event | 6 << 16);
+                        assert_eq!((msg.wParam.0 as i16 as i32, (msg.wParam.0 >> 16) as i16 as i32), (ox + x, oy + y));
+                    }
+                    assert_eq!(got(), "");
+                };
+                emit(Ev::Down(ph, 1, x, y));
+                expect(x, &[WM_MOUSEMOVE, WM_RBUTTONDOWN]);
+                emit(Ev::Up(ph, 1, x + 1, y));
+                expect(x + 1, &[WM_RBUTTONUP, WM_CONTEXTMENU]);
+                emit(Ev::Up(ph, 1, x, y));
+                assert_eq!(got(), "");
+                with(|a| { a.close_pop(); (a.cfg.tray_max, a.cfg.trays) = restore.take().unwrap(); });
+                say("托盘面板按下、松开及屏幕坐标验证通过".into());
                 let _ = DestroyWindow(h);
             },
             // 拖着文件停在图标上：最小化的两个窗口应先后还原；中途离开就不动。会切换前台窗口，要在隐藏桌面上运行
@@ -1918,8 +2090,99 @@ pub fn run() {
                 with(|a| { a.isle_do(island::Do::Page(island::A::Notes)); if let Some(i) = &mut a.island { i.open = true; } a.island_update(); });
                 pump(700);
                 with(|a| say(format!("岛通知页: {:?}", a.isle_now())));
+                if v == "remove" {
+                    assert!(notify::faked());
+                    let click = |action| with(|a| {
+                        let i = a.island.as_ref().unwrap();
+                        assert!(i.open && i.hits.iter().any(|h| h.1 == action), "missing {action:?}");
+                        a.isle_do(action);
+                    });
+                    // 第二条只有横幅记录。清空后保留尚未呈现在页面上的新到通知。
+                    click(island::Do::RemoveNotes(Some(1)));
+                    pump(600);
+                    assert!(!notify::recent(|_| false).iter().any(|n| n.id == 3));
+                    assert_eq!(notify::LIST.lock().unwrap().len(), 5);
+                    notify::LIST.lock().unwrap().push(n(88, "新通知", "", "刚到", "", 0));
+                    click(island::Do::RemoveNotes(None));
+                    pump(600);
+                    assert_eq!(notify::recent(|_| false).iter().map(|n| n.id).collect::<Vec<_>>(), [88]);
+                    click(island::Do::RemoveNotes(Some(0)));
+                    pump(600);
+                    assert!(notify::recent(|_| false).is_empty());
+                    with(|a| assert!(a.island.as_ref().unwrap().open));
+                    say("islenotes remove ok".into());
+                }
             }
-            "clips" => { with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
+            "clips" => {
+                if matches!(v, "img" | "imgwinv") {
+                    let mk_img = |w: u32, h: u32, hash: u64, accent: [u8; 3], bg: [u8; 3]| {
+                        let mut bgra = vec![0u8; (w * h * 4) as usize];
+                        for y in 0..h {
+                            for x in 0..w {
+                                let idx = ((y * w + x) * 4) as usize;
+                                let bar = y < h / 6;
+                                let card = x > w / 8 && x < w * 7 / 8 && y > h / 4 && y < h * 5 / 6;
+                                let c = if bar { accent } else if card { [((bg[0] as u16 + 34).min(255)) as u8, ((bg[1] as u16 + 36).min(255)) as u8, ((bg[2] as u16 + 44).min(255)) as u8] } else { bg };
+                                bgra[idx..idx + 4].copy_from_slice(&[c[2], c[1], c[0], 255]);
+                            }
+                        }
+                        let png = tasks::encode_png_from_bgra(w, h, &bgra).unwrap();
+                        let (tw, th, tpx) = tasks::decode_png_fit(&png, 256, 256).unwrap();
+                        island::Clip::from_image(tasks::ClipImg { hash, w, h, png: std::sync::Arc::new(png), thumb_w: tw, thumb_h: th, thumb_px: std::sync::Arc::new(tpx) })
+                    };
+                    with(|a| {
+                        a.isle.clips = vec![
+                            mk_img(1920, 1080, 1001, [10, 132, 255], [24, 28, 38]),
+                            mk_img(720, 1280, 1002, [48, 209, 88], [32, 26, 44]),
+                            island::Clip::new("https://example.com/docs/#section-14-very-long-demo-path".into()),
+                            island::Clip::new("第一行：实验结果汇总\n    第二行：带缩进备注信息".into()),
+                            island::Clip::new("#0A84FF".into()),
+                            island::Clip::new("这是一条需要两行展示的中文段落，用于检验卡片折行与右侧按钮留白".into()),
+                            island::Clip::new("第七条用于触发分页栏显示".into()),
+                        ];
+                        a.isle_do(island::Do::ClipPin(0));
+                        if v == "imgwinv" {
+                            a.cfg.win_v = true;
+                            a.cfg.win_v_paste = false;
+                            a.open_win_v_clips_with_target(None);
+                        } else {
+                            a.open_island_clips();
+                        }
+                    });
+                    pump(500);
+                    // 模拟悬停第一张图片卡片触发岛下大图预览（180ms 定时器 + 后台异步解码）
+                    with(|a| {
+                        if let Some(q) = a.island.as_ref().and_then(|i| i.hits.iter().find(|h| h.1 == island::Do::Clip(0)).map(|h| h.0)) {
+                            let (mx, my) = (((q.x + 24.0) * a.scale) as i32, ((q.y + 20.0) * a.scale) as i32);
+                            a.island_move(mx, my);
+                        }
+                    });
+                    pump(360);
+                    with(|a| say(format!("剪贴板图文页 open={} winv={} cards={}",
+                        a.island.as_ref().is_some_and(|i| i.open), a.isle.win_v_mode,
+                        a.island.as_ref().map_or(0, |i| i.hits.iter().filter(|h| matches!(h.1, island::Do::Clip(_))).count()))));
+                } else if v == "winv" {
+                    with(|a| {
+                        a.isle.clips = [
+                            "https://example.com/docs/#section-14-very-long-demo-path",
+                            "第一行：实验结果汇总\n    第二行：带缩进备注信息",
+                            "#0A84FF",
+                            "剪贴板快速粘贴演示条目四",
+                            "剪贴板快速粘贴演示条目五",
+                            "剪贴板快速粘贴演示条目六",
+                            "第七条用于触发分页栏显示",
+                        ].map(|s| island::Clip::new(s.into())).into();
+                        a.isle_do(island::Do::ClipPin(0));
+                        a.cfg.win_v = true;
+                        a.cfg.win_v_paste = false;
+                        a.open_win_v_clips_with_target(None);
+                    });
+                    pump(500);
+                } else {
+                    with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); });
+                    pump(500);
+                }
+            }
             "isleclips" => {
                 let mut key = 0;
                 with(|a| {
@@ -1950,10 +2213,11 @@ pub fn run() {
             }
             "pinfake" => { with(|a| { a.cfg.pins = ["notepad", "calc", "mspaint", "cmd"].map(|n| config::Pin { name: n.into(), target: format!("C:\\Windows\\System32\\{n}.exe"), ..Default::default() }).to_vec(); a.sync_dock(); a.draw_bar(); }); pump(200); }
             // 用实际右键菜单打开第一个固定应用的启动设置，配合 type、uikey 和 save 检查编辑及回读。
-            "launchsettings" => {
+            "launchsettings" | "renamepin" => {
                 with(|a| {
                     let act = dock::flat(&a.dock.items).filter(|it| it.k == dock::K::App && it.pinned)
-                        .flat_map(|it| a.item_menu(it)).map(|mi| mi.act).find(|act| matches!(act, popup::Act::EditLaunch(_)));
+                        .flat_map(|it| a.item_menu(it)).map(|mi| mi.act).find(|act| matches!((k, act),
+                            ("launchsettings", popup::Act::EditLaunch(_)) | ("renamepin", popup::Act::RenamePin(_))));
                     if let Some(act) = act { a.run(act); }
                 });
                 pump(300);
@@ -2039,6 +2303,20 @@ pub fn run() {
                 say(format!("方案套用还原={} 可撤销到 {u:?}", a.cfg.icon == i));
             }),
             "close" => with(|a| a.close_pop()),
+            "controlesc" => {
+                with(|a| { a.close_pop(); a.open_control(popup::At::BelowRight(360.0)); });
+                pump(200);
+                let mut h = 0;
+                with(|a| {
+                    let p = a.pop.as_ref().unwrap();
+                    assert!(matches!(p.kind, popup::Kind::Control));
+                    h = p.surf.hwnd.0 as isize;
+                });
+                emit(Ev::Key(h, VK_ESCAPE.0));
+                pump(200);
+                with(|a| assert!(a.pop.is_none()));
+                say("控制中心 Esc 关闭通过".into());
+            }
             "bluetooth" => {
                 use bluetooth::{Do, Panel};
                 use popup::{Act, At, Kind};
@@ -2159,11 +2437,18 @@ pub fn run() {
                         a.st.vol = Some((0.6, muted));
                         a.island_flash(island::Flash::Volume(0.6, muted));
                     });
-                    pump(250);
+                    // 插件异步生成音乐页，等本次静音图标出现再取图，避免负载高时读到上一帧。
+                    let code = if muted { 0xE74F } else { 0xE767 };
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let mut ready = false;
+                    while !ready && Instant::now() < deadline {
+                        pump(50);
+                        with(|a| ready = a.plugins.island_frame().is_some_and(|f| f.body.iter()
+                            .any(|o| matches!(o, canvas::Op::Icon(_, c, _) if *c == code))));
+                    }
+                    assert!(ready, "music page did not display mute state {muted}");
                     with(|a| {
                         let f = a.plugins.island_frame().unwrap();
-                        let code = if muted { 0xE74F } else { 0xE767 };
-                        assert!(f.body.iter().any(|o| matches!(o, canvas::Op::Icon(_, c, _) if *c == code)));
                         assert!(f.layers.iter().any(|l| l.source == plugin::Resource::MediaSource));
                         a.island.as_mut().unwrap().live = false;
                         a.level = std::array::from_fn(|i| [0.5, 0.9, 0.65, 1., 0.45][i % 5]);
@@ -2819,6 +3104,27 @@ pub fn run() {
                 to(x + 220.0, y); run("移到旁边"); same("移到旁边");
                 to(300.0, 60.0); run("移开"); same("移开");
             }
+            "clockformat" => {
+                with(|a| {
+                    a.open_prefs();
+                    a.in_prefs(|a| a.setting(popup::Act::Tab(302)));
+                });
+                pump(300);
+                with(|a| a.in_prefs(|a| {
+                    let old = a.cfg.clock.clone();
+                    let focus = || popup::Act::PlugFocus(settings::CLOCK_FORMAT.into());
+                    assert!(a.pop.as_ref().unwrap().find(&|act| matches!(act, popup::Act::PlugFocus(k) if k == settings::CLOCK_FORMAT)).is_some());
+                    for (text, key) in [("HH:mm", VK_ESCAPE), ("    ", VK_RETURN), (v, VK_RETURN)] {
+                        a.setting(focus());
+                        a.edit(input::Edit::Replace(text));
+                        assert_eq!(a.cfg.clock, old);
+                        a.pop_key(key.0);
+                    }
+                    assert_eq!(a.cfg.clock, v);
+                    assert_eq!(config::Config::parse(&std::fs::read_to_string(out.join("config.ini")).unwrap()).clock, v);
+                }));
+                pump(300);
+            }
             "tab" => { with(|a| if a.prefs.is_none() { a.open_prefs(); }); with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
             "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(input::Edit::Replace(v)); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }
             // 拖设置窗口：pull:边,横,竖（边 0 是标题栏）。鼠标不动，改起点来模拟
@@ -2919,18 +3225,200 @@ pub fn run() {
                 save("stars");
             }
             // 打开控制中心；center:插件标识 再点一下它，center:插件标识/40 把滑块拖到 40%
-            "center" => {
+            // centerpanel:插件标识 点卡片正文，验证面板沿用入口锚点（悬浮插件除外）。
+            "center" | "centerpanel" => {
                 with(|a| if !matches!(a.pop, Some(popup::Popup { kind: popup::Kind::Control, .. })) { a.command(":control", ""); });
                 pump(500);
                 let (id, to) = v.split_once('/').map_or((v, None), |(a, b)| (a, b.parse::<f32>().ok()));
                 let mut q = None;
-                with(|a| if let Some(p) = &a.pop { q = p.find(&|x| matches!(x, popup::Act::PlugCtl(k) | popup::Act::CtlSlide(k) if k == id)).map(|r| (p.surf.hwnd.0 as isize, r, a.scale)); });
+                let mut anchor = None;
+                with(|a| if let Some(p) = &a.pop {
+                    anchor = Some(p.at);
+                    q = p.find(&|x| if k == "centerpanel" {
+                        matches!(x, popup::Act::PlugPanel(key, _) if key == id)
+                    } else {
+                        matches!(x, popup::Act::PlugCtl(key) | popup::Act::CtlSlide(key) if key == id)
+                    }).map(|r| (p.surf.hwnd.0 as isize, r, a.scale));
+                });
                 if let Some((h, r, s)) = q.filter(|_| !id.is_empty()) {
                     let (x, y) = (((r.x + 13.0 + (r.w - 26.0) * to.unwrap_or(50.0) / 100.0) * s) as i32, ((r.y + r.h / 2.0) * s) as i32);
                     emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y));
                     pump(500);
                 }
+                if k == "centerpanel" {
+                    with(|a| {
+                        assert_eq!(a.panel_id().as_deref(), Some(id));
+                        let float = a.plugins.list.iter().any(|p| p.id == id && p.panel_float);
+                        let at = a.pop.as_ref().unwrap().at;
+                        assert_eq!(at, if float { popup::At::Spot } else { anchor.unwrap() });
+                        say(format!("centerpanel {id} ok {at:?}"));
+                    });
+                }
                 with(|a| say(format!("控制中心 {v}：找到={} 内容={:?}", q.is_some(), a.plugins.list.iter().find(|p| p.id == id).and_then(|p| p.ctl.as_ref()).map(|c| (c.text.clone(), c.value.clone(), c.on)))));
+            }
+            // 真实窗口间坐标、滚动后的插入位置，以及取消时不触发点击。
+            "barplugdrag" => {
+                with(|a| {
+                    use bar::Hit;
+                    use popup::Act;
+                    let z = v.parse::<usize>().unwrap();
+                    let visible = |a: &app::App| a.bar.hits.iter().filter_map(|(r, h)| match h {
+                        Hit::Plug(i) => Some((a.plugins.list[*i].id.clone(), *r)),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    let rows = |a: &app::App| a.pop.as_ref().unwrap().hits.iter().filter_map(|(r, act)| match act {
+                        Act::PlugBar(id, _) => Some((id.clone(), *r)),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    let drag = |a: &mut app::App, from_menu: bool, from: gfx::R, to_menu: bool, to: gfx::R, cancel: bool| {
+                        let surf = |menu| if menu { &a.pop.as_ref().unwrap().surf } else { &a.bar.surf };
+                        let s = surf(from_menu);
+                        let h = s.hwnd.0 as isize;
+                        let (x, y) = (((from.x + from.w / 2.) * a.scale) as i32, ((from.y + from.h / 2.) * a.scale) as i32);
+                        let tx = surf(to_menu).x - s.x + (to.x * a.scale) as i32;
+                        let ty = surf(to_menu).y - s.y + (to.y * a.scale) as i32;
+                        a.on_down(h, 0, x, y);
+                        a.on_move(h, tx, ty);
+                        assert!(a.bar.plugin_drag.is_some());
+                        if cancel { a.handle(Ev::Cancel(h)); }
+                        a.on_up(h, 0, tx, ty);
+                        assert!(a.bar.plugin_drag.is_none());
+                    };
+                    let spot = |r: gfx::R, u, v| gfx::R::new(r.x + u * r.w, r.y + v * r.h, 0., 0.);
+                    a.draw_bar();
+                    let top = visible(a);
+                    let r = a.bar.rect(&Hit::PluginOverflow(z));
+                    if r.w == 0. {
+                        let mut to = spot(top[0].1, 0.5, 0.5);
+                        to.y += if a.cfg.low() { -55. } else { 55. };
+                        drag(a, false, top[0].1, false, to, false);
+                        assert_eq!(a.cfg.bar_more, [top[0].0.clone()]);
+                        let r = a.bar.rect(&Hit::PluginOverflow(z));
+                        assert!(r.w > 0.);
+                        a.bar_click(0, ((r.x + r.w / 2.) * a.scale) as i32, (r.h * a.scale / 2.) as i32);
+                        drag(a, true, rows(a)[0].1, false, spot(r, 0.5, 0.5), false);
+                        assert!(a.cfg.bar_more.is_empty() && a.pop.is_none());
+                        assert!(visible(a).iter().any(|p| p.0 == top[0].0));
+                        return;
+                    }
+                    a.bar_click(0, ((r.x + r.w / 2.) * a.scale) as i32, (r.h * a.scale / 2.) as i32);
+                    let before = rows(a);
+                    assert!(before.len() >= 3 && top.len() >= 2);
+                    let mut wrong = spot(r, 0.5, 0.5);
+                    wrong.x = a.bar.surf.w as f32 / a.scale * if z == 0 { 0.75 } else { 0.25 };
+                    drag(a, true, before[0].1, false, wrong, false);
+                    assert_eq!(rows(a), before);
+                    assert!(a.cfg.bar_keep.is_empty());
+                    let to = spot(before[2].1, 0.5, 0.8);
+                    drag(a, true, before[0].1, true, to, true);
+                    assert_eq!(rows(a), before);
+                    assert!(a.cfg.bar_more_order.is_empty());
+                    drag(a, true, before[0].1, true, to, false);
+                    assert_eq!(rows(a)[2].0, before[0].0);
+                    assert!(a.cfg.bar_more.is_empty());
+                    drag(a, true, rows(a)[2].1, false, spot(top[0].1, 0.1, 0.5), false);
+                    assert_eq!(visible(a)[0].0, before[0].0);
+                    assert!(!rows(a).iter().any(|p| p.0 == before[0].0));
+                    assert!(a.cfg.bar_keep.contains(&before[0].0));
+                    drag(a, false, visible(a)[0].1, true, spot(rows(a)[1].1, 0.5, 0.2), false);
+                    assert_eq!(rows(a)[1].0, before[0].0);
+                    assert!(!visible(a).iter().any(|p| p.0 == before[0].0));
+                    let top = visible(a);
+                    drag(a, false, top[1].1, false, spot(top[0].1, 0.1, 0.5), false);
+                    assert_eq!(visible(a)[0].0, top[1].0);
+                    a.close_pop();
+                    let r = a.bar.rect(&Hit::PluginOverflow(z));
+                    drag(a, false, visible(a)[0].1, false, spot(r, 0.5, 0.5), false);
+                    assert!(a.cfg.bar_more.contains(&top[1].0));
+                    assert!(a.pop.is_none());
+                    let r = a.bar.rect(&Hit::PluginOverflow(z));
+                    a.bar_click(0, ((r.x + r.w / 2.) * a.scale) as i32, (r.h * a.scale / 2.) as i32);
+                    if a.pop.as_ref().unwrap().max > 0. {
+                        let p = a.pop.as_mut().unwrap();
+                        p.scroll = p.max;
+                        a.draw_pop();
+                        let list = rows(a);
+                        let last = list.last().unwrap();
+                        drag(a, true, last.1, true, spot(list[1].1, 0.5, 0.2), false);
+                        assert_eq!(rows(a)[1].0, last.0);
+                    }
+                    let disk = config::Config::load();
+                    assert_eq!(disk.plugins, a.cfg.plugins);
+                    assert_eq!(disk.bar_more, a.cfg.bar_more);
+                    assert_eq!(disk.bar_more_order, a.cfg.bar_more_order);
+                });
+                pump(150);
+                say(format!("barplugdrag {v} ok"));
+            }
+            // 插件收起后，按实际点击区域检查“更多”及其子菜单。
+            "barmore" => {
+                with(|a| {
+                    a.draw_bar();
+                    let (count, side) = v.split_once('/').unwrap_or((v, "0"));
+                    let z = side.parse::<usize>().unwrap();
+                    let hit = bar::Hit::PluginOverflow(z);
+                    let r = a.bar.rect(&hit);
+                    let expected = count.parse::<usize>().unwrap();
+                    let mid = (a.screen.right - a.screen.left) as f32 / a.scale / 2.;
+                    let mut visible = vec![];
+                    for (rect, target) in &a.bar.hits {
+                        match target {
+                            bar::Hit::Plug(i) => visible.push(&a.plugins.list[*i].id),
+                            bar::Hit::PluginOverflow(s) => assert_eq!(*s, z),
+                            _ => continue,
+                        }
+                        if z == 0 { assert!(rect.x + rect.w <= mid + 0.5); }
+                        if z == 2 { assert!(rect.x >= mid - 0.5); }
+                    }
+                    if expected == 0 { assert_eq!(r.w, 0.); return; }
+                    assert!(r.w > 0.);
+                    assert!(a.cfg.bar_more.iter().all(|id| !visible.contains(&id)));
+                    let mut missing: Vec<_> = a.cfg.plugins.iter().filter(|id| !visible.contains(id)).cloned().collect();
+                    missing.sort_by_key(|id| a.cfg.bar_more_order.iter().position(|k| k == id).unwrap_or(usize::MAX));
+                    assert_eq!(visible.len() + missing.len(), expected);
+                    say(format!("顶栏可见 {}，收起 {}", visible.len(), missing.len()));
+                    let (x, y) = (((r.x + r.w / 2.) * a.scale) as i32, (r.h * a.scale / 2.) as i32);
+                    assert_eq!(a.bar_hit(x, y), Some(hit));
+                    a.bar_down(0, x, y, false);
+                    let popup::Kind::Menu(items) = &a.pop.as_ref().unwrap().kind else { panic!("missing plugin menu") };
+                    assert_eq!(items.len(), missing.len());
+                    for (item, id) in items.iter().zip(&missing) {
+                        assert!(matches!(&item.act, popup::Act::PlugBar(k, at) if k == id && *at == r));
+                    }
+                    let id = &missing[0];
+                    let p = a.pop.as_ref().unwrap();
+                    let row = p.hits.iter().find(|(_, act)| matches!(act, popup::Act::PlugBar(k, _) if k == id)).unwrap().0;
+                    let h = p.surf.hwnd.0 as isize;
+                    let x = ((row.x + row.w / 2.) * a.scale) as i32;
+                    let y = ((row.y + row.h / 2.) * a.scale) as i32;
+                    a.on_move(h, x, y);
+                    a.menu_sub_fire();
+                    assert!(a.pop.as_ref().unwrap().child.is_none());
+                    a.on_down(h, 1, x, y);
+                    a.on_up(h, 1, x, y);
+                    let menu = &a.pop.as_ref().unwrap().child.as_ref().unwrap().kind;
+                    assert!(matches!(menu, popup::Kind::Menu(sub) if sub.iter().any(|m| matches!(&m.act, popup::Act::KeepOnBar(k) if k == id))));
+                    a.pop_key(VK_LEFT.0);
+                    a.pop_key(VK_DOWN.0);
+                    a.pop_key(VK_RIGHT.0);
+                    assert!(a.pop.as_ref().unwrap().child.is_some());
+                    a.pop_key(VK_LEFT.0);
+                    let plugin = a.plugins.list.iter().find(|p| p.id == *id).unwrap();
+                    let panel = plugin.panel.clone();
+                    let direct = !plugin.bar.act.is_empty() && !plugin.js.is_empty();
+                    if panel == "custom" || panel == "monitor" || direct || plugin.bar.open.is_empty() {
+                        a.on_down(h, 0, x, y);
+                        a.on_up(h, 0, x, y);
+                        match panel.as_str() {
+                            "custom" => assert_eq!(a.panel_id().as_ref(), Some(id)),
+                            "monitor" => assert!(matches!(a.pop.as_ref().unwrap().kind, popup::Kind::Monitor)),
+                            _ if direct => assert!(a.pop.is_none()),
+                            _ => assert!(a.pop.as_ref().unwrap().child.is_some()),
+                        }
+                    }
+                });
+                pump(300);
+                say(format!("barmore {v} ok"));
             }
             // 点顶栏上的插件
             "barplug" => {
@@ -2938,6 +3426,26 @@ pub fn run() {
                 with(|a| if let Some(i) = a.plugins.list.iter().position(|p| p.id == v) { let r = a.bar.rect(&bar::Hit::Plug(i)); if r.w > 0.0 { q = Some((a.bar.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } });
                 if let Some((h, x, y)) = q { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(600); }
                 with(|a| say(format!("点顶栏插件 {v}：在={} 现在显示「{}」", q.is_some(), a.plugins.list.iter().find(|p| p.id == v).map_or("", |p| &p.bar.text))));
+            }
+            "dockhover" if v == "folder" => {
+                // 在独立配置中悬停第一个固定文件夹。使用实际计时和目录读取，不启动目录里的文件。
+                with(|a| {
+                    let i = a.dock.items.iter().position(|i| i.folder()).expect("需要固定一个本地文件夹");
+                    let (x, y) = (a.dock.center(i) * a.scale, (a.dock.plate.y + a.dock.plate.h / 2.) * a.scale);
+                    let (x, y) = match a.cfg.dock_pos {
+                        1 => (a.dock.surf.w - y as i32, x as i32), 2 => (y as i32, x as i32),
+                        3 => (x as i32, a.dock.surf.h - y as i32), _ => (x as i32, y as i32),
+                    };
+                    a.dock_move(x, y);
+                });
+                pump(1000);
+                with(|a| {
+                    let p = a.pop.as_ref().expect("文件夹预览没有弹出");
+                    assert!(matches!(p.kind, popup::Kind::Folder(_)));
+                    assert!(p.hits.iter().any(|(_, act)| matches!(act, popup::Act::Launch(..))));
+                    say(format!("dockhover:folder ok, scroll={}", p.max));
+                });
+                save("folder-hover");
             }
             "dockhover" => {
                 let mut p = None;

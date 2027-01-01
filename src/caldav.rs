@@ -31,6 +31,9 @@ pub struct Event {
     /// 事件所属日历的稳定身份（CalDAV 用日历的 target 地址，ICS 用来源名）
     #[serde(default)]
     pub calendar_id: String,
+    /// 合并启用来源时补齐，缓存仍按来源分别存储。
+    #[serde(skip)]
+    pub source_id: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Source {
@@ -299,7 +302,12 @@ fn save_cache(id: &str, events: &[Event]) -> Result<(), String> {
     std::fs::write(cache(id), protect(&plain, true)?).map_err(|e| e.to_string())
 }
 fn rebuild(by: &HashMap<String, Vec<Event>>, enabled: &[Source]) -> Vec<Event> {
-    let mut v: Vec<Event> = enabled.iter().filter_map(|s| by.get(&s.id)).flat_map(|e| e.iter().cloned()).collect();
+    let mut v: Vec<Event> = enabled.iter().flat_map(|s| {
+        by.get(&s.id).into_iter().flatten().cloned().map(move |mut e| {
+            e.source_id.clone_from(&s.id);
+            e
+        })
+    }).collect();
     v.sort_by_key(|e| (e.start, e.end, e.title.clone()));
     v
 }
@@ -421,7 +429,7 @@ fn fetch_source(s: &Source, gen: u64) -> Result<(Vec<Event>, bool), String> {
     }
 }
 /// 解析规则变更时递增，旧版本缓存自动触发一次完整历史刷新。
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 fn version_file(id: &str) -> PathBuf { dir().join("versions").join(format!("{id}.txt")) }
 /// 上一次完整刷新成功的时间：只有完整刷新才更新，增量同步不会重置它
 fn full_stamp(id: &str) -> PathBuf { dir().join("versions").join(format!("{id}.full")) }
@@ -881,6 +889,41 @@ fn wday_code(s: &str) -> Option<u32> {
     }
 }
 fn wday_of(day: i64) -> u32 { (day + 4).rem_euclid(7) as u32 }
+
+/// RFC 5545 §3.3.10：YEARLY 有 BYMONTH 时，BYDAY 的序号在月内计算。
+/// 这里只处理单个月份、单个带序号的星期，例如五月第二个周日或三月最后一个周日。
+struct YearlyWeekday { month: i64, ordinal: i64, weekday: i64 }
+impl YearlyWeekday {
+    fn parse(month: &str, byday: &str) -> Option<Self> {
+        let month = month.parse().ok()?;
+        let (prefix, code) = byday.split_at_checked(byday.len().checked_sub(2)?)?;
+        let ordinal = prefix.parse().ok()?;
+        if !(1..=12).contains(&month) || !matches!(ordinal, -5..=-1 | 1..=5) { return None; }
+        Some(Self { month, ordinal, weekday: wday_code(code)? as i64 })
+    }
+
+    fn next(&self, wall: i64, interval: i64, limit: i64) -> Option<i64> {
+        let mut year = civil(wall.div_euclid(86400)).0;
+        // UTC 上限可能在本地次年，精确的时区和截止检查仍由展开循环处理。
+        let last_year = civil(limit.div_euclid(86400) + 1).0;
+        loop {
+            year = year.checked_add(interval)?;
+            if year > last_year { return None; }
+            let first = days_from_civil(year, self.month, 1);
+            let last = first + days_in_month(year, self.month) as i64 - 1;
+            let day = if self.ordinal > 0 {
+                first + (self.weekday - wday_of(first) as i64).rem_euclid(7) + 7 * (self.ordinal - 1)
+            } else {
+                last - (wday_of(last) as i64 - self.weekday).rem_euclid(7) + 7 * (self.ordinal + 1)
+            };
+            // 当月没有第五个指定星期时跳过该年，不占 COUNT。
+            if (first..=last).contains(&day) {
+                return Some(day * 86400 + wall.rem_euclid(86400));
+            }
+        }
+    }
+}
+
 /// 一个「墙上时间」在该事件自己时区里的 UTC 偏移：Z 是 0，空是浮动（按本机时区规则），
 /// 其余按 TZID 查（含夏令时）。
 fn offset_for_wall(wall: i64, zone: &str) -> Option<i64> {
@@ -898,7 +941,9 @@ fn offset_for_wall(wall: i64, zone: &str) -> Option<i64> {
 /// 这样跨夏令时切换的重复日程仍然落在同一个本地钟点。
 fn expand_rule(base: &Event, rule: &str, ex: &[i64], window: Option<(i64, i64)>, budget: &mut Budget) -> Result<Vec<Event>, String> {
     let mut freq = ""; let mut interval = 1i64; let mut count: Option<usize> = None; let mut until = i64::MAX;
-    let mut byday: Vec<u32> = vec![];
+    let mut byday = "";
+    let mut bymonth = "";
+    let mut other_by = false;
     for part in rule.split(';') {
         let Some((k, v)) = part.split_once('=') else { continue };
         match k {
@@ -914,11 +959,15 @@ fn expand_rule(base: &Event, rule: &str, ex: &[i64], window: Option<(i64, i64)>,
                     utc(v.trim_end_matches('Z')).unwrap_or(i64::MIN)
                 };
             }
-            "BYDAY" => byday = v.split(',').filter_map(wday_code).collect(),
+            "BYDAY" => byday = v.trim(),
+            "BYMONTH" => bymonth = v.trim(),
+            _ if k.starts_with("BY") => other_by = true,
             _ => {}
         }
     }
     if freq.is_empty() { return Ok(if budget.add(base)? { vec![base.clone()] } else { vec![] }); }
+    let yearly = if freq == "YEARLY" && !other_by { YearlyWeekday::parse(bymonth, byday) } else { None };
+    let weekdays: Vec<_> = if freq == "WEEKLY" { byday.split(',').filter_map(wday_code).collect() } else { vec![] };
     let duration = (base.end - base.start).max(1);
     // 只展开日历会显示的窗口：大约近十年到未来一年半，既覆盖历史查询也避免无谓实例
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -947,7 +996,7 @@ fn expand_rule(base: &Event, rule: &str, ex: &[i64], window: Option<(i64, i64)>,
         if n >= max { break; }
         wall = match freq {
             "DAILY" => wall + 86400 * interval,
-            "WEEKLY" if !byday.is_empty() => {
+            "WEEKLY" if !weekdays.is_empty() => {
                 // 按天推进，只留下 BYDAY 列出的星期几；间隔按日历周算。
                 // 边界用候选自己的本地偏移换算成 UTC 再比，不能沿用 DTSTART 的固定偏移
                 let mut next = wall + 86400;
@@ -957,7 +1006,7 @@ fn expand_rule(base: &Event, rule: &str, ex: &[i64], window: Option<(i64, i64)>,
                     let Some(off) = offset_for_wall(next, zone) else { break; };
                     let t = next - off;
                     if t > hi || t > until { picked = Some(next); break; }
-                    if byday.contains(&wday_of(d)) && (d - week0).div_euclid(7).rem_euclid(interval) == 0 { picked = Some(next); break; }
+                    if weekdays.contains(&wday_of(d)) && (d - week0).div_euclid(7).rem_euclid(interval) == 0 { picked = Some(next); break; }
                     next += 86400;
                 }
                 let Some(next) = picked else { break; };
@@ -965,7 +1014,10 @@ fn expand_rule(base: &Event, rule: &str, ex: &[i64], window: Option<(i64, i64)>,
             }
             "WEEKLY" => wall + 7 * 86400 * interval,
             "MONTHLY" => shift_month(wall, interval as i32),
-            "YEARLY" => shift_month(wall, 12 * interval as i32),
+            "YEARLY" => if let Some(rule) = &yearly {
+                let Some(next) = rule.next(wall, interval, hi.min(until)) else { break; };
+                next
+            } else { shift_month(wall, 12 * interval as i32) },
             _ => break,
         };
     }
@@ -1041,7 +1093,7 @@ fn parse_event(block: &str, calendar: &str, calendar_id: &str) -> Option<Event> 
     };
     let title = unescape(&field(block, "SUMMARY").unwrap_or_else(|| "（无标题）".into()));
     let uid = field(block, "UID").unwrap_or_default();
-    Some(Event { title, calendar: calendar.into(), start, end, all_day, uid, tz, zone, calendar_id: calendar_id.into() })
+    Some(Event { title, calendar: calendar.into(), start, end, all_day, uid, tz, zone, calendar_id: calendar_id.into(), source_id: String::new() })
 }
 /// 解析时间字段，同时返回 (UTC 时刻, 该时刻的本地偏移, 事件自己的时区)：
 /// 时区是 "Z"（UTC）、空（浮动时间）或 TZID；重复规则按本地日期递推时要用
@@ -1382,12 +1434,12 @@ mod tests {
         let e = parse_events(ics, "工作").unwrap();
         assert_eq!(e.len(), 4);
         assert_eq!(e[3].start - e[0].start, 3 * 7 * 86400);
-        let old = vec![Event { title: "旧".into(), calendar: "工作".into(), start: 100, end: 200, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() }];
+        let old = vec![Event { title: "旧".into(), calendar: "工作".into(), start: 100, end: 200, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }];
         let merged = merge_events(old, e.clone(), 0, 500);
         assert_eq!(merged.len(), 4, "刷新窗口内的旧数据应由新结果替换");
         let merged = merge_events(merged, e.clone(), 0, 500);
         assert_eq!(merged.len(), 4);
-        let old = vec![Event { title: "更早".into(), calendar: "工作".into(), start: 10, end: 20, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() }];
+        let old = vec![Event { title: "更早".into(), calendar: "工作".into(), start: 10, end: 20, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }];
         let merged = merge_events(old, e.clone(), 100_000, 200_000);
         assert_eq!(merged.len(), 5, "刷新窗口外的历史必须保留");
     }
@@ -1397,8 +1449,8 @@ mod tests {
         let now = 1_000_000i64;
         let day = 86400i64;
         let old = vec![
-            Event { title: "窗口内外沿".into(), calendar: "工作".into(), start: now - 580 * day, end: now - 580 * day + 3600, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() },
-            Event { title: "窗口内".into(), calendar: "工作".into(), start: now - 100 * day, end: now - 100 * day + 3600, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new() },
+            Event { title: "窗口内外沿".into(), calendar: "工作".into(), start: now - 580 * day, end: now - 580 * day + 3600, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() },
+            Event { title: "窗口内".into(), calendar: "工作".into(), start: now - 100 * day, end: now - 100 * day + 3600, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() },
         ];
         let merged = merge_events(old, vec![], now - 565 * day, now + 565 * day);
         assert_eq!(merged.len(), 1, "窗口外的旧历史应保留，窗口内由新结果替换");
@@ -1430,6 +1482,39 @@ mod tests {
         assert_eq!(e[0].title, "很长的标题");
         assert_eq!(normalize_url(" webcal://example.com/a.ics "), "https://example.com/a.ics");
         assert_eq!(normalize_url("https://example.com/a.ics"), "https://example.com/a.ics");
+    }
+    #[test]
+    fn yearly_holidays_follow_the_weekday_in_each_year() {
+        // 订阅以 1970 年为起点。固定查询窗口，避免测试依赖运行当天的日期。
+        let window = Some((date_utc("20260101").unwrap(), date_utc("20281231").unwrap()));
+        for (start, rule, expected) in [
+            ("19700510", "BYMONTH=5;BYDAY=2SU", ["20260510", "20270509", "20280514"]),
+            ("19700621", "BYDAY=3SU;BYMONTH=6", ["20260621", "20270620", "20280618"]),
+            ("19701126", "BYMONTH=11;BYDAY=4TH", ["20261126", "20271125", "20281123"]),
+            ("19701225", "BYMONTH=12;BYMONTHDAY=25", ["20261225", "20271225", "20281225"]),
+        ] {
+            let ics = format!("BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:{start}\r\nRRULE:FREQ=YEARLY;{rule}\r\nEND:VEVENT");
+            let events = parse_events_into(&ics, "节日", "test", &mut Budget::default(), window).unwrap();
+            let starts: Vec<_> = events.iter().map(|e| e.start).collect();
+            assert_eq!(starts, expected.map(|d| date_utc(d).unwrap()), "{rule}");
+        }
+    }
+    #[test]
+    fn yearly_fifth_weekday_skips_missing_dates_without_using_count() {
+        // 2028 到 2031 年的五月都没有第五个周日。被排除的 2027 年仍占一次 COUNT。
+        let ics = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260531\r\nRRULE:FREQ=YEARLY;BYMONTH=5;BYDAY=5SU;COUNT=3\r\nEXDATE;VALUE=DATE:20270530\r\nEND:VEVENT";
+        let window = Some((date_utc("20260101").unwrap(), date_utc("20350101").unwrap()));
+        let events = parse_events_into(ics, "节日", "test", &mut Budget::default(), window).unwrap();
+        let starts: Vec<_> = events.iter().map(|e| e.start).collect();
+        assert_eq!(starts, ["20260531", "20320530"].map(|d| date_utc(d).unwrap()));
+    }
+    #[test]
+    fn yearly_last_weekday_keeps_wall_time_and_honors_interval_and_until() {
+        let ics = "BEGIN:VEVENT\r\nDTSTART:20260329T093000Z\r\nRRULE:FREQ=YEARLY;INTERVAL=2;BYMONTH=3;BYDAY=-1SU;UNTIL=20280326T093000Z\r\nEND:VEVENT";
+        let window = Some((date_utc("20260101").unwrap(), date_utc("20350101").unwrap()));
+        let events = parse_events_into(ics, "日程", "test", &mut Budget::default(), window).unwrap();
+        let starts: Vec<_> = events.iter().map(|e| e.start).collect();
+        assert_eq!(starts, ["20260329T093000", "20280326T093000"].map(|d| utc(d).unwrap()));
     }
     #[test]
     fn weekly_byday_generates_each_weekday() {

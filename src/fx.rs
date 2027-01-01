@@ -857,6 +857,11 @@ pub fn arm(on: bool) {
 }
 /// 刚点过托盘右键：随后出现的窗口多半是菜单
 pub fn hush() { HUSH.store(unsafe { GetTickCount64() } + 1500, Ordering::Relaxed); }
+/// 本进程窗口激活/失焦时刷新原始输入订阅，避免同进程键盘 Raw Input 屏蔽 WH_KEYBOARD_LL
+pub fn sync_focus() {
+    let t = EYE_TID.load(Ordering::Relaxed);
+    if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_LOOK, WPARAM(0), LPARAM(0)); } }
+}
 /// 眼线程的编号，以及叫它挂上、摘下系统事件钩子的消息（钩子只能由挂它的线程摘）
 static EYE_TID: AtomicU32 = AtomicU32::new(0);
 const EYE_ON: u32 = WM_APP + 1;
@@ -871,8 +876,16 @@ const EYE_PRESS: u32 = WM_APP + 9;
 /// 上次把鼠标位置告诉眼线程的时间
 static MOVED: AtomicU32 = AtomicU32::new(0);
 /// 兜底监听标题栏右上角左键按下：部分自绘标题栏框架（如 GPUI）会吞掉 WM_NCLBUTTONDOWN 而不调 SetCapture，
-/// 收不到 EVENT_SYSTEM_CAPTURESTART。回调内不做锁、SendMessage 或耗时操作，只把坐标发给眼线程。
+/// 收不到 EVENT_SYSTEM_CAPTURESTART。回调不等待锁或其他线程，不做同步窗口查询。
 unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && lp.0 != 0 && BAR_EDGES.load(Ordering::Relaxed) {
+        match wp.0 as u32 {
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                crate::bar::edge::pointer((*(lp.0 as *const MSLLHOOKSTRUCT)).pt, wp.0 != WM_MOUSEMOVE as usize);
+            }
+            _ => {}
+        }
+    }
     if code == HC_ACTION as i32 && lp.0 != 0 && DESKTOP_CLICKS.load(Ordering::Relaxed)
         && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
         crate::desk::mouse(wp.0 as u32, &*(lp.0 as *const MSLLHOOKSTRUCT));
@@ -897,6 +910,14 @@ unsafe extern "system" fn mouse_ll(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
 /// 低级鼠标钩子单独用一个线程：全系统的鼠标移动都要等它返回，不能和会等别的窗口回话的眼线程放在一起
 static MOUSE_TID: AtomicU32 = AtomicU32::new(0);
 static DESKTOP_CLICKS: AtomicBool = AtomicBool::new(false);
+static BAR_EDGES: AtomicBool = AtomicBool::new(false);
+
+/// 仅在有收起的顶栏等待悬停时复用现有鼠标监听。
+pub(crate) fn bar_edges(on: bool) {
+    if BAR_EDGES.swap(on, Ordering::SeqCst) == on { return; }
+    if on { mouse_watch(); }
+    mouse_look();
+}
 
 /// 桌面和窗口动画共用一个鼠标钩子，任一功能单独开启时也能工作。
 pub fn desktop_clicks(on: bool) {
@@ -942,7 +963,7 @@ fn start_mouse_watch() {
         HOVER.store(!crate::sys::win10(), Ordering::Relaxed);
         let mut hook: Option<HHOOK> = None;
         loop {
-            let on = ARMED.load(Ordering::SeqCst) || DESKTOP_CLICKS.load(Ordering::SeqCst);
+            let on = ARMED.load(Ordering::SeqCst) || DESKTOP_CLICKS.load(Ordering::SeqCst) || BAR_EDGES.load(Ordering::SeqCst);
             if on && hook.is_none() {
                 hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll), None, 0).ok();
             } else if !on {
@@ -1325,11 +1346,12 @@ fn listen(on: bool) {
     let d = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE }, hwndTarget: if on { sink } else { HWND::default() } };
     if unsafe { RegisterRawInputDevices(&[d], size_of::<RAWINPUTDEVICE>() as u32) }.is_ok() { EARS.store(on, Ordering::Relaxed); }
 }
-/// 前台换了窗口，或者能不能做动画变了：只在做得了动画、前台又是这类窗口时听
+/// 前台换了窗口，或者能不能做动画变了：只在做得了动画、前台又是外部窗口时听
 fn tune(h: HWND) {
     let armed = ARMED.load(Ordering::Relaxed);
-    keys(armed && enabled(CLOSE));
-    listen(armed && enabled(MINIMIZE | CLOSE) && !h.0.is_null() && framed(h));
+    let foreign = !h.0.is_null() && crate::taskbar::pid_of(h) != std::process::id();
+    keys(armed && enabled(CLOSE) && foreign && main_like(h));
+    listen(armed && enabled(MINIMIZE | CLOSE) && foreign && framed(h));
 }
 /// 刚用 Alt+F4 关的窗口
 static KEYED: AtomicIsize = AtomicIsize::new(0);
@@ -3026,6 +3048,13 @@ static FLYING: AtomicUsize = AtomicUsize::new(0);
 fn idle_limit(has_studio: bool) -> Duration {
     if has_studio { Duration::from_millis(240) } else { Duration::from_secs(12) }
 }
+
+/// 有些显示器按电源键时 Windows 仍认为屏幕亮着。输入和动画都闲置五分钟后
+/// 释放常驻捕获，正常操作期间保留预热，避免每次最小化都重建设备。
+fn capture_wait_ms(idle: Duration, input_ms: u32) -> u32 {
+    let quiet = idle.min(Duration::from_millis(input_ms as u64));
+    300_000u32.saturating_sub(quiet.as_millis() as u32)
+}
 /// 鼠标离开标题栏按钮后，预先取着的画面再留这么久
 const WARM: Duration = Duration::from_secs(2);
 /// 展开播完、真窗口恢复之后，画面至少再盖这么久，等它自己重画好。
@@ -3222,12 +3251,20 @@ fn run(rx: Receiver<Cmd>) {
                     }
                     match f.rx.try_recv() { Ok(c) => Some(c), Err(std::sync::mpsc::TryRecvError::Empty) => None, Err(_) => return }
                 } else {
-                    f.serve();
+                    f.serve(crate::display_power::off());
                     if f.slim && f.gpu.is_some() {
-                        // 什么都不用照看：一直睡到有命令或窗口消息
+                        // 等下条命令、窗口消息或长时间无输入，到期后回到通道阻塞等待。
                         match f.rx.try_recv() {
                             Ok(c) => Some(c),
-                            Err(std::sync::mpsc::TryRecvError::Empty) => { unsafe { MsgWaitForMultipleObjectsEx(None, u32::MAX, QS_ALLINPUT, MWMO_INPUTAVAILABLE); } pump(); None }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                let ms = capture_wait_ms(f.idle.elapsed(), crate::sys::last_input().1);
+                                if ms == 0 { f.reset(); }
+                                else {
+                                    unsafe { MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
+                                    pump();
+                                }
+                                None
+                            }
                             Err(_) => return,
                         }
                     } else if let Some(g) = &f.gpu {
@@ -3287,6 +3324,8 @@ impl Fx {
         Fx { rx, queue: Default::default(), cur: (0, 0), began: Instant::now(), flights: vec![], haste: 1.0, warm: None, want: None, rest: false, slim: false, room: None, shots: vec![], idle: Instant::now(), gpu: None, retry: None }
     }
     fn ensure_gpu(&mut self, h: HWND) -> bool {
+        // 关屏前已排队的命令仍走原有的窗口恢复路径，不能重新启动捕获。
+        if crate::display_power::off() { return false; }
         if self.gpu.is_some() { return true; }
         if self.retry.is_some_and(|t| t > Instant::now()) { return false; }
         match Gpu::new(h) {
@@ -3342,10 +3381,17 @@ impl Fx {
     /// 在飞的画面不受影响：它们照自己的节奏播完，不加速也不跳到终点
     fn hurry(&mut self) -> Hurry {
         while let Ok(c) = self.rx.try_recv() { if let Some(c) = self.take_in(c) { self.queue.push_back(c); } }
-        if self.queue.iter().any(|c| matches!(c, Cmd::Press(..) | Cmd::Quit)) { Hurry::Now } else if self.queue.is_empty() { Hurry::No } else { Hurry::Soon }
+        if crate::display_power::off() || self.queue.iter().any(|c| matches!(c, Cmd::Press(..) | Cmd::Quit)) { Hurry::Now } else if self.queue.is_empty() { Hurry::No } else { Hurry::Soon }
     }
     /// 手上没有命令、也没有画面在飞时：办预热，照看预先取着的画面，留预览
-    fn serve(&mut self) {
+    fn serve(&mut self, display_off: bool) {
+        // 迟到的预热会撤销 Cmd::Rest。屏幕关闭期间始终释放 Studio 和它的捕获会话。
+        if display_off {
+            self.want = None;
+            self.rest = false;
+            self.reset();
+            return;
+        }
         if let Some((h,alt)) = self.want.take().filter(|(_, alt)| !obsolete_alt_preview(*alt)) {
             if self.gpu.as_ref().is_some_and(|g| g.desk != screen()) { self.reset(); }
             self.ensure_gpu(hw(h));
@@ -3913,7 +3959,7 @@ impl Fx {
         }
         drop(fd);
         drop(quieted);
-        if z_aborted { return Ok(()); }
+        if z_aborted || crate::display_power::off() { return Ok(()); }
         // 真窗口恢复后画面再盖一会儿，等它重画好；按时间算，高刷新率的屏幕上也够
         let (t, mut n) = (Instant::now(), 0);
         while n < 2 || t.elapsed() < LINGER { self.beat(|g| paint(g, &cap, &j))?; n += 1; }
@@ -4273,6 +4319,28 @@ mod tests {
         assert_eq!(idle_limit(false), Duration::from_secs(12));
     }
 
+    #[test]
+    fn capture_timeout_requires_both_input_and_animation_idle() {
+        assert_eq!(capture_wait_ms(Duration::from_secs(600), 1_000), 299_000);
+        assert_eq!(capture_wait_ms(Duration::from_secs(1), 600_000), 299_000);
+        assert_eq!(capture_wait_ms(Duration::from_secs(300), 300_000), 0);
+        assert_eq!(capture_wait_ms(Duration::MAX, u32::MAX), 0);
+    }
+
+    #[test]
+    fn display_off_discards_late_warm_without_creating_a_device() {
+        let mut f = Fx::new(channel().1);
+        f.take_in(Cmd::Rest);
+        f.take_in(Cmd::Warm(0, None));
+        assert!(f.want.is_some() && !f.rest);
+        f.serve(true);
+        assert!(f.want.is_none() && f.gpu.is_none() && f.retry.is_none());
+        f.serve(false);
+        assert!(f.gpu.is_none() && f.retry.is_none());
+        f.take_in(Cmd::Warm(0, None));
+        assert!(f.want.is_some());
+    }
+
     /// 单进程只测一次。用合成图隔离设备初始化和首次大画布提交，既不抓取应用，也不显示覆盖层。
     #[test]
     #[ignore = "requires a Windows desktop and hardware GPU, run each case in a fresh process"]
@@ -4292,7 +4360,7 @@ mod tests {
         let prepare = Instant::now();
         if warm {
             assert!(fx.take_in(Cmd::Warm(0, None)).is_none());
-            fx.serve();
+            fx.serve(false);
             let g = fx.gpu.as_ref().unwrap();
             let area = g.face.borrow().area;
             assert_eq!((area.right - area.left, area.bottom - area.top), (16, 16));
@@ -4320,10 +4388,14 @@ mod tests {
         println!("FX warm={warm} studio={} prepare_us={} init_us={} first_submit_us={}",
             g.studio.is_some(), prepared.as_micros(), ready.as_micros(), start.elapsed().as_micros());
         assert!(!g.up.get() && g.last.get().is_some());
+        let studio = g.studio.as_ref().map(Rc::downgrade);
         drop(cap);
         assert!(fx.take_in(Cmd::Rest).is_none());
-        fx.serve();
+        // 预热组模拟熄屏与下一条预热交错，冷启动组保留普通 Rest 路径。
+        if warm { assert!(fx.take_in(Cmd::Warm(0, None)).is_none()); }
+        fx.serve(warm);
         assert!(fx.gpu.is_none());
+        if let Some(studio) = studio { assert!(studio.upgrade().is_none()); }
         unsafe { CoUninitialize(); }
     }
     #[test]
@@ -4361,7 +4433,7 @@ mod tests {
         assert!(f.take_in(Cmd::Warm(0, None)).is_none() && !f.rest && f.want == Some((0, None)));
         f.want = None;
         assert!(f.take_in(Cmd::Rest).is_none());
-        f.serve();
+        f.serve(false);
         assert!(!f.rest && f.gpu.is_none());
     }
     #[test]

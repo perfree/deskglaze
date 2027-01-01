@@ -113,6 +113,14 @@ pub(crate) fn memory(stage: &str) {
     }
 }
 
+// Opt-in controls for comparing one resource path at a time in isolated test processes.
+pub(crate) static SHARED_TEXT: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("DG_SWITCHER_SHARED_TEXT").is_some());
+pub(crate) static OLD_UPLOAD: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("DG_SWITCHER_OLD_UPLOAD").is_some());
+
+pub(crate) fn shared_lines(g: &Gfx) -> usize { g.lines.borrow().len() }
+
 pub(crate) fn snapshot(stage: &str, g: Option<&Gfx>) {
     std::thread::sleep(std::time::Duration::from_millis(150));
     memory(stage);

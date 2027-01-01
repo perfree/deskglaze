@@ -1,4 +1,5 @@
 //! plugins-old 里换下来的旧插件：算一算占了多少，主人确认后清掉用不着的。
+//! 装了新的以后每个插件只留最近两份，更早的自动清掉。
 //! 只清和发布时一字不差、随时能重新下载的；还能换回去的、改过的、说不清的都留着。
 use super::{jobs, linked, meta, receipt, Job, Receipt, StoreDoc};
 use crate::{dist, store};
@@ -101,16 +102,54 @@ fn clean(root: &Path, doc: Option<&StoreDoc>) -> (usize, u64) {
     let mut done = (0, 0);
     for n in names(root) {
         // 每一份都重新看：清的时候可能正好在装别的
-        let Some(w) = free(root, &n, &Held::read(root), doc) else { continue };
-        let d = old(root).join(&n);
-        let b = size(&d);
-        if w.keys().all(|f| std::fs::remove_file(d.join(f)).is_ok()) && std::fs::remove_dir(&d).is_ok() { done = (done.0 + 1, done.1 + b); }
+        if let Some(b) = wipe(root, &n, doc) { done = (done.0 + 1, done.1 + b); }
     }
-    // 旧插件已经不在了的记录也不用留
+    forget(root);
+    done
+}
+/// 清掉这一份，返回多大；不能清、没清干净就是 None
+fn wipe(root: &Path, name: &str, doc: Option<&StoreDoc>) -> Option<u64> {
+    let w = free(root, name, &Held::read(root), doc)?;
+    let d = old(root).join(name);
+    let b = size(&d);
+    (w.keys().all(|f| std::fs::remove_file(d.join(f)).is_ok()) && std::fs::remove_dir(&d).is_ok()).then_some(b)
+}
+/// 旧插件已经不在了的记录也不用留
+fn forget(root: &Path) {
     for f in std::fs::read_dir(meta(root).join("aside")).into_iter().flatten().flatten() {
         if f.path().file_stem().is_some_and(|n| !old(root).join(n).exists()) { let _ = std::fs::remove_file(f.path()); }
     }
+}
+
+/// 每个插件自动留最近几份
+const KEEP: usize = 2;
+/// 什么时候换下来的。名字里的时间有秒、毫秒、纳秒三种，都换成纳秒
+fn when(name: &str) -> u128 {
+    let t = name.rsplit('-').next().unwrap_or("");
+    let unit = match t.len() { ..=11 => 1_000_000_000, 12..=14 => 1_000_000, 15..=17 => 1_000, _ => 1 };
+    t.parse::<u128>().unwrap_or(0) * unit
+}
+/// 比最近几份更早的里面，把能清的清掉。留着的几份不管能不能清都占名额
+fn prune(root: &Path, doc: Option<&StoreDoc>) -> usize {
+    let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for n in names(root) { if let Some(id) = ids(&n).last() { by.entry(id.to_string()).or_default().push(n); } }
+    let mut done = 0;
+    for mut v in by.into_values() {
+        v.sort_by_key(|n| std::cmp::Reverse(when(n)));
+        done += v.iter().skip(KEEP).filter(|n| wipe(root, n, doc).is_some()).count();
+    }
+    if done > 0 { forget(root); }
     done
+}
+/// 刚装好一个插件：在安装的后台线程里顺手清一遍
+pub fn tidy() {
+    if cfg!(test) { return; }
+    let g = dist::cached::<StoreDoc>();
+    let n = prune(&crate::config::dir(), g.as_ref().map(|g| &g.doc));
+    if n > 0 {
+        STATE.lock().unwrap().stale = true;
+        crate::config::log(&format!("清掉 {n} 份更早的旧插件"));
+    }
 }
 
 // ---------- 设置里的那几行 ----------
@@ -192,6 +231,25 @@ mod tests {
         assert!(old(&root).join("mine").join("main.js").is_file() && note_of(&root, &at("edited")).is_file());
         let o = count(&root, None);
         assert_eq!((o.all, o.free), (11, 0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// 每个插件留最近两份；更早的也只清原封不动的
+    #[test]
+    fn keeps_the_latest_two() {
+        let root = room("prune");
+        // 秒、毫秒、纳秒混着，从旧到新
+        let a = ["a-1700000001000", "a-1700000002000", "a-back-1700000003", "a-1700000004000000000", "a-1700000005000"];
+        for n in a { aside(&root, n, "a", &F); }
+        for n in ["b-1700000001000", "b-1700000002000"] { aside(&root, n, "b", &F); }
+        std::fs::write(old(&root).join(a[1]).join("main.js"), "改过").unwrap();
+        assert_eq!(prune(&root, None), 2);
+        let has = |n: &str| old(&root).join(n).is_dir();
+        assert_eq!(a.map(has), [false, true, false, true, true]);
+        assert!(has("b-1700000001000") && has("b-1700000002000") && !note_of(&root, a[0]).exists() && note_of(&root, a[1]).exists());
+        // 还能换回去的那份再旧也留着
+        for n in ["b-1700000003000", "b-1700000004000"] { aside(&root, n, "b", &F); }
+        dist::write(&meta(&root).join("installed").join("b.json"), &serde_json::to_vec(&slip("b", &F, Some("b-1700000001000"))).unwrap()).unwrap();
+        assert_eq!((prune(&root, None), has("b-1700000001000"), has("b-1700000002000")), (1, true, false));
         std::fs::remove_dir_all(root).unwrap();
     }
     /// 指向别处的一律不动，外面的文件都还在

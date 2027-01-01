@@ -1,7 +1,8 @@
-// Compiled only for manifests declaring API 11. Keep state private to this instance.
+// Compiled for manifests declaring API 11 and later. Keep state private to this instance.
 (function(api) {
 'use strict';
-const {desk,n,call,rpc,on,toBytes}=api;
+const {desk,n,i,call,rpc,on,toBytes}=api;
+const api12=i.level>=12;
 const key = v => {
   if (typeof v!=='string'|| !/^[a-zA-Z0-9._-]{1,48}$/.test(v)) throw Error('expected a stable id');
   return v;
@@ -46,14 +47,103 @@ const watch=new Set(['system.lock','system.unlock','system.resume','system.suspe
   'fullscreen.changed','idle.changed','clipboard.changed','device.connected','device.disconnected','dock.itemClicked',
   'dock.itemHovered','calendar.changed','spectrum','drop','plugins.changed']);
 const listen=desk.on;
-desk.on=(name,fn)=>{
-  const first=!on.get(name)?.length, off=listen(name,fn);
-  const set=enabled=>rpc('watch',{name,enabled}).catch(console.warn);
-  if(first&&watch.has(name))set(true);
-  let active=true;
-  return ()=>{if(!active)return;active=false;off();if(watch.has(name)&&!on.get(name)?.length)set(false);};
+const specSubs=new Set();
+const pendingWatches=new Map();
+// 只重试尚未同步的最新配置。晚到的失败不能把新订阅撤掉，退订也不能在队列满时丢失。
+function syncWatch(name,enabled,opts={}) {
+  const prev=pendingWatches.get(name);
+  if(prev)clearTimeout(prev.timer);
+  const state={delay:60};
+  pendingWatches.set(name,state);
+  const send=()=>rpc('watch',{name,enabled,...opts}).then(()=>{
+    if(pendingWatches.get(name)===state)pendingWatches.delete(name);
+  },e=>{
+    if(pendingWatches.get(name)!==state)return;
+    if(['too many requests','host queue or payload limit','host timeout'].includes(e.message)){
+      state.timer=setTimeout(send,state.delay);
+      state.delay=Math.min(2000,state.delay*2);
+    }else{
+      pendingWatches.delete(name);
+      console.warn(e);
+    }
+  });
+  send();
+}
+const specNum=(v,lo,hi,def)=>{
+  if(v==null)return def;
+  const x=Number(v);
+  return Number.isFinite(x)?Math.max(lo,Math.min(hi,Math.round(x))):def;
 };
-desk.media.onSpectrum=fn=>desk.on('spectrum',fn);
+const downBands=(src,n)=>{
+  if(src.length<=n)return src.slice();
+  const out=new Array(n);
+  for(let i=0;i<n;i++){
+    const a=Math.floor(i*src.length/n);
+    const b=Math.max(a+1,Math.min(src.length,Math.floor((i+1)*src.length/n)));
+    let m=0;
+    for(let k=a;k<b;k++)if(src[k]>m)m=src[k];
+    out[i]=m;
+  }
+  return out;
+};
+const onSpecEvent=d=>{
+  if(!d||!Array.isArray(d.bands))return;
+  const now=Date.now();
+  const bl=d.bands.length,bands=new Array(bl);
+  for(let i=0;i<bl;i++)bands[i]=d.bands[i]*0.001;
+  let wave=[];
+  if(Array.isArray(d.wave)&&d.wave.length){
+    const wl=d.wave.length;
+    wave=new Array(wl);
+    for(let i=0;i<wl;i++)wave[i]=d.wave[i]*0.001;
+  }
+  for(const s of [...specSubs]){
+    if(!specSubs.has(s)||bl<s.bands||(!d.silent&&now+2<s.due))continue;
+    const gap=1000/s.fps;
+    s.due=d.silent?0:(s.due+gap<=now?now+gap:s.due+gap);
+    try{
+      const result=s.fn({...d,bands:downBands(bands,s.bands),wave:s.wave?wave.slice():[]});
+      if(result?.then)Promise.resolve(result).catch(n.fail);
+    }catch(e){n.fail(e);}
+  }
+};
+if(api12)listen('spectrum.detail',onSpecEvent);
+function syncSpec(){
+  let bands=8,fps=1,wave=false;
+  for(const s of specSubs){bands=Math.max(bands,s.bands);fps=Math.max(fps,s.fps);wave||=s.wave;}
+  syncWatch('spectrum.detail',specSubs.size>0,{bands,fps,wave});
+}
+function watchSpectrum(opts,fn){
+  if(!api12)throw Error('requires API 12');
+  if(!desk.permissions.includes('spectrum'))throw Error('permission denied');
+  if(typeof fn!=='function')throw TypeError('function expected');
+  const sub={
+    bands:specNum(opts?.bands,8,256,64), fps:specNum(opts?.fps,1,60,60),
+    wave:!!opts?.wave&&desk.permissions.includes('waveform'), due:0, fn
+  };
+  specSubs.add(sub);
+  syncSpec();
+  return ()=>{if(specSubs.delete(sub))syncSpec();};
+}
+desk.on=(name,a,b)=>{
+  if(name==='spectrum'&&a&&typeof a==='object')return watchSpectrum(a,b);
+  const snapshot=name==='media.progress'||name==='layer.visibility';
+  if(snapshot){
+    if(!api12)throw Error('requires API 12');
+    if(!desk.permissions.includes(name==='media.progress'?'media':'layer'))throw Error('permission denied');
+  }
+  const first=!on.get(name)?.length, off=listen(name,a);
+  if(snapshot||(first&&watch.has(name)))syncWatch(name,true);
+  let active=true;
+  return ()=>{
+    if(!active)return;
+    active=false;
+    off();
+    if((snapshot||watch.has(name))&&!on.get(name)?.length)syncWatch(name,false);
+  };
+};
+desk.media.onSpectrum=(a,b)=>typeof a==='function'?desk.on('spectrum',a):watchSpectrum(a,b);
+if(api12)desk.media.onProgress=fn=>desk.on('media.progress',fn);
 const expose=desk.plugins.expose;
 desk.plugins.expose=(name,allow,handler,version=1)=>{
   key(name);
@@ -111,7 +201,7 @@ desk.db={table(name){
 let messages={};
 desk.i18n={
   register:locales=>{messages=locales;},
-  t:(id,params={})=>String(messages[desk.lang]?.[id]??messages.en?.[id]??id).replace(/\{(\w+)\}/g,(m,k)=>Object.hasOwn(params,k)?String(params[k]):m)
+  t:(id,params={})=>String(messages[desk.lang]?.[id]??(desk.lang==="zh-TW"?messages.zh?.[id]:undefined)??messages.en?.[id]??id).replace(/\{(\w+)\}/g,(m,k)=>Object.hasOwn(params,k)?String(params[k]):m)
 };
 
 // One timer for all registered deadlines. Restore callbacks by stable id on load.
@@ -222,6 +312,7 @@ desk.layer.animate=(name,target,opts={})=>{
     return Object.fromEntries(keys.map(a=>[a,start[a]+(target[a]-start[a])*k]));
   });
 };
+if(api12)desk.layer.onVisibility=fn=>desk.on('layer.visibility',fn);
 desk.animation={cancel,sprite(name,{image,columns,rows=1,fps=12,loop=false}){
   const count=columns*rows,s=states.get(name);
   if(!s?.w||!s.h||!Number.isInteger(count)||count<1||count>1024||!Number.isInteger(rows)||!Number.isInteger(columns)||rows<1||columns<1||columns>64||rows>64)throw Error('sprite dimensions');

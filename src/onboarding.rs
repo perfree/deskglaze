@@ -297,8 +297,7 @@ impl App {
                 self.guide_desktop(r, None, o);
                 r.head(t!("guide.hello"));
                 r.guide_text(t!("guide.intro"));
-                let names: Vec<_> = std::iter::once(t!("set.mode.auto")).chain(crate::lang::LANGS.iter().map(|l| l.1)).collect();
-                r.seg(t!("set.lang"), r.l(), &names, Some(self.cfg.lang as usize), |i| Act::Pick("lang", i as u8));
+                r.dropdown(t!("set.lang"), "lang", &crate::lang::OPTIONS);
                 r.end();
                 r.guide_text(t!("guide.skip.tip"));
             }
@@ -516,6 +515,11 @@ impl App {
 }
 
 pub(super) fn reset(o: &mut Opts, key: &'static str) {
+    match key {
+        "alpha" => { o.alpha = super::material_alpha(o.style); return; }
+        "bar_alpha" if o.bar_style != 0 => { o.bar_alpha = super::material_alpha(o.bar_style - 1); return; }
+        _ => {}
+    }
     let mut defaults = Opts::default();
     if let (Some(v), Some(d)) = (o.flag(key), defaults.flag(key)) { *v = *d; }
     if let (Some((v,..)), Some((d,..))) = (o.num(key), defaults.num(key)) { *v = *d; }

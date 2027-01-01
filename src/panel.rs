@@ -24,6 +24,7 @@ pub struct El {
     /** 行内次要动作（右侧小按钮或 Shift+Enter）与 Ctrl+C 复制内容 */ pub aux_icon: u32, pub aux_act: String, pub aux_open: String, pub aux_args: String, pub copy: String,
     /** 行级预览动作（显式选行后按 Space 触发）与输入框选行变更、Esc 拦截回调（存在 sel_act 即启用默认不选行模式） */ pub preview_act: String, pub sel_act: String, pub esc_act: String,
     /** 子级缩进与左侧导引条 */ pub indent: bool,
+    /** 仅在插件面板展示，避免将编辑表单的一部分放到岛上。 */ pub panel_only: bool,
 }
 
 /// 等插件更新面板最多多久（毫秒）
@@ -70,7 +71,7 @@ pub fn tag(k: &str) -> Option<Tag> {
 pub fn isle(s: &str) -> Option<El> { read(Tag::Isle, s) }
 /// 只有文字、没有选项的元素
 pub fn blank(tag: Tag, r: &str) -> El {
-    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false, live: false, drop: false, aux_icon: 0, aux_act: String::new(), aux_open: String::new(), aux_args: String::new(), copy: String::new(), preview_act: String::new(), sel_act: String::new(), esc_act: String::new(), indent: false }
+    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false, live: false, drop: false, aux_icon: 0, aux_act: String::new(), aux_open: String::new(), aux_args: String::new(), copy: String::new(), preview_act: String::new(), sel_act: String::new(), esc_act: String::new(), indent: false, panel_only: false }
 }
 fn read(tag: Tag, r: &str) -> Option<El> {
     let mut e = blank(tag, r);
@@ -103,6 +104,7 @@ pub fn opt(e: &mut El, k: &str, v: &str) -> bool {
             "bold" => e.bold = true,
             "fit" => e.fit = true,
             "indent" => e.indent = v != "0",
+            "panel_only" => e.panel_only = v != "0",
             "level" if e.tag == Tag::Isle => e.level = match v { "passive" => crate::plugin::Level::Passive, "urgent" => crate::plugin::Level::Urgent, _ => crate::plugin::Level::Active },
             "bare" if e.tag == Tag::Isle => e.bare = v != "0",
             "size" => e.size = v.parse().ok().filter(|n: &f32| n.is_finite()).unwrap_or(0.0),
@@ -142,6 +144,10 @@ pub fn tidy(v: Vec<El>) -> Vec<El> {
 }
 
 impl El {
+    pub fn on_island(&self, bare: bool) -> bool {
+        !self.panel_only && (matches!(self.tag, Tag::Row | Tag::Bar | Tag::Button | Tag::Cell)
+            || bare && self.tag == Tag::Canvas)
+    }
     pub fn pct(&self) -> Option<f32> { self.value.trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0)) }
     /// 滑块的范围；写反了、一样大的也能用
     fn range(&self) -> (f32, f32) { (self.lo, if self.hi > self.lo { self.hi } else { self.lo + 1.0 }) }
@@ -296,9 +302,15 @@ impl App {
         let Some(id) = self.panel_id() else { return self.untimer(T_PANEL) };
         if !self.plugins.list.iter().any(|p| p.id == id && p.on) { self.untimer(T_PANEL); return self.close_pop(); }
         match self.plugins.view(&id) { Some(ms) => self.timer(T_PANEL, ms), None => self.untimer(T_PANEL) }
+        let typing = self.panel_input().is_some();
+        // 表单已经关闭。取消或删除后不能把旧草稿带给下一个输入框。
+        if let Some(p) = self.pop.as_mut().filter(|p| !typing && p.focus.as_deref() == Some("ime")) {
+            p.clear_query();
+            p.focus = None;
+            self.panel_forget();
+        }
         self.draw_pop();
         // 有输入框才加载输入法
-        let typing = self.panel_input().is_some();
         if let Some(p) = self.pop.as_mut().filter(|p| typing && p.focus.is_none()) {
             p.focus = Some("ime".into());
             unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(p.surf.hwnd, Default::default(), windows::Win32::UI::Input::Ime::IACE_DEFAULT); }
@@ -736,7 +748,7 @@ pub fn wrap_kept(g: &Gfx, s: &str, size: f32, w: f32, max: usize) -> std::rc::Rc
     use std::hash::{Hash, Hasher};
     thread_local! { static KEPT: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Vec<String>>>> = Default::default(); }
     let mut k = std::hash::DefaultHasher::new();
-    (s, size.to_bits(), w.to_bits(), max, g.font).hash(&mut k);
+    (s, size.to_bits(), w.to_bits(), max, g.font, &g.font_name).hash(&mut k);
     let k = k.finish();
     KEPT.with(|m| {
         if let Some(v) = m.borrow().get(&k) { return v.clone(); }

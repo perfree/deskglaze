@@ -5,6 +5,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pin {
     pub name: String,
+    /// Dock 上的自定义显示名，不改变启动参数或应用身份。
+    pub alias: String,
     pub target: String,
     pub args: String,
     /// 工作目录，空时沿用快捷方式或程序的默认目录
@@ -144,19 +146,21 @@ macro_rules! opts {
 opts! {
     flag {
         preview_feishu = false, preview_dingtalk = false, notify_bounce = true,
-        sound_folded = false, mixer_open = false,
+        sound_folded = false, mixer_open = false, stack_hover = true,
         recording_mode = false,
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
-        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, badges = false,
-        slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
-        desk_ink = false, desk_dbl = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_shots = false, isle_timers = true, dock_tray = false,
+        dock = true, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, float_islands = false, pinyin_icon = false, dim = false, hover_box = false, apps_end = false, dock_lock = false, stack = true, wins_here = true, wins_jump = false, tray_notes = true, tray_blink = false, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, cal_show = true, cal_badges = false, badges = false,
+        slide_fx = true, dock_float = false, text_follow = false, week_sun = false, bar_max_any = false, dot_many = true, dock_numbers = false, win_v = false, win_v_paste = true, alt_tab = false, alt_tab_skip_full = false, switcher_delay_on = true, switcher_here = false,
+        desk_ink = false, desk_dbl = false, desk_remember = false, isle_multi = false, isle_fullscreen = false, isle_motion = true, isle_lyric_progress = false, isle_timers = true, dock_tray = false,
     }
     num {
         dock_dot_opacity = 1.0, 0.0, 1.0;
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
-        hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 40.0;
+        divider_width = 13.0, 4.0, 64.0; dock_visible = 100.0, 30.0, 100.0;
+        bar_reveal_ms = 200.0, 0.0, 1000.0;
+        hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 100.0;
         alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
         bar_h = 30.0, 24.0, 48.0; bar_w = 100.0, 40.0, 100.0; bar_gap = 0.0, 0.0, 20.0; bar_radius = 0.0, 0.0, 24.0;
         bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
@@ -168,11 +172,12 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4; notes_pos = 0, 3;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2; switcher_style = 0, 5;
-        bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 5;
-        lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2;
+        switcher_style = 0, 5; switcher_view = 0, 7; switcher_side = 0, 2;
+        bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 6;
+        lang = 0, crate::lang::OPTIONS.len() as u8; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
-        render = 0, 4; remote_mode = 0, 3; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3;
+        render = 0, 4; remote_mode = 0, 3; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3; isle_shot_secs = 0, 6;
     }
 }
 
@@ -276,6 +281,9 @@ pub struct Config {
     /// 设置列表里插件的先后，没启用的也在内：开关时不换位置。启用的以 plugins 为准，见 line
     pub plug_order: Vec<String>,
     pub bar_keep: Vec<String>,
+    /// 手动收进“更多”的插件。自动溢出的插件只记排序，不强制隐藏。
+    pub bar_more: Vec<String>,
+    pub bar_more_order: Vec<String>,
     /// 插件设置：(插件, 键, 值)，只存改过的
     pub sets: Vec<(String, String, String)>,
     pub pins: Vec<Pin>,
@@ -305,6 +313,9 @@ pub struct Config {
     pub task_manager: String,
     /// 专辑封面在没有播放时打开的本地程序。由用户选择，不接受插件脚本指定的路径。
     pub idle_player: String,
+    pub custom_font: String,
+    pub custom_apps: Vec<String>,
+    pub badge_source: String,
     /// 原生托盘插槽所在的显示器设备路径。空串表示在所有可见顶栏上显示。
     pub slot_screen: String,
     /// 主题插件盖住的选项：(插件, 选项, 主人自己的值, 主题的值)。不存盘，存盘时写主人自己的
@@ -316,6 +327,7 @@ pub struct Config {
     pub first_run: bool,
 }
 impl Opts {
+    pub fn remember_icons(&self) -> bool { self.desk_dbl && self.desk_remember }
     pub fn genie_enabled(&self) -> bool { self.genie && (self.genie_min || self.genie_open || self.genie_close || self.genie_tray) }
     /// 录屏选区消失后也要保持暂停，直到用户手动关闭。全屏与窗口动画沿用同一套多屏判断。
     pub fn pause_capture(&self, game: bool, any_full: bool) -> bool { self.recording_mode || game || any_full }
@@ -382,19 +394,30 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
-            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), idle_player: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
+            hotkeys: vec![], plugins: vec![], plug_order: vec![], bar_keep: vec![], bar_more: vec![], bar_more_order: vec![], sets: vec![], pins: vec![], hidden: vec![], stars: vec![], placement: Default::default(), kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), task_manager: String::new(), idle_player: String::new(), custom_font: String::new(), custom_apps: vec![], badge_source: String::new(), slot_screen: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
     }
 }
 
-pub fn local_exe_path(path: &str) -> bool {
+pub fn valid_font(name: &str) -> bool {
+    !name.trim().is_empty() && !name.chars().any(char::is_control) && name.encode_utf16().count() < 32
+}
+
+pub fn local_exe_path(path: &str) -> bool { local_program(path, &["exe"]) }
+
+fn local_program(path: &str, extensions: &[&str]) -> bool {
     let p = std::path::Path::new(path);
     matches!(p.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
-        && p.is_absolute() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && p.is_absolute() && p.extension().is_some_and(|ext| extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
         && !path.contains(['"', '\n', '\r', '\0'])
 }
 
 impl Config {
+    pub fn add_custom_app(&mut self, path: &str) {
+        if local_program(path, &["exe", "lnk"]) && !self.custom_apps.iter().any(|t| t.eq_ignore_ascii_case(path)) {
+            self.custom_apps.push(path.into());
+        }
+    }
     pub fn bin_visible(&self) -> bool { self.show_bin || self.pins.iter().any(|p| p.target == crate::drop::BIN) }
 
     pub fn task_manager_target(&self) -> &str {
@@ -427,7 +450,7 @@ impl Config {
         if moved { let mut v: Vec<Pin> = vec![]; for p in self.pins.drain(..) { if !v.iter().any(|q| q.target.eq_ignore_ascii_case(&p.target) && q.args == p.args && q.cwd == p.cwd) { v.push(p); } } self.pins = v; }
         for i in &mut self.icons { let k = steady(&i.0).into_owned(); if k != i.0 { i.0 = if i.0 == i.0.to_lowercase() { k.to_lowercase() } else { k }; } }
     }
-    fn lang_in(s: &str) -> u8 { s.lines().find_map(|l| l.trim().strip_prefix("lang=")).and_then(|v| v.trim().parse().ok()).filter(|n| *n as usize <= crate::lang::LANGS.len()).unwrap_or(0) }
+    fn lang_in(s: &str) -> u8 { s.lines().find_map(|l| l.trim().strip_prefix("lang=")).and_then(|v| v.trim().parse().ok()).filter(|n| (*n as usize) < crate::lang::OPTIONS.len()).unwrap_or(0) }
     /// 只取语言设置，给用完就退出的子进程用
     pub fn pick_lang() -> u8 { std::fs::read_to_string(dir().join("config.ini")).map_or(0, |s| Self::lang_in(&s)) }
     /// 时间格式若是别的语言的预设，换成当前语言对应的那个
@@ -458,6 +481,7 @@ impl Config {
                 continue;
             }
             match k {
+                "isle_shots" => c.isle_shot_secs = if v == "1" { 5 } else { 0 },
                 "dock_dot_color" => {
                     let rgb = v.strip_prefix('#').unwrap_or(v);
                     if rgb.len() == 6 && rgb.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -474,6 +498,8 @@ impl Config {
                 "glass" => solid = v == "0",
                 "plugin" => if !c.plugins.iter().any(|p| p == v) { c.plugins.push(v.into()) },
                 "bar_keep" => if !v.is_empty() && !c.bar_keep.iter().any(|p| p == v) { c.bar_keep.push(v.into()) },
+                "bar_more" => if !v.is_empty() && !c.bar_more.iter().any(|p| p == v) { c.bar_more.push(v.into()) },
+                "bar_more_order" => if !v.is_empty() && !c.bar_more_order.iter().any(|p| p == v) { c.bar_more_order.push(v.into()) },
                 "plugin_order" => if !v.is_empty() && !c.plug_order.iter().any(|p| p == v) { c.plug_order.push(v.into()) },
                 "set" => {
                     let mut p = raw_v.trim_start().splitn(3, '|');
@@ -507,6 +533,9 @@ impl Config {
                 "screen" => { let mut p = v.rsplitn(3, '|'); if let (Some(d), Some(b), Some(id)) = (p.next(), p.next(), p.next()) { c.screens.push((id.into(), b.trim() == "1", d.trim() == "1")); } }
                 "home" => c.home = v.into(),
                 "task_manager" if local_exe_path(v) => c.task_manager = v.into(),
+                "custom_font" if valid_font(v) => c.custom_font = v.into(),
+                "custom_app" => { c.add_custom_app(v); }
+                "badge_source" if !v.chars().any(char::is_control) => c.badge_source = v.into(),
                 "idle_player" if local_exe_path(v) => c.idle_player = v.into(),
                 "slot_screen" => c.slot_screen = v.into(),
                 "prefs_size" => if let Some((w, h)) = v.split_once('x') { if let (Ok(w), Ok(h)) = (w.trim().parse::<u16>(), h.trim().parse::<u16>()) { c.win = (w as f32, h as f32); } },
@@ -519,9 +548,10 @@ impl Config {
                         let icon = p.next().unwrap_or_default();
                         let group = p.next().unwrap_or_default().trim().into();
                         let cwd = p.next().unwrap_or_default();
-                        c.pins.push(Pin { name, target, args: p.next().unwrap_or(args), icon, group, cwd });
+                        c.pins.push(Pin { name, alias: String::new(), target, args: p.next().unwrap_or(args), icon, group, cwd });
                     }
                 }
+                "pin_alias" => if let Some(pin) = c.pins.last_mut() { pin.alias = v.chars().take(64).collect(); },
                 _ => {}
             }
         }
@@ -547,6 +577,8 @@ impl Config {
         for h in &self.hotkeys { s += &format!("hotkey={}|{}|{}\n", h.keys, h.target, h.args); }
         for p in &self.plugins { s += &format!("plugin={p}\n"); }
         for p in &self.bar_keep { s += &format!("bar_keep={p}\n"); }
+        for p in &self.bar_more { s += &format!("bar_more={p}\n"); }
+        for p in &self.bar_more_order { s += &format!("bar_more_order={p}\n"); }
         for p in &self.plug_order { s += &format!("plugin_order={p}\n"); }
         for (a, b, v) in &self.sets { s += &format!("set={a}|{b}|{v}\n"); }
         for (key, rule) in &self.placement { s += &format!("placement={}|{key}\n", rule.encode()); }
@@ -568,6 +600,9 @@ impl Config {
         for (id, b, d) in &self.screens { s += &format!("screen={id}|{}|{}\n", *b as u8, *d as u8); }
         if !self.home.is_empty() { s += &format!("home={}\n", self.home); }
         if !self.task_manager.is_empty() { s += &format!("task_manager={}\n", self.task_manager); }
+        if !self.custom_font.is_empty() { s += &format!("custom_font={}\n", self.custom_font); }
+        if !self.badge_source.is_empty() { s += &format!("badge_source={}\n", self.badge_source); }
+        for path in &self.custom_apps { s += &format!("custom_app={path}\n"); }
         if !self.idle_player.is_empty() { s += &format!("idle_player={}\n", self.idle_player); }
         if !self.slot_screen.is_empty() { s += &format!("slot_screen={}\n", self.slot_screen); }
         if self.win.0 > 0.0 { s += &format!("prefs_size={:.0}x{:.0}\n", self.win.0, self.win.1); }
@@ -583,6 +618,8 @@ impl Config {
             if dir { s += &format!("|{}", f(&p.cwd)); }
             if tail { s += &format!("|{}", p.args.replace(['\n', '\r'], " ")); }
             s.push('\n');
+            // 独立一行，兼容旧版参数中可包含任意数量的竖线。
+            if !p.alias.is_empty() { s += &format!("pin_alias={}\n", p.alias.replace(['\n', '\r'], " ")); }
         }
         s
     }
@@ -688,6 +725,29 @@ impl Config {
         self.plugins = l.iter().filter(|p| self.plugins.contains(p)).cloned().collect();
         self.plug_order = l;
     }
+    /// 只调换目标组里启用的插件，保留其它组、未启用项和独立模块的位置。
+    pub fn bar_insert(&mut self, id: &str, peers: &[String], at: usize, from_more: bool) {
+        if from_more {
+            self.bar_more.retain(|s| s != id);
+            self.bar_keep.retain(|s| s != id);
+            self.bar_keep.push(id.into());
+        }
+        let row: Vec<_> = self.plugins.iter().filter(|s| *s == id || peers.contains(s)).cloned().collect();
+        if let Some(to) = row.get(at.min(row.len().saturating_sub(1))).filter(|to| *to != id) {
+            self.plug_move(id, to, &row);
+        }
+    }
+    /// 列表内部排序不改变常驻偏好，也不影响宽屏上的顶栏先后。
+    pub fn more_insert(&mut self, id: &str, peers: &[String], at: usize, from_bar: bool) {
+        if from_bar {
+            self.bar_keep.retain(|s| s != id);
+            if !self.bar_more.iter().any(|s| s == id) { self.bar_more.push(id.into()); }
+        }
+        let mut order = peers.to_vec();
+        order.insert(at.min(peers.len()), id.into());
+        self.bar_more_order.retain(|s| !order.contains(s));
+        self.bar_more_order.extend(order);
+    }
     /// 自定义图标；file 为空则恢复默认
     pub fn image(&self, k: &str) -> Option<&str> { self.icons.iter().find(|i| i.0 == k).map(|i| i.1.as_str()) }
     pub fn set_image(&mut self, k: &str, file: &str) {
@@ -735,7 +795,7 @@ impl Config {
         if !on { return; }
         self.clock = if self.clock.contains("  ") { self.clock.replacen("  ", " {lunar}  ", 1) } else { format!("{} {{lunar}}", self.clock) };
     }
-    pub fn secs(&self) -> bool { self.clock.contains("ss") }
+    pub fn secs(&self) -> bool { self.clock.contains('s') }
     pub fn set_secs(&mut self, on: bool) {
         self.clock = self.clock.replace(":ss", "");
         if on { self.clock = self.clock.replacen("mm", "mm:ss", 1); }
@@ -871,6 +931,19 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn language_setting_round_trips() {
+        for i in 0..crate::lang::OPTIONS.len() as u8 {
+            let c = Config::parse(&format!("lang={i}\n"));
+            assert_eq!(c.lang, i);
+            assert_eq!(Config::lang_in(&c.text()), i);
+            assert_eq!(Config::parse(&c.text()).lang, i);
+        }
+        for s in ["lang=255", "lang=-1", "lang=bad", ""] {
+            assert_eq!(Config::lang_in(s), 0);
+            assert_eq!(Config::parse(s).lang, 0);
+        }
+    }
+    #[test]
     fn retired_lens_does_not_change_material_or_neighboring_controls() {
         let c = Config::parse("lens=1\nstyle=1\nlens_power=0.8\ncontrol2=genie,lens,media\ncontrol_order=lens,media,genie\n");
         assert_eq!(c.style, LIQUID);
@@ -899,6 +972,16 @@ mod tests {
         assert!(!look_ok("preview_feishu", "1") && !look_ok("preview_dingtalk", "1"));
     }
     #[test]
+    fn custom_apps_font_and_calendar_round_trip() {
+        let c = Config::parse("custom_app=C:\\Games\\App.exe\ncustom_app=c:\\games\\app.EXE\ncustom_app=D:\\工具.lnk\ncustom_app=C:\\x.bat\ncustom_app=relative.exe\nfont=5\ncustom_font=Test 字体\ncal_badges=1\nbadge_source=holidays");
+        let saved = Config::parse(&c.text());
+        assert_eq!(saved.custom_apps, [r"C:\Games\App.exe", r"D:\工具.lnk"]);
+        assert_eq!(saved.font, 5);
+        assert_eq!(saved.custom_font, "Test 字体");
+        assert!(saved.cal_badges && !Config::default().cal_badges);
+        assert_eq!(saved.badge_source, "holidays");
+    }
+    #[test]
     fn genie_and_tray_options_round_trip() {
         let mut c = Config::parse("genie=1");
         assert!(c.genie_enabled() && c.genie_min && c.genie_open && c.genie_close && c.genie_tray && !c.tray_blink);
@@ -917,18 +1000,33 @@ mod tests {
     #[test]
     fn interaction_preferences_round_trip() {
         let old = Config::parse("");
-        assert!(!old.float_islands && !old.isle_shots && old.bar_keep.is_empty());
+        assert!(!old.float_islands && old.isle_shot_secs == 0 && old.bar_keep.is_empty());
         assert_eq!(old.motion_style, 0);
         let c = Config::parse("isle_shots=1\nfloat_islands=1\nmotion_style=2\nbar_keep=a\nbar_keep=a\nbar_keep=b");
         let saved = Config::parse(&c.text());
-        assert!(saved.float_islands && saved.isle_shots);
+        assert!(saved.float_islands && saved.isle_shot_secs == 5);
+        for secs in 0..=5 {
+            let c = Config::parse(&format!("isle_shot_secs={secs}"));
+            assert_eq!(Config::parse(&c.text()).isle_shot_secs, secs);
+        }
         assert_eq!(saved.motion_style, 2);
         assert_eq!(saved.bar_keep, ["a", "b"]);
     }
 
     #[test]
+    fn remember_icons_requires_desktop_double_click() {
+        assert!(!Config::parse("desk_dbl=1").desk_remember);
+        assert!(!Config::parse("desk_remember=1").remember_icons());
+        let mut c = Config::parse("desk_dbl=1\ndesk_remember=1");
+        assert!(Config::parse(&c.text()).remember_icons());
+        *c.flag("desk_remember").unwrap() = false;
+        assert!(c.desk_dbl && !Config::parse(&c.text()).remember_icons());
+    }
+
+    #[test]
     fn desktop_and_island_shortcuts_round_trip() {
         let old = Config::parse("bar_dbl=3");
+        assert!(!old.isle_lyric_progress);
         assert!(!old.desk_dbl && old.isle_timers && !old.isle_fullscreen && old.isle_motion && old.bar_dbl == 3);
         assert_eq!(old.isle_dark_scope, 0);
         for scope in 0..3 {
@@ -936,8 +1034,9 @@ mod tests {
             assert_eq!(Config::parse(&config.text()).isle_dark_scope, scope);
         }
         assert_eq!(Config::parse("isle_dark_scope=3").isle_dark_scope, 0);
-        let c = Config::parse("desk_dbl=1\nisle_timers=0\nisle_fullscreen=1\nisle_motion=0\nbar_dbl=4");
+        let c = Config::parse("desk_dbl=1\nisle_timers=0\nisle_fullscreen=1\nisle_motion=0\nisle_lyric_progress=1\nbar_dbl=4");
         let saved = Config::parse(&c.text());
+        assert!(saved.isle_lyric_progress);
         assert!(saved.desk_dbl && !saved.isle_timers && saved.isle_fullscreen && !saved.isle_motion && saved.bar_dbl == 4);
         assert_eq!(Config::parse("bar_dbl=5").bar_dbl, 0);
     }
@@ -1017,6 +1116,15 @@ mod tests {
         assert!(!look_ok("dock_numbers", "1") && !look_ok("apps_files", "1"));
     }
     #[test]
+    fn win_v_settings_round_trip_and_not_look() {
+        let d = Config::default();
+        assert!(!d.win_v && d.win_v_paste);
+        let c = Config::parse("win_v=1\nwin_v_paste=0\n");
+        let reloaded = Config::parse(&c.text());
+        assert!(reloaded.win_v && !reloaded.win_v_paste);
+        assert!(!look_ok("win_v", "1") && !look_ok("win_v_paste", "0"));
+    }
+    #[test]
     fn alt_tab_defaults() {
         let d = Config::default();
         assert!(!d.alt_tab);
@@ -1034,6 +1142,14 @@ mod tests {
         assert!(!look_ok("switcher_here", "1"));
         assert_eq!((d.switcher_w, d.switcher_cols, d.switcher_rows, d.switcher_gap), (208.0, 5.0, 3.0, 10.0));
         assert_eq!((d.switcher_style, d.switcher_alpha, d.switcher_radius), (0, 0.80, 0.0));
+        assert_eq!((d.switcher_view, d.switcher_side), (0, 0));
+        for i in 0..7 {
+            let cfg = Config::parse(&format!("switcher_view={i}\nswitcher_side=1\nswitcher_style=2\n"));
+            let cfg = Config::parse(&cfg.text());
+            assert_eq!((cfg.switcher_view, cfg.switcher_side, cfg.switcher_style), (i, 1, 2));
+        }
+        let invalid = Config::parse("switcher_view=7\nswitcher_side=2");
+        assert_eq!((invalid.switcher_view, invalid.switcher_side), (0, 0));
         // 旧配置中残留的 switcher_h 会被自动忽略，不影响解析
         let c = Config::parse("alt_tab=1\nalt_tab_skip_full=1\nswitcher_delay_on=0\nswitcher_delay=240\nswitcher_here=1\nswitcher_w=260\nswitcher_h=180\nswitcher_cols=6\nswitcher_rows=4\nswitcher_gap=14\nswitcher_style=2\nswitcher_alpha=0.65\nswitcher_radius=18\n");
         let rt = Config::parse(&c.text());
@@ -1120,6 +1236,26 @@ mod tests {
         c.set_secs(false);
         c.set_clock_lunar(false);
         assert_eq!(c.clock, t!("clock.1"));
+    }
+    #[test]
+    fn plugin_drag_preserves_manual_choices_and_other_groups() {
+        let mut c = Config::parse("plugin=a\nplugin=isle\nplugin=b\nplugin=c\nbar_keep=b\nbar_more_order=other");
+        c.more_insert("b", &["c".into()], 1, true);
+        assert!(c.bar_keep.is_empty());
+        let mut c = Config::parse(&c.text());
+        assert_eq!(c.bar_more, ["b"]);
+        assert_eq!(c.bar_more_order, ["other", "c", "b"]);
+        c.more_insert("c", &["b".into()], 1, false);
+        assert_eq!(c.bar_more_order, ["other", "b", "c"]);
+        assert_eq!(c.bar_more, ["b"]);
+        assert_eq!(c.plugins, ["a", "isle", "b", "c"]);
+        c.bar_insert("b", &["a".into()], 0, true);
+        assert_eq!(c.plugins, ["b", "isle", "a", "c"]);
+        assert!(c.bar_more.is_empty());
+        assert_eq!(c.bar_keep, ["b"]);
+        c.bar_insert("b", &["a".into()], 1, false);
+        assert_eq!(c.plugins, ["a", "isle", "b", "c"]);
+        assert_eq!(c.bar_keep, ["b"]);
     }
     #[test]
     fn plugin_order() {
@@ -1303,6 +1439,15 @@ mod tests {
         assert!(!look_ok("admin", "1") && !look_ok("hide_taskbar", "0") && !look_ok("style", "9") && !look_ok("dark", "red,blue") && look_ok("light", "#FFFFFF, #000000"));
     }
     #[test]
+    fn custom_clock_round_trip() {
+        let mut c = Config::parse("");
+        c.clock = "yyyy/MM/dd ddd {lunar}  H:mm:s".into();
+        let saved = Config::parse(&c.text());
+        assert_eq!(saved.clock, c.clock);
+        assert!(saved.secs() && saved.clock_lunar());
+        assert!(!Config::parse("clock=yyyy年MM月dd日").secs());
+    }
+    #[test]
     fn time() {
         let t = windows::Win32::Foundation::SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 5, wDayOfWeek: 6, wHour: 0, wMinute: 7, wSecond: 9, wMilliseconds: 0 };
         assert_eq!(fmt_time("yyyy-MM-dd ddd HH:mm:ss", &t), "2026-12-05 周六 00:07:09");
@@ -1357,6 +1502,18 @@ mod tests {
                 assert_eq!(c.top_reserve(blocked), 0.0);
             }
         }
+    }
+
+    #[test]
+    fn bar_reveal_delay_is_independent_of_dock_hide_wait() {
+        let mut c = Config::parse("bar_autohide=1\nhide_wait=0.8");
+        assert_eq!((c.bar_reveal_ms, c.hide_wait), (200.0, 0.8));
+        for delay in [0.0, 350.0, 1000.0] {
+            c.bar_reveal_ms = delay;
+            assert_eq!(Config::parse(&c.text()).bar_reveal_ms, delay);
+        }
+        assert_eq!(Config::parse("bar_reveal_ms=-1").bar_reveal_ms, 0.0);
+        assert_eq!(Config::parse("bar_reveal_ms=8000").bar_reveal_ms, 1000.0);
     }
 
     #[test]

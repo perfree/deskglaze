@@ -20,6 +20,7 @@ mod center;
 mod config;
 mod dav;
 mod desk;
+mod display_power;
 mod dist;
 mod dock;
 mod drop;
@@ -117,6 +118,7 @@ pub const WM_NOTE: u32 = WM_APP + 2;
 pub const WM_OPEN: u32 = WM_APP + 3;
 /// 回收站里的东西变了，见 tasks::watch_bin
 pub const WM_BIN: u32 = WM_APP + 4;
+pub const WM_UPDATE_RESTART: u32 = WM_APP + 5;
 pub const NOTE_TRAY: usize = 1;
 pub const NOTE_TASKS: usize = 2;
 pub const NOTE_EXPLORER: usize = 3;
@@ -168,6 +170,8 @@ pub const NOTE_ICONSET: usize = 61;
 /// 中转站里哪些文件已经不在了，查好了
 pub const NOTE_SHELF: usize = 64;
 pub const NOTE_DESKTOP_CLICK: usize = 67;
+/// 后台 FFT 频谱线程产出了新的一帧（见 beat.rs）
+pub const NOTE_AUDIO: usize = 79;
 pub const NOTE_CHAT_PREVIEW: usize = 68;
 pub const NOTE_USAGE: usize = 69;
 pub const NOTE_MIXER: usize = 70;
@@ -179,9 +183,18 @@ pub const NOTE_RESUME: usize=75;
 pub const NOTE_SUSPEND: usize=76;
 pub const NOTE_ATTACH: usize=77;
 pub const NOTE_DETACH: usize=78;
+pub const NOTE_CLIP_IMG: usize = 85;
+pub const NOTE_CLIP_COPIED: usize = 86;
+pub const NOTE_CLIP_COPY_FAIL: usize = 87;
+pub const NOTE_CLIP_PREVIEW: usize = 88;
+pub const NOTE_BAR_EDGE: usize = 89;
+pub const NOTE_OPEN_READY: usize = 90;
+pub const NOTE_NOTIFY_ICON: usize = 91;
+pub const NOTE_FOLDER: usize = 92;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;
+pub const WM_WINV: u32 = WM_APP + 22;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");
@@ -201,6 +214,8 @@ pub enum Ev {
     AltTabStep(isize, u64, bool),
     AltTabUp(u64),
     AltTabCancel(u64),
+    WinVOpen(usize),
+    WinVKey(usize),
     Blur(isize),
     Focus(isize),
     Cancel(isize),
@@ -228,6 +243,7 @@ pub enum Ev {
     /// 前台窗口动了。true：最大化、最小化、进出全屏，或换了前台
     Shape(bool),
     Display,
+    DisplayOff(bool),
     Theme,
     /// 系统的文本大小可能变了
     Text,
@@ -311,9 +327,9 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             emit(Ev::PrefsWindow(id, cmd));
         }
         WM_CHAR => emit(Ev::Char(id, wp.0 as u16)),
-        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => emit(Ev::Blur(id)),
+        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => { fx::sync_focus(); emit(Ev::Blur(id)); }
         // 激活时必须自己取得键盘焦点，否则按键不会送到这个窗口
-        WM_ACTIVATE => { let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
+        WM_ACTIVATE => { fx::sync_focus(); let _ = SetFocus(Some(h)); emit(Ev::Focus(id)); }
         WM_CAPTURECHANGED => emit(Ev::Cancel(id)),
         WM_NCHITTEST if popup::see_through(id, x, y) => return LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => {
@@ -351,6 +367,14 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_NOTE if wp.0 == NOTE_PEEK => emit(Ev::Peek(lp.0)),
         WM_NOTE if wp.0 == NOTE_SEAM => seam::check(),
         WM_NOTE => emit(Ev::Note(wp.0)),
+        WM_ALTTAB if wp.0 == 1 => {
+            match winkey::receive_helper_switch() {
+                Some(winkey::AltTabEv::Step { delta, sid, is_new, .. }) => emit(Ev::AltTabStep(delta, sid, is_new)),
+                Some(winkey::AltTabEv::Up(sid)) => emit(Ev::AltTabUp(sid)),
+                Some(winkey::AltTabEv::Cancel(sid)) => emit(Ev::AltTabCancel(sid)),
+                None => {}
+            }
+        }
         WM_ALTTAB => {
             while let Some(ev) = winkey::pop_alttab_event() {
                 match ev {
@@ -361,6 +385,11 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 winkey::finish_alttab_event();
             }
         }
+        WM_WINV => match wp.0 {
+            winkey::WINV_MSG_OPEN => emit(Ev::WinVOpen(lp.0 as usize)),
+            winkey::WINV_MSG_KEY => emit(Ev::WinVKey(lp.0 as usize)),
+            _ => {}
+        },
         // 一次删很多文件会连着来，停下来再查
         WM_BIN => { SetTimer(Some(h), app::T_BIN, 200, None); }
         WM_OPEN => emit(Ev::Open(wp.0)),
@@ -383,6 +412,12 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_DEVICECHANGE if APP_CTL.get()==Some(&(h.0 as isize))=>match wp.0 {
             0x8000=>emit(Ev::Note(NOTE_ATTACH)),0x8004=>emit(Ev::Note(NOTE_DETACH)),_=>{}
         },
+        WM_POWERBROADCAST if wp.0 == PBT_POWERSETTINGCHANGE as usize => {
+            if APP_CTL.get() == Some(&(h.0 as isize)) {
+                if let Some(off) = display_power::parse_off(lp) { emit(Ev::DisplayOff(off)); }
+            }
+            return LRESULT(1);
+        }
         WM_POWERBROADCAST => {
             if APP_CTL.get()==Some(&(h.0 as isize)){
                 match wp.0 {4=>emit(Ev::Note(NOTE_SUSPEND)),18=>emit(Ev::Note(NOTE_RESUME)),_=>{}}
@@ -392,8 +427,10 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         // 不阻止关机；先还原任务栏设置（系统关机/注销时不把截图写盘）
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION => { if wp.0 != 0 { sys::mic_restore(); shutdown_clean(false); } }
-        WM_CLOSE => {
+        WM_CLOSE | WM_UPDATE_RESTART => {
             sys::mic_restore();
+            // 释放占位会让 Explorer 再排一次图标。先记住主人最后摆好的位置。
+            desk::before_exit(m == WM_UPDATE_RESTART);
             shutdown_clean(true);
             // 等 Explorer 按恢复后的可用区域排完，再放回图标；关机时来不及，留到下次启动
             if !cfg!(feature = "shot") { std::thread::sleep(std::time::Duration::from_millis(500)); }
@@ -409,15 +446,19 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 
 fn shutdown_clean(keep_shots: bool) {
     fx::desktop_clicks(false);
+    let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
+    if let Some(a) = &a { a.capture_desktop_icons(); }
     desk::restore_visibility(None);
     if !cfg!(feature = "shot") {
         if keep_shots { tasks::save_shots(); } else { tasks::set_shots_enabled(false); }
     }
     // 先放下界面（释放占位），再停托盘，最后恢复任务栏
-    let a = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
     fade::stop();
     let unsaved = a.as_ref().filter(|a| a.cfg_unsaved).map(|a| a.cfg.clone());
+    // 灵动岛等插件的线程局部缓存持有 Direct2D 位图，先于 App 的图形设备释放。
+    raster::reset();
     drop(a);
+    beat::stop_all();
     winkey::stop();
     fx::stop();
     tray::stop();
@@ -469,7 +510,7 @@ pub fn notify_seam() -> bool {
     unsafe { PostMessageW(Some(HWND(ctl as _)), WM_NOTE, WPARAM(NOTE_SEAM), LPARAM(0)).is_ok() }
 }
 
-fn find_ctl() -> Option<HWND> {
+pub(crate) fn find_ctl() -> Option<HWND> {
     unsafe { FindWindowW(CTL_CLASS, w!("main")).ok().filter(|h| !h.0.is_null()) }
 }
 
@@ -479,6 +520,7 @@ fn main() {
     std::panic::set_hook(Box::new(|i| config::log(&format!("崩溃: {i}"))));
     match args.first().map(|s| s.as_str()) {
         Some("--plugin-host") => { jshost::main(); return; }
+        Some("--plugin-render") => { live::render::serve(); return; }
         Some("--watchdog") => { if let Some(p) = args.get(1).and_then(|p| p.parse().ok()) { taskbar::watchdog(p, args.get(2).map(String::as_str)); } return; }
         Some("--apps" | "--app-icons") => {
             unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
@@ -499,7 +541,8 @@ fn main() {
                 Some(k) if k.starts_with("backup-") => helper::pick_backup(k == "backup-save"),
                 Some("task-manager") => helper::pick_file(Some(t!("set.manager.choose"))),
                 Some("idle-player") => helper::pick_file(Some(t!("set.player.choose"))),
-                Some(k) => helper::pick_many(k == "folder"),
+                Some("font") => helper::pick_font(args.get(2).map(String::as_str).unwrap_or("")),
+                Some(k) => helper::pick_many(k),
                 None => helper::pick_file(None),
             }
             return;
@@ -559,6 +602,9 @@ unsafe fn pump_frame(m: &mut MSG) -> bool {
     true
 }
 
+/// 毛玻璃窗口：只用来垫底，不处理任何消息
+pub(crate) unsafe extern "system" fn plain_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+
 unsafe fn run() -> windows::core::Result<()> {
     // 接收拖放要用 OLE，单有 COM 不够
     windows::Win32::System::Ole::OleInitialize(None)?;
@@ -570,8 +616,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let icon = LoadIconW(Some(hi), PCWSTR(1 as _)).unwrap_or_default();
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ctl_proc), hInstance: hi, lpszClassName: CTL_CLASS, ..Default::default() });
     RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(surf_proc), hInstance: hi, hIcon: icon, lpszClassName: SURF_CLASS, ..Default::default() });
-    unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
-    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: GLASS_CLASS, ..Default::default() });
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain_proc), hInstance: hi, lpszClassName: GLASS_CLASS, ..Default::default() });
     let ctl = ctl_window(w!("main"))?;
     let (top, bot) = (ctl_window(w!("top"))?, ctl_window(w!("bottom"))?);
     MSGS.with(|m| *m.borrow_mut() = (RegisterWindowMessageW(w!("SHELLHOOK")), RegisterWindowMessageW(w!("TaskbarCreated"))));
@@ -588,10 +633,13 @@ unsafe fn run() -> windows::core::Result<()> {
 
     #[allow(unreachable_code)]
     let mut m = MSG::default();
+    let _display_watch = display_power::watch(ctl);
     loop {
         let busy = APP.with(|a| a.borrow().as_ref().is_some_and(|a| a.animating()));
         if busy {
             if !pump_frame(&mut m) { return Ok(()); }
+            // 这一轮消息里可能刚收到关屏通知。
+            if display_power::off() { continue; }
             APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { a.tick() });
             vsync();
             // 只剩音柱时跳过中间的显示帧；有消息来就立即去处理

@@ -77,12 +77,17 @@ fn game_window(h: HWND, exe: &str) -> bool {
         && game(exe, &class, &tasks::title_of(h)))
 }
 
+// 系统的“打开方式”选择器在失焦时会自行关闭，不对它做开窗遮罩或过渡。
+fn app_picker(exe: &str) -> bool {
+    file(exe).eq_ignore_ascii_case("OpenWith.exe")
+}
+
 /// 也检查还没进任务列表的窗口，例如正在创建、刚从托盘恢复的微信。
 pub fn native(h: HWND) -> bool {
     let mut affinity = 0;
     if unsafe { GetWindowDisplayAffinity(h, &mut affinity) }.is_ok() && affinity != 0 { return true; }
     let exe = tasks::exe_of(taskbar::pid_of(h)).unwrap_or_default();
-    wechat_auxiliary(&exe, || unsafe { GetWindowLongW(h, GWL_STYLE) } as u32)
+    app_picker(&exe) || wechat_auxiliary(&exe, || unsafe { GetWindowLongW(h, GWL_STYLE) } as u32)
         || GAME_MODE.load(Ordering::Relaxed) && game_window(h, &exe)
 }
 
@@ -211,6 +216,14 @@ mod tests {
         assert!(!game("javaw.exe", "SunAwtFrame", "Minecraft Launcher"));
         assert!(!game("editor.exe", "GLFW30", "Editor"));
         assert!(!game("chrome.exe", "Chrome_WidgetWin_1", "Minecraft"));
+    }
+
+    #[test]
+    fn windows_app_picker_keeps_native_transitions() {
+        assert!(app_picker(r"C:\Windows\System32\OpenWith.exe"));
+        assert!(app_picker("OPENWITH.EXE"));
+        assert!(!app_picker("MyOpenWith.exe"));
+        assert!(!app_picker("SystemSettings.exe"));
     }
 
     #[test]

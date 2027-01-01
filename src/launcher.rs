@@ -307,7 +307,7 @@ pub fn nav_step(nav: &[NavItem], cur_sel: usize, vk: u16, has_query: bool) -> Op
 }
 /// 能放进分组的应用：(在 all 里的下标)，文件不算
 fn choices(all: &[Item], q: &str, c: &Config, used: &Used) -> Vec<usize> {
-    sections(all, q, 1, c, used, now()).into_iter().flat_map(|s| s.1).filter(|k| all[*k].target.starts_with(PREFIX)).collect()
+    sections(all, q, 1, c, used, now()).into_iter().flat_map(|s| s.1).filter(|k| all[*k].target.starts_with(PREFIX) || all[*k].tier == 0).collect()
 }
 const DAY: u64 = 864_000_000_000;
 
@@ -330,7 +330,7 @@ pub struct Item {
 impl Item {
     /// id 是 AppsFolder 里的标识，path / args 是快捷方式指向的目标
     pub fn new(name: &str, id: &str, path: &str, args: &str) -> Item {
-        Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name), full: crate::pinyin::read(name), exe: if args.is_empty() { exe(path) } else { String::new() } }
+        Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name), full: crate::pinyin::read(name), exe: if args.is_empty() { exe(if path.is_empty() { id } else { path }) } else { String::new() } }
     }
     /// 开始菜单里固定的、应用列表里没有的快捷方式
     pub fn link(name: &str, path: &str) -> Item { Item { name: name.into(), py: initials(name), full: crate::pinyin::read(name), ..Item::file(path) } }
@@ -593,14 +593,22 @@ fn typo(word: &str, q: &str) -> bool {
     }
 }
 
-/// 搜索：名称、全拼、拼音首字母。正好是整个名称的排最前，其次是开头匹配的
+/// 搜索：名称、全拼、拼音首字母、程序名。正好是整个名称或程序名的排最前，其次是开头匹配的
 fn rank(i: &Item, q: &str) -> Option<u8> {
+    let e = !i.exe.is_empty();
+    if e && (i.exe == q || q.strip_suffix(".exe") == Some(i.exe.as_str())) { return Some(0); }
     let label = i.label();
     if label != i.name && label.to_lowercase().contains(q) { return Some(if label == q { 0 } else { 1 }); }
     let n = i.name.to_lowercase();
     let p = crate::pinyin::hit(&i.name, &i.full, q);
-    if n == q || p == Some(0) { Some(0) } else if n.starts_with(q) { Some(1) } else if p == Some(1) || i.py.starts_with(q) { Some(2) } else if n.contains(q) { Some(3) } else if p.is_some() || q.len() > 1 && i.py.contains(q) { Some(4) }
-    else if i.target.starts_with(PREFIX) && n.split(|c:char| !c.is_alphanumeric()).any(|w| typo(w,q)) { Some(5) } else { None }
+    let multi = q.chars().nth(1).is_some();
+    if n == q || p == Some(0) { Some(0) }
+    else if n.starts_with(q) { Some(1) }
+    else if p == Some(1) || i.py.starts_with(q) || e && i.exe.starts_with(q) { Some(2) }
+    else if n.contains(q) { Some(3) }
+    else if p.is_some() || multi && (i.py.contains(q) || e && i.exe.contains(q)) { Some(4) }
+    else if i.target.starts_with(PREFIX) && n.split(|c:char| !c.is_alphanumeric()).any(|w| typo(w,q)) { Some(5) }
+    else { None }
 }
 
 /// 频率衰减分：越久没用，次数的分量越轻（常用页与排序共用同一口径）
@@ -947,6 +955,7 @@ pub struct AppsCatalog {
     groups: Vec<Group>,
     hidden: Vec<String>,
     stars: Vec<String>,
+    custom_apps: Vec<String>,
     kinds: Vec<(String, u8)>,
     options: (bool, bool, u8, u8),
     start_menu: bool,
@@ -958,12 +967,12 @@ pub struct AppsCatalog {
 impl AppsCatalog {
     fn options(c: &Config) -> (bool, bool, u8, u8) { (c.apps_tools, c.apps_junk, c.apps_sort, c.lang) }
     fn new(all: Vec<Item>, listed: usize, cfg: &Config, start_menu: bool, revision: u64) -> Self {
-        Self { all, listed, groups: cfg.groups.clone(), stars: cfg.stars.clone(), hidden: cfg.hidden.clone(), kinds: cfg.kinds.clone(),
+        Self { all, listed, groups: cfg.groups.clone(), stars: cfg.stars.clone(), custom_apps: cfg.custom_apps.clone(), hidden: cfg.hidden.clone(), kinds: cfg.kinds.clone(),
             options: Self::options(cfg), start_menu, revision, tabs: Default::default(), query: String::new(), found: OnceCell::new() }
     }
     fn current(&self, cfg: &Config, start_menu: bool, revision: u64, list: &[Item]) -> bool {
         self.revision == revision && self.start_menu == start_menu && self.options == Self::options(cfg)
-            && self.stars == cfg.stars && self.hidden == cfg.hidden && self.kinds == cfg.kinds && self.groups == cfg.groups
+            && self.custom_apps == cfg.custom_apps && self.stars == cfg.stars && self.hidden == cfg.hidden && self.kinds == cfg.kinds && self.groups == cfg.groups
             && &self.all[..self.listed] == list
     }
     fn search(&mut self, q: &str) {
@@ -974,6 +983,34 @@ impl AppsCatalog {
         let slot = if q.is_empty() { self.tabs.get(tab as usize).unwrap_or(&self.tabs[1]) } else { &self.found };
         slot.get_or_init(|| sections(&self.all, q, tab, cfg, used, now()))
     }
+}
+
+// 手动添加的程序也可能已经在分组或星标中，保留 .lnk 本身和启动参数。
+fn add_custom_apps(items: &mut Vec<Item>, paths: &[String]) {
+    for path in paths {
+        if let Some(i) = items.iter_mut().find(|i| i.target.eq_ignore_ascii_case(path)) {
+            i.tier = 0;
+            i.kind = kind(&i.name, "", path, "");
+        } else {
+            let mut item = Item::file(path);
+            item.tier = 0;
+            item.kind = kind(&item.name, "", path, "");
+            items.push(item);
+        }
+    }
+}
+
+#[test]
+fn portable_apps_are_listed_and_searchable_once() {
+    let mut c = Config::default();
+    c.add_custom_app(r"C:\OBS\obs64.exe");
+    c.add_custom_app(r"C:\Links\Studio.lnk");
+    let mut items = vec![Item::file(&c.custom_apps[0])];
+    add_custom_apps(&mut items, &c.custom_apps);
+    assert_eq!(items.len(), 2);
+    let used = Used::default();
+    assert_eq!(sections(&items, "", 1, &c, &used, 0)[0].1.len(), 2);
+    assert_eq!(choices(&items, "studio", &c, &used), [1]);
 }
 
 impl App {
@@ -995,6 +1032,7 @@ impl App {
         for t in self.cfg.stars.iter().filter(|t| !t.starts_with(PREFIX)) {
             if !v.iter().any(|a| a.target == *t) { v.push(Item::file(t)); }
         }
+        add_custom_apps(&mut v, &self.cfg.custom_apps);
         if self.start_menu() { for i in crate::startpins::extras() { if !v.iter().any(|x| x.target == i.target) { v.push(i); } } }
         v
     }
@@ -1876,7 +1914,7 @@ impl App {
         geo.viewport = R::new(M, top, w, (bot - top).max(0.0));
         let all = &catalog.all;
         let ids: Vec<_> = catalog.sections(true, 1, &self.cfg, &self.used.data).iter()
-            .flat_map(|s| s.1.iter().copied()).filter(|k| all[*k].target.starts_with(PREFIX)).collect();
+            .flat_map(|s| s.1.iter().copied()).filter(|k| all[*k].target.starts_with(PREFIX) || all[*k].tier == 0).collect();
         if ids.is_empty() { g.text(if all.is_empty() { t!("apps.loading") } else { t!("apps.none") }, R::new(x0, top, iw, 80.0), 13.0, false, Al::C, g.fg2()); }
         let cols = (iw / 104.0).floor().max(1.0) as usize;
         let (cw, ch) = (iw / cols as f32, 94.0);
@@ -2903,5 +2941,38 @@ mod tests {
         assert_eq!(rename_scroll_nudge(R::new(20.0, 280.0, 720.0, 30.0), vp), None);
         assert_eq!(rename_scroll_nudge(R::new(20.0, 50.0, 720.0, 30.0), vp), Some(-12.0));
         assert_eq!(rename_scroll_nudge(R::new(20.0, 505.0, 720.0, 30.0), vp), Some(17.0));
+    }
+
+    #[test]
+    fn search_by_exe_name() {
+        let cmd = it("命令提示符", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe", "C:\\Windows\\system32\\cmd.exe", "");
+        let cmd_id_only = it("命令提示符", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe", "", "");
+        let notepad = it("记事本", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\notepad.exe", "C:\\Windows\\system32\\notepad.exe", "");
+        let with_args = it("帮助文档", "x\\help", "C:\\Windows\\cmd.exe", "/c help");
+
+        assert_eq!(cmd.exe, "cmd");
+        assert_eq!(cmd_id_only.exe, "cmd");
+        assert_eq!(with_args.exe, "");
+
+        assert_eq!(rank(&cmd, "cmd"), Some(0));
+        assert_eq!(rank(&cmd, "cmd.exe"), Some(0));
+        assert_eq!(rank(&cmd, "cm"), Some(2));
+        assert_eq!(rank(&cmd, ".exe"), None);
+        assert_eq!(rank(&notepad, "note"), Some(2));
+        assert_eq!(rank(&notepad, "pad"), Some(4));
+        assert_eq!(rank(&notepad, "p"), None);
+        assert_eq!(rank(&with_args, "cmd"), None);
+
+        let cjk_exe = it("快捷入口", "x\\app", "D:\\演示工具.exe", "");
+        assert_eq!(rank(&cjk_exe, "工"), None);
+        assert_eq!(rank(&cjk_exe, "工具"), Some(4));
+
+        let explorer = it("文件资源管理器", "Microsoft.Windows.Explorer", "C:\\Windows\\explorer.exe", "");
+        assert_eq!(rank(&explorer, "explorer"), Some(0));
+        assert_eq!(rank(&explorer, "explorer.exe"), Some(0));
+
+        let all = [it("CMD Helper", "helper", "", ""), cmd, notepad];
+        let hits = sections(&all, "cmd", 1, &Config::default(), &Used::default(), 0);
+        assert_eq!(hits[0].1, [1, 0]);
     }
 }

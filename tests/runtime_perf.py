@@ -55,6 +55,7 @@ def run(exe, folder):
         case(name)
 
     case("launcher::tests::apps_cache_first_frame_benchmark", ignored=True)
+    case("app::switcher_bench::display_power_pauses_frames_and_respects_capture_settings_on_wake", ignored=True)
     case("app::switcher_bench::dock_and_switcher_request_dwm_even_with_cached_frames", ignored=True)
     case("app::switcher_bench::dock_preview_profile", ignored=True)
     timings = {True: [], False: []}

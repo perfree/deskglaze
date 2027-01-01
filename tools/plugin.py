@@ -65,6 +65,8 @@ def check(root):
     uses_api10 = NEW.intersection(k.split(".")[0] for k in data) or permissions - LEGACY_PERMS
     if permissions.intersection({"calendar","sound","spectrum"}) and version < 11:
         errors.append("sound, calendar and spectrum require api=11")
+    if "waveform" in permissions and (version < 12 or "spectrum" not in permissions):
+        errors.append("waveform requires api=12 and spectrum")
     if not 0 <= version <= API or (uses_api10 and version < 10):
         errors.append(f"expected a compatible api (host {API}, new extensions require 10)")
     if "provides" in data and data["provides"]!="island-host":

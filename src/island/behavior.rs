@@ -79,14 +79,10 @@ impl App {
         }
         ctx.maximized = unsafe { IsZoomed(h).as_bool() };
         ctx.covered = crate::app::visible_rect(h).is_some_and(|r| {
-            covers_capsule(
-                r,
-                self.screen,
-                self.scale,
-                self.isle_y(),
-                self.isle_h(),
-                || self.capsule_width(),
-            )
+            let (y, height) = self.isle_placement();
+            let dx = (self.island_offset() * self.scale).round() as i32;
+            let screen = RECT { left: self.screen.left + dx, right: self.screen.right + dx, ..self.screen };
+            covers_capsule(r, screen, self.scale, y, height, || self.capsule_width())
         });
         if self.plugins.isle().is_some_and(|p| p.may("window")) {
             ctx.app = std::path::Path::new(&w.exe)
@@ -158,6 +154,26 @@ mod tests {
         assert!(!ctx.avoid(0, ""));
         ctx.maximized = false;
         assert!(ctx.avoid(1, ""));
+    }
+
+    #[test]
+    fn two_line_lyrics_fit_above_maximized_chrome() {
+        let screen = RECT { left: -1920, top: -208, right: 0, bottom: 872 };
+        for bar_h in [24., 26., 28., 30., 32.] {
+            let c = config::Opts { bar_h, ..Default::default() };
+            for notch in [true, false] {
+                for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                    let top = screen.top + (c.top_reserve(false) * scale).round() as i32;
+                    let covered = |top, lyrics| {
+                        let (y, h) = compact_placement(&c, notch, || lyrics);
+                        covers_capsule(RECT { top, ..screen }, screen, scale, y, h, || 224.)
+                    };
+                    assert!(!covered(top, false));
+                    assert!(!covered(top, true), "bar_h={bar_h}, notch={notch}, scale={scale}");
+                    assert!(covered(top - 1, true));
+                }
+            }
+        }
     }
 
     #[test]

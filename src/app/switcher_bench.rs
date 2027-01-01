@@ -163,6 +163,37 @@ fn init_bench() -> (App, [HWND; 3]) {
 }
 
 #[test]
+#[ignore = "uses hidden Windows fixtures and process-wide display state, run in a separate test process"]
+fn display_power_pauses_frames_and_respects_capture_settings_on_wake() {
+    let (mut a, controls) = init_bench();
+    let watch = crate::display_power::watch(a.ctl).expect("register session display notifications");
+    // Exercise the real event handler without installing hooks or changing monitor power.
+    a.cfg.genie = false;
+    a.cfg.wobble = false;
+    a.cfg.game_mode = false;
+    a.dock.dirty = true;
+    assert!(a.animating());
+    a.handle(Ev::DisplayOff(true));
+    assert_eq!(a.capture_paused, Some(true));
+    assert!(!a.animating() && !a.fx_ok());
+    a.dock.dirty = false;
+    a.bar.dirty = false;
+    a.handle(Ev::DisplayOff(true));
+    assert!(!a.dock.dirty && !a.bar.dirty);
+    a.handle(Ev::DisplayOff(false));
+    assert!(a.animating() && a.dock.dirty && a.bar.dirty);
+    assert_eq!(a.capture_paused, Some(false));
+    a.handle(Ev::DisplayOff(true));
+    a.cfg.recording_mode = true;
+    a.handle(Ev::DisplayOff(false));
+    assert!(a.animating());
+    assert_eq!(a.capture_paused, Some(true));
+    drop(watch);
+    drop(a);
+    for h in controls { unsafe { let _ = DestroyWindow(h); } }
+}
+
+#[test]
 #[ignore = "uses hidden Windows fixtures and Direct2D, run in a separate test process"]
 fn dock_and_switcher_request_dwm_even_with_cached_frames() {
     let (mut a, controls) = init_bench();
@@ -210,7 +241,7 @@ fn island_above_top_dock_and_fullscreen_input() {
     a.cfg.dock_pos = 3;
     a.cfg.autohide = false;
     a.plugins.list.push(crate::plugin::test_plugin("island", "place=island\nopt_avoid=1"));
-    a.island = Some(crate::island::Island::new(a.scale).unwrap());
+    a.island = Some(crate::island::Island::new(a.scale, None).unwrap());
     a.island_update();
     a.layout_dock();
     a.draw_dock();
@@ -291,6 +322,125 @@ fn dock_preview_profile() {
     a.draw_pop();
     assert!(a.pop.as_ref().unwrap().preview_bitmaps.borrow().is_empty());
     drop(a);
+    for h in windows.into_iter().chain(controls) { unsafe { let _ = DestroyWindow(h); } }
+}
+
+/// 同一设备、同一批候选，复用同一窗口，切换各种尺寸时验证 DWM 和缓存生命周期。
+#[test]
+#[ignore = "uses hidden Windows fixtures and Direct2D, run in a separate test process"]
+fn switcher_views() {
+    use crate::gfx::switcher_handles::{memory, shared_lines, SHARED_TEXT};
+    let diagnostics = std::env::var_os("DG_SWITCHER_MEMORY").is_some();
+    let pages = std::env::var_os("DG_SWITCHER_PAGES").is_some();
+    let sequence = std::env::var("DG_SWITCHER_VIEWS").unwrap_or_else(|_| "0123456".into());
+    assert!(!sequence.is_empty() && sequence.bytes().all(|c| matches!(c, b'0'..=b'6')));
+    let (mut a, controls) = init_bench();
+    let mut windows = Vec::new();
+    for i in 0..40 {
+        let h = window(i % 2 == 1);
+        windows.push(h);
+        let hwnd = h.0 as isize;
+        let key = format!(r"C:\Test\editor{}.exe", i % 13);
+        let tint = [100 + (i * 3) as u8, 90 + (i * 4) as u8, 220, 255];
+        a.icons.map.borrow_mut().insert(key.clone(), a.g.bitmap(64, &tint.repeat(64 * 64)));
+        a.wins.push(Win { hwnd, title: format!("Project {i} — Document"), mon: a.mon,
+            key: key.clone(), exe: key, ..Default::default() });
+        if i % 2 == 1 { tasks::seed_preview(hwnd, 320, 200, tint.repeat(320 * 200)); }
+    }
+    a.tasks.z_order = a.wins.iter().map(|w| w.hwnd).collect();
+    a.mru = a.tasks.z_order.clone();
+    a.fg = a.mru[0];
+    let mut host = None;
+    let mut sid = 100_000;
+    let shared = shared_lines(&a.g);
+    memory("fixture");
+    for id in sequence.bytes().map(|c| c - b'0') {
+        a.cfg.switcher_view = id;
+        let name = crate::switcher::views::NAMES[id as usize];
+        measure(&format!("quick_{name}"), 40, 2000, |_| {
+            sid += 1;
+            a.switcher_step_session(1, sid, true);
+            assert!(a.switcher.pending_show && a.switcher.items.is_empty() && a.pop.is_none());
+            a.switcher_clear_state();
+        });
+        open(&mut a);
+        if diagnostics { memory("opened"); }
+        let p = a.pop.as_ref().unwrap();
+        let dst = p.surf.hwnd;
+        assert_eq!(*host.get_or_insert(dst), dst);
+        if id >= 4 { assert_eq!((p.surf.w, p.surf.h), (2560, 1600)); }
+        if id == 3 { assert_eq!(p.surf.x, 0); }
+        let check = |a: &App| {
+            let p = a.pop.as_ref().unwrap();
+            let selected = a.switcher.sel;
+            assert!(p.hits.iter().any(|(_, act)| matches!(act, Act::SwitchPick(i) if *i == selected)), "{name} {selected}");
+            assert!(p.hits.iter().any(|(_, act)| matches!(act, Act::SwitchClose(i) if *i == selected)));
+            let live = crate::preview::card_sources(dst);
+            if matches!(id, 1 | 2) {
+                assert!(live.is_empty() && a.switcher.cache.shot_bmps.borrow().is_empty());
+            } else {
+                let item = &a.switcher.items[selected];
+                assert!(live.contains(&(item.hwnd, item.iconic)), "{name} {selected}");
+                assert!(live.len() <= 24);
+            }
+            assert!(a.switcher.cache.shot_bmps.borrow().len() <= 24);
+        };
+        check(&a);
+        if std::env::var_os("SWITCHER_FRAMES").is_some() { frame(&a, name); }
+        for key in [0x27, 0x23, 0x25, 0x24] { // Right, End, Left, Home
+            let start = (pages && key == 0x23).then(Instant::now);
+            a.switcher_key(key);
+            if let Some(t) = start { println!("FIRST_END {name} us={}", t.elapsed().as_micros()); }
+            check(&a);
+            if key == 0x23 {
+                if diagnostics { memory("end"); }
+                if pages && matches!(id, 0 | 5 | 6) { frame(&a, &format!("{name}-end")); }
+            }
+        }
+        if pages && matches!(id, 0 | 5 | 6) {
+            measure(&format!("pages_{name}"), 40, 80, |i| a.switcher_key(if i % 2 == 0 { 0x23 } else { 0x24 }));
+            check(&a);
+        }
+        measure(name, 40, 40, |i| a.switcher_step_session(if i % 2 == 0 { 1 } else { -1 }, 0, false));
+        sample(&a, name);
+        let local = a.pop.as_ref().unwrap().switcher_text.get().unwrap().len();
+        if !*SHARED_TEXT {
+            assert_eq!(shared_lines(&a.g), shared);
+            assert!((1..=96).contains(&local), "{name} leaked layouts between views: {local}");
+        }
+        if diagnostics {
+            println!("CACHE {name} shared={} local={local}", shared_lines(&a.g));
+            memory(name);
+        }
+        if id > 0 {
+            a.switcher_wheel(-60);
+            assert_eq!(a.switcher.sel, 0);
+            a.switcher_wheel(-60);
+            assert_eq!(a.switcher.sel, 1);
+            check(&a);
+        }
+        a.switcher_key(0x5A); // Z
+        assert!(a.switcher.items.is_empty() && a.pop.as_ref().unwrap().hits.is_empty());
+        assert!(crate::preview::card_sources(dst).is_empty());
+        if id > 0 { assert!(a.switcher.cache.shot_bmps.borrow().is_empty()); }
+        a.switcher_key(0x08);
+        check(&a);
+        close(&mut a);
+        assert!(crate::preview::card_sources(dst).is_empty());
+        assert!(a.switcher.cache.shot_bmps.borrow().is_empty() && a.switcher.cache.icon_bmps.borrow().is_empty());
+    }
+    a.release_switcher_cache();
+    assert!(a.switcher_cache.is_none());
+    a.g.relax();
+    sample(&a, "views_released");
+    if diagnostics {
+        println!("CACHE views_released shared={} local=0", shared_lines(&a.g));
+        memory("views_released");
+        trim();
+        memory("after_trim");
+    }
+    drop(a);
+    tasks::clear_shots();
     for h in windows.into_iter().chain(controls) { unsafe { let _ = DestroyWindow(h); } }
 }
 

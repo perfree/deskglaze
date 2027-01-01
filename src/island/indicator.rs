@@ -16,6 +16,7 @@ impl Indicator {
     fn read<'a>(option: impl Fn(&str) -> &'a str, accent: C, tone: impl FnOnce() -> Option<u32>) -> Self {
         let color = match option("line_style") {
             "black" => Some(rgba(0, 1.)),
+            "gray" => Some(rgba(0xBDC3CE, 1.)),
             "glass" => Some(rgba(0x16161A, 0.55)),
             "accent" => Some(accent),
             "cover" => Some(tone().filter(|t| *t != 0).map_or(accent, |t| rgba(t, 1.))),
@@ -56,6 +57,8 @@ mod tests {
         let default = Indicator::read(|_| "", accent, || panic!());
         assert_eq!(default.size(), (120., 6.));
         assert_eq!(default.ink(accent), accent);
+        let gray = Indicator::read(|k| if k == "line_style" { "gray" } else { "" }, accent, || panic!());
+        assert_eq!(gray.ink(accent), rgba(0xBDC3CE, 1.));
         let bar = Indicator::read(|k| match k {
             "line_width" => "9999", "line_height" => "12", "line_style" => "black",
             "line_alpha" => "35", _ => ""

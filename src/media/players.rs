@@ -16,6 +16,7 @@ pub fn player_id(app: &str) -> String {
         | (_, Some("appleinc.applemusic")) => "applemusic",
         ("spotifyab.spotifymusic", _) | (_, Some("spotifyab.spotifymusic")) => "spotify",
         ("cloudy music", _) => "cloudy",
+        ("com.xhd2005.puretone" | "弥音" | "弥音 melune" | "melune", _) => "melune-desktop",
         _ => return name,
     }.into()
 }
@@ -69,6 +70,7 @@ mod tests {
             ("网易云音乐", "cloudmusic.exe"), ("波点音乐", "bodian_pc.exe"),
             ("酷狗音乐", "KuGou.exe"), ("酷我音乐", "KwMusic.exe"),
             ("AppleInc.AppleMusic_x!App", "AppleMusic.exe"),
+            ("com.xhd2005.puretone", "melune-desktop.exe"), ("弥音 MELUNE", "melune-desktop.exe"),
             ("SpotifyAB.SpotifyMusic_x!Spotify", "Spotify.exe"), ("Cloudy", "Cloudy.exe"),
         ] { assert_eq!(player_id(id), player_id(exe)); }
         assert_ne!(player_id("SpotifyAB.SpotifyMusicFake_x!App"), player_id("Spotify"));

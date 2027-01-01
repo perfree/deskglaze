@@ -213,9 +213,41 @@ fn prop_string(ps: &IPropertyStore, k: &PROPERTYKEY) -> Option<String> {
     }
 }
 
-fn window_aumid(h: HWND) -> Option<String> {
-    let ps: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(h) }.ok()?;
-    prop_string(&ps, &PKEY_AppUserModel_ID)
+fn chrome(exe: &str) -> bool {
+    exe.rsplit(['\\', '/']).next().is_some_and(|s| s.eq_ignore_ascii_case("chrome.exe"))
+}
+
+// Chrome 多个用户可共用一个进程。只从窗口的重启属性、快捷方式或窗口 AUMID 认目录，
+// 不保存重启命令中的网址或其它参数。普通 Default 沿用原键，PWA 仍按各自的 ID。
+fn chrome_profile(exe: &str, id: &str, argv: &[String]) -> Option<Prog> {
+    if !chrome(exe) || id.contains('!') || id.contains("_crx_") || id.contains("-pwa") { return None; }
+    let arg = argv.iter().rev().find_map(|s| s.strip_prefix("--profile-directory="));
+    let name = if let Some(p) = arg {
+        if p.eq_ignore_ascii_case("Default") || p.is_empty() || p == "." || p == ".."
+            || p.contains(['/', '\\', ':', '"', '|']) || p.chars().any(char::is_control) { return None; }
+        p.to_owned()
+    } else {
+        let lower = id.to_ascii_lowercase();
+        let (_, n) = lower.rsplit_once(".userdata.profile")?;
+        if n.is_empty() || !n.bytes().all(|d| d.is_ascii_digit()) { return None; }
+        format!("Profile {n}")
+    };
+    Some(Prog {
+        key: format!("{}|profile:{}", steady(exe).to_lowercase(), name.to_lowercase()),
+        args: format!("--profile-directory=\"{name}\""),
+    })
+}
+
+fn window_identity(h: HWND, pid: u32, exe: &str) -> (String, Option<(Prog, String)>) {
+    let ps: Option<IPropertyStore> = unsafe { SHGetPropertyStoreForWindow(h) }.ok();
+    let id = ps.as_ref().and_then(|ps| prop_string(ps, &PKEY_AppUserModel_ID))
+        .or_else(|| process_aumid(pid)).unwrap_or_default();
+    let prog = if chrome(exe) {
+        let cmd = ps.as_ref().and_then(|ps| prop_string(ps, &PKEY_AppUserModel_RelaunchCommand));
+        let args = cmd.as_deref().map(split_cmd).unwrap_or_default();
+        chrome_profile(exe, &id, &args).map(|p| (p, exe.to_owned()))
+    } else { prog_of(pid, exe) };
+    (id, prog)
 }
 
 pub fn title_of(h: HWND) -> String {
@@ -402,10 +434,9 @@ impl Tasks {
             let fresh = self.cache.get(&id).is_none_or(|c| c.0 != pid);
             if fresh {
                 let exe = exe_of(pid).unwrap_or_default();
-                let aumid = window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default();
+                let (aumid, prog) = window_identity(h, pid, &exe);
                 // UWP 宿主窗口可能尚未写入 AUMID，下次再认
                 if exe.to_lowercase().ends_with("applicationframehost.exe") && aumid.is_empty() { continue; }
-                let prog = prog_of(pid, &exe);
                 self.cache.insert(id, (pid, exe, aumid, prog));
             }
             let (_, exe, aumid, prog) = self.cache[&id].clone();
@@ -1040,28 +1071,44 @@ fn read_link(path: &str) -> Option<Link> {
     }
 }
 
-/// 固定项 → 归组键。目标是 Java / Python 时要看参数才知道是哪个程序
+#[cfg(test)]
 pub fn pin_key(t: &str, args: &str) -> String {
-    prog(t, &split_args(args)).map(|p| p.key).unwrap_or_else(|| target_key(t))
+    pin_identity(t, args).0
+}
+
+/// 归组键及开始菜单或快捷方式声明的应用 ID。Java / Python 还要根据参数识别程序。
+pub fn pin_identity(t: &str, args: &str) -> (String, String) {
+    let argv = split_args(args);
+    prog(t, &argv).or_else(|| chrome_profile(t, "", &argv))
+        .map(|p| (p.key, String::new())).unwrap_or_else(|| target_identity_with_args(t, &argv))
 }
 
 /// 固定项目标 → 归组键
-pub fn target_key(t: &str) -> String {
+pub fn target_key(t: &str) -> String { target_identity_with_args(t, &[]).0 }
+
+fn target_identity_with_args(t: &str, extra: &[String]) -> (String, String) {
     if let Some(a) = t.strip_prefix("shell:AppsFolder\\") {
         // AppsFolder 里的桌面应用会以 {已知文件夹GUID}\路径 或自定义 AUMID 表示
-        if a.contains('!') { return a.to_lowercase(); }
-        if let Some(p) = appsfolder_exe(t) { return steady(&p).to_lowercase(); }
-        return a.to_lowercase();
+        if a.contains('!') { return (a.to_lowercase(), a.into()); }
+        if let Some(p) = appsfolder_exe(t) {
+            let key = chrome_profile(&p, a, extra).map_or_else(|| steady(&p).to_lowercase(), |p| p.key);
+            return (key, a.into());
+        }
+        return (a.to_lowercase(), a.into());
     }
     if t.to_lowercase().ends_with(".lnk") {
         if let Some(Link { exe, id, args, .. }) = read_link(t) {
             if exe.is_empty() && t.to_lowercase().ends_with("file explorer.lnk") {
-                return format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).to_lowercase();
+                return (format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into())).to_lowercase(), id);
             }
-            return prog(&exe, &split_args(&args)).map(|p| p.key).unwrap_or_else(|| key_for(&exe, &id));
+            let mut argv = split_args(&args);
+            if chrome(&exe) { argv.extend_from_slice(extra); }
+            let key = prog(&exe, &argv).or_else(|| chrome_profile(&exe, &id, &argv))
+                .map(|p| p.key).unwrap_or_else(|| key_for(&exe, &id));
+            return (key, id);
         }
     }
-    steady(t).to_lowercase()
+    (steady(t).to_lowercase(), String::new())
 }
 
 fn shell_string(it: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
@@ -1100,15 +1147,219 @@ pub fn reveal_path(t: &str) -> Option<String> {
     None
 }
 
+const NOTIFY_ICON_AUMID_PREFIX: &str = "NotifyIconGeneratedAumid_";
+const NOTIFY_ICON_HIT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const NOTIFY_ICON_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+const NOTIFY_ICON_CACHE_CAP: usize = 64;
+const NOTIFY_ICON_MAX_CHARS: usize = 32_768;
+const NOTIFY_ICON_MAX_ID_LEN: usize = 32;
+
+/// 是否为 Windows 为无正式应用标识的托盘程序合成的通知 AUMID。
+pub(crate) fn is_notify_icon_aumid(aumid: &str) -> bool {
+    aumid.get(..NOTIFY_ICON_AUMID_PREFIX.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(NOTIFY_ICON_AUMID_PREFIX))
+}
+
+/// 提取 `NotifyIconGeneratedAumid_<数字>` 中的纯数字编号（拒绝非数字与异常超长后缀，避免拼出意外注册表路径）。
+fn notify_icon_aumid_id(aumid: &str) -> Option<&str> {
+    if !is_notify_icon_aumid(aumid) { return None; }
+    let id = aumid.get(NOTIFY_ICON_AUMID_PREFIX.len()..)?;
+    (!id.is_empty() && id.len() <= NOTIFY_ICON_MAX_ID_LEN && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+fn known_folder_path(guid: &str) -> Option<String> {
+    let g: Vec<u16> = guid.encode_utf16().chain([0]).collect();
+    unsafe {
+        let id = CLSIDFromString(PCWSTR(g.as_ptr())).ok()?;
+        let p = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    }
+}
+
+fn expand_known_folder(raw: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let s = env_path(raw.trim()).replace('/', "\\");
+    if let Some(end) = s.starts_with('{').then(|| s.find('}')).flatten() {
+        let rest = &s[end + 1..];
+        if rest.is_empty() || rest.starts_with('\\') {
+            if let Some(base) = lookup(&s[..=end]) {
+                return format!("{}{}", base.trim_end_matches('\\'), rest);
+            }
+        }
+    }
+    s
+}
+
+fn decode_reg_utf16(buf: &[u16], bytes: u32) -> String {
+    let n = (bytes as usize / 2).min(buf.len());
+    let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// 读取注册表 UTF-16 字符串：常规走 520 字符栈缓冲，遇 `ERROR_MORE_DATA` 时按需动态重读并设上限。
+fn read_reg_utf16_with(
+    mut read: impl FnMut(&mut [u16], &mut u32) -> WIN32_ERROR,
+) -> Option<String> {
+    let mut buf = [0u16; 520];
+    let mut len = size_of_val(&buf) as u32;
+    let err = read(&mut buf, &mut len);
+    if err.is_ok() { return Some(decode_reg_utf16(&buf, len)); }
+    if err != ERROR_MORE_DATA { return None; }
+    let cap = (len as usize).div_ceil(2);
+    if cap == 0 || cap > NOTIFY_ICON_MAX_CHARS { return None; }
+    let mut big = vec![0u16; cap];
+    let mut big_len = (big.len() * 2) as u32;
+    if read(&mut big, &mut big_len).is_err() { return None; }
+    Some(decode_reg_utf16(&big, big_len))
+}
+
+/// 从 `HKCU\Control Panel\NotifyIconSettings\<id>\ExecutablePath` 读取托盘程序真实路径。
+fn notify_icon_exe(id: &str) -> Option<String> {
+    use windows::Win32::System::Registry::*;
+    let sub = HSTRING::from(format!("Control Panel\\NotifyIconSettings\\{id}"));
+    let raw = read_reg_utf16_with(|buf, len| unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &sub,
+            w!("ExecutablePath"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as _),
+            Some(len),
+        )
+    })?;
+    let path = expand_known_folder(&raw, known_folder_path);
+    crate::config::local_exe_path(&path).then_some(path)
+}
+
+struct NotifyIconCache {
+    seq: u64,
+    floor: u64,
+    entries: HashMap<String, (Option<String>, std::time::Instant, u64)>,
+    pending: std::collections::HashSet<String>,
+}
+
+impl NotifyIconCache {
+    fn new() -> Self { Self { seq: 0, floor: 0, entries: HashMap::new(), pending: Default::default() } }
+    fn expired(val: &Option<String>, at: std::time::Instant, now: std::time::Instant) -> bool {
+        let ttl = if val.is_some() { NOTIFY_ICON_HIT_TTL } else { NOTIFY_ICON_MISS_TTL };
+        now.saturating_duration_since(at) >= ttl
+    }
+    // 绘制只读缓存。刷新期间沿用上一次的图标，同一编号最多排队一次。
+    fn cached(&mut self, id: &str, now: std::time::Instant, request: impl FnOnce() -> bool) -> Option<String> {
+        let entry = self.entries.get(id);
+        if entry.is_none_or(|(v, at, _)| Self::expired(v, *at, now))
+            && self.pending.len() < NOTIFY_ICON_CACHE_CAP && !self.pending.contains(id) && request() {
+            self.pending.insert(id.to_owned());
+        }
+        entry.and_then(|(v, _, _)| v.clone())
+    }
+    /// 开始一次查询：未过期且非强制刷新时返回命中值；否则分配递增查询序号，释放锁后再查注册表。
+    fn begin(&mut self, id: &str, fresh: bool, now: std::time::Instant) -> Result<Option<String>, u64> {
+        if !fresh {
+            if let Some((val, _, _)) = self.entries.get(id).filter(|(v, at, _)| !Self::expired(v, *at, now)) {
+                return Ok(val.clone());
+            }
+        }
+        self.seq += 1;
+        Err(self.seq)
+    }
+    /// 写入查询结果：已存在槽位按单键序号就地更新；缺省槽位拒绝被淘汰水位或更晚全表世代超越的慢查询。
+    fn finish(&mut self, id: &str, val: Option<String>, now: std::time::Instant, seq: u64) {
+        if let Some(slot) = self.entries.get_mut(id) {
+            if slot.2 >= seq { return; }
+            *slot = (val, now, seq);
+            return;
+        }
+        if seq < self.floor { return; }
+        if self.entries.len() >= NOTIFY_ICON_CACHE_CAP {
+            let mut evicted_max = 0u64;
+            self.entries.retain(|_, (v, at, s)| {
+                if Self::expired(v, *at, now) {
+                    evicted_max = evicted_max.max(*s);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.floor = self.floor.max(evicted_max);
+            if seq < self.floor { return; }
+            if self.entries.len() >= NOTIFY_ICON_CACHE_CAP {
+                let max_live = self.entries.values().map(|(_, _, s)| *s).max().unwrap_or(0);
+                if seq < max_live {
+                    self.floor = self.floor.max(seq);
+                    return;
+                }
+                self.entries.clear();
+                self.floor = self.floor.max(seq);
+            }
+        }
+        self.entries.insert(id.to_string(), (val, now, seq));
+    }
+}
+
+fn notify_icon_cache() -> &'static std::sync::Mutex<NotifyIconCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<NotifyIconCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(NotifyIconCache::new()))
+}
+
+fn resolve_notify_icon_with(
+    cache: &std::sync::Mutex<NotifyIconCache>,
+    id: &str,
+    fresh: bool,
+    now: impl Fn() -> std::time::Instant,
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let seq = match cache.lock().unwrap().begin(id, fresh, now()) {
+        Ok(hit) => return hit,
+        Err(seq) => seq,
+    };
+    let found = lookup(id);
+    cache.lock().unwrap().finish(id, found.clone(), now(), seq);
+    found
+}
+
+fn refresh_notify_icon_with(
+    cache: &std::sync::Mutex<NotifyIconCache>, id: &str,
+    now: impl Fn() -> std::time::Instant, lookup: impl FnOnce(&str) -> Option<String>,
+) -> bool {
+    let old = cache.lock().unwrap().entries.get(id).and_then(|(v, _, _)| v.clone());
+    let found = resolve_notify_icon_with(cache, id, false, now, lookup);
+    cache.lock().unwrap().pending.remove(id);
+    old != found
+}
+
+/// 仅在通知线程执行。新通知先预热，界面请求的刷新完成后只在图标来源变化时重绘。
+pub(crate) fn refresh_notify_icon(aumid: &str) -> bool {
+    let Some(id) = notify_icon_aumid_id(aumid) else { return false };
+    refresh_notify_icon_with(notify_icon_cache(), id, std::time::Instant::now, notify_icon_exe)
+}
+
+/// 仅供后台线程点击通知时绕过短缓存重读注册表。
+pub(crate) fn notify_icon_aumid_exe_fresh(aumid: &str) -> Option<String> {
+    let id = notify_icon_aumid_id(aumid)?;
+    resolve_notify_icon_with(notify_icon_cache(), id, true, std::time::Instant::now, notify_icon_exe)
+}
+
 /// 从通知或开始菜单的应用标识反查桌面程序路径（UWP/商店应用含 `!`，不按路径匹配）。
-pub fn aumid_exe(aumid: &str) -> Option<String> {
-    if aumid.is_empty() || aumid.contains('!') { return None; }
+pub fn aumid_exe(aumid: &str) -> Option<String> { resolve_aumid(aumid, true) }
+pub(crate) fn cached_aumid_exe(aumid: &str) -> Option<String> { resolve_aumid(aumid, false) }
+
+fn resolve_aumid(aumid: &str, allow_shell: bool) -> Option<String> {
+    if aumid.is_empty() { return None; }
+    if is_notify_icon_aumid(aumid) {
+        let id = notify_icon_aumid_id(aumid)?;
+        return notify_icon_cache().lock().unwrap().cached(id, std::time::Instant::now(), || crate::notify::request_icon(aumid));
+    }
+    if aumid.contains('!') { return None; }
     let norm = aumid.replace('/', "\\");
     if norm.contains(":\\") { return Some(norm); }
     let key = norm.to_ascii_lowercase();
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().unwrap().get(&key) { return hit.clone(); }
+    if !allow_shell { return None; }
     let found = appsfolder_exe(&format!("shell:AppsFolder\\{norm}"));
     let mut g = cache.lock().unwrap();
     if g.len() >= 128 { g.clear(); }
@@ -1163,54 +1414,905 @@ pub fn drag_paths(v: &[String], copy_only:bool) -> bool {
     }
 }
 /// 返回是否真的放进去了
-pub fn copy_text(s: &str) -> bool {
-    let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    unsafe { put_clip(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)) }
+static LAST_SELF_CLIP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static NEXT_CLIP_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static CLIP_HIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static CLIP_IMG_HIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static COPY_IMG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// 清空历史、换提供者、关闭图片记录以及新的写入均会递增 COPY_IMG_GEN。
+struct FailedClipImg {
+    copy_gen: u64,
+    post_seq: u32,
+    png: std::sync::Arc<Vec<u8>>,
 }
+static FAILED_CLIP_IMG: std::sync::Mutex<Option<FailedClipImg>> = std::sync::Mutex::new(None);
+static PREVIEW_REQ_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READY_PREVIEW: std::sync::Mutex<Option<ReadyPreview>> = std::sync::Mutex::new(None);
+
+pub fn clip_seq() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+pub fn next_clip_order() -> u64 {
+    NEXT_CLIP_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn current_clip_hist_gen() -> u64 {
+    CLIP_HIST_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn current_clip_img_gen() -> u64 {
+    CLIP_IMG_HIST_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 仅取消排队与在途的图片历史采集/解码及待重试图片回写（关闭图片记录开关时调用，保留文字历史）
+pub fn clear_clip_img_tasks() {
+    CLIP_IMG_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut slot) = FAILED_CLIP_IMG.lock() {
+        *slot = None;
+    }
+    if let Some(pair) = IMG_DECODE_QUEUE.get() {
+        if let Ok(mut q) = pair.0.lock() {
+            q.clear();
+        }
+    }
+    if let Ok(mut q) = READY_CLIPS.lock() {
+        q.retain(|item| !matches!(item.payload, ReadyClipPayload::Image(_)));
+    }
+}
+
+pub fn bump_clip_hist_gen() -> u64 {
+    let g = CLIP_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    cancel_pending_paste();
+    clear_clip_img_tasks();
+    clear_shared_clip_image_cache();
+    if let Ok(mut q) = READY_CLIPS.lock() {
+        q.retain(|item| item.want_link && matches!(item.payload, ReadyClipPayload::Text(_)));
+    }
+    g
+}
+
+static PASTE_REQ_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn is_self_clip_seq(seq: u32) -> bool {
+    seq != 0 && LAST_SELF_CLIP_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq
+}
+
+pub fn cancel_pending_paste() {
+    PASTE_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn record_self_clip_seq(seq: u32, record_self: bool) {
+    if record_self {
+        LAST_SELF_CLIP_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub fn copy_text(s: &str) -> bool { copy_text_impl(s, false).is_some() }
+
+/// 仅 Win+V 选条回写需要记录 LAST_SELF_CLIP_SEQ 避免自动粘贴重复入历史；普通复制继续正常入历史
+pub fn copy_text_seq(s: &str) -> Option<u32> { copy_text_impl(s, true) }
+
+fn copy_text_impl(s: &str, record_self: bool) -> Option<u32> {
+    let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
+    unsafe { put_clip_seq(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2), record_self) }
+}
+
 unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
+    put_clip_seq(kind, data, false).is_some()
+}
+
+unsafe fn put_clip_seq(kind: u32, data: &[u8], record_self: bool) -> Option<u32> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
-    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
+    cancel_pending_paste();
+    // 任意普通剪贴板写入（含文字与文件）都作废在途的历史图片异步回写，避免旧图覆盖新内容
+    COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return None };
     let p = GlobalLock(m) as *mut u8;
-    if p.is_null() { let _ = GlobalFree(Some(m)); return false; }
+    if p.is_null() { let _ = GlobalFree(Some(m)); return None; }
     std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
     let _ = GlobalUnlock(m);
+    let owner = crate::find_ctl();
     // 别的程序可能正占着剪贴板，稍等几次
     let mut n = 0;
-    while OpenClipboard(None).is_err() {
+    while OpenClipboard(owner).is_err() {
         n += 1;
-        if n > 5 { let _ = GlobalFree(Some(m)); return false; }
+        if n > 5 { let _ = GlobalFree(Some(m)); return None; }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
-    let _ = EmptyClipboard();
+    if EmptyClipboard().is_err() {
+        let _ = GlobalFree(Some(m));
+        let _ = CloseClipboard();
+        return None;
+    }
     // 成功后内存归系统；没交出去的自己释放
     let ok = SetClipboardData(kind, Some(HANDLE(m.0))).is_ok();
-    if !ok { let _ = GlobalFree(Some(m)); }
+    let seq = if ok {
+        let s = GetClipboardSequenceNumber();
+        record_self_clip_seq(s, record_self);
+        Some(s)
+    } else {
+        let _ = GlobalFree(Some(m));
+        None
+    };
     let _ = CloseClipboard();
-    ok
+    seq
 }
+
+/// 剪贴板图片历史条目（仅存内存原图 PNG 与小尺寸预乘缩略图，Arc<Vec<u8>> 避免整图二次拷贝）
+#[derive(Clone)]
+pub struct ClipImg {
+    pub hash: u64,
+    pub w: u32,
+    pub h: u32,
+    pub png: std::sync::Arc<Vec<u8>>,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub thumb_px: std::sync::Arc<Vec<u8>>,
+}
+
+/// 剪贴板后台读取并解码完成的条目载荷
+pub enum ReadyClipPayload {
+    Text(String),
+    Image(ClipImg),
+}
+
+/// 剪贴板后台捕获结果（携带捕获顺序与历史/图片代次，供界面线程保序安全入库）
+pub struct ReadyClip {
+    pub order: u64,
+    pub hist_gen: u64,
+    pub img_gen: u64,
+    pub want_hist: bool,
+    pub want_img: bool,
+    pub want_link: bool,
+    pub payload: ReadyClipPayload,
+}
+
+static READY_CLIPS: std::sync::Mutex<std::collections::VecDeque<ReadyClip>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// 后台解码完成的悬停大图预览像素
+pub struct ReadyPreview {
+    pub clip_id: u64,
+    pub img_id: u64,
+    pub ow: u32,
+    pub oh: u32,
+    pub byte_len: usize,
+    pub pw: u32,
+    pub ph: u32,
+    pub px: Vec<u8>,
+}
+
+/// 单边像素安全上限（与 capture_offer 对齐）
+pub const CLIP_IMG_MAX_DIM: u32 = 16384;
+/// 像素总数安全上限：32 MiP = 33,554,432 像素（约 33.55 MP / 128 MiB 32bpp BGRA，覆盖 4K 4096×2160、5K 与 8K 原图回写）
+pub const CLIP_IMG_MAX_PIXELS: u64 = 32 << 20;
+/// 历史记录只收 24 MiB 以内的原图。截图预览仍接受原有 64 MiB 位图，另留编码开销。
+pub const HISTORY_PNG_LIMIT: usize = 24 << 20;
+const OFFER_PNG_LIMIT: usize = 65 << 20;
+
+impl ClipImg {
+    fn fits_history(&self) -> bool { self.png.len() <= HISTORY_PNG_LIMIT }
+}
+const CLIP_IMG_RAW_DIB_CAP: usize = (CLIP_IMG_MAX_PIXELS as usize) * 4 + 1024;
+/// 缩略图长边上限（灵动岛剪贴板卡片与 5 秒截图预览共享同一份预乘缩略图，仅缩放预览图）
+const CLIP_THUMB_EDGE: u32 = 256;
+
+fn fnv1a64(w: u32, h: u32, px: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in w.to_le_bytes().iter().chain(&h.to_le_bytes()).chain(px) {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn fit_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 { return (1, 1); }
+    let k = (max_w as f32 / w as f32).min(max_h as f32 / h as f32).min(1.0);
+    (((w as f32 * k).round() as u32).clamp(1, max_w), ((h as f32 * k).round() as u32).clamp(1, max_h))
+}
+
+/// 校验 PNG 签名与 chunk 边界并返回精确到 IEND 末尾的字节长度（截断 GlobalSize 尾部填充）
+fn png_length(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return None; }
+    let mut offset = 8usize;
+    loop {
+        let chunk = bytes.get(offset..)?;
+        let size = u32::from_be_bytes(chunk.get(..4)?.try_into().ok()?) as usize;
+        offset = offset.checked_add(12)?.checked_add(size)?;
+        if offset > bytes.len() { return None; }
+        if chunk.get(4..8)? == b"IEND" {
+            return (size == 0).then_some(offset);
+        }
+    }
+}
+
+/// 零分配快速结构预检：必须包含合法尺寸的 IHDR、至少一个非空 IDAT 与末尾 IEND，避免把空壳 PNG 当作有效候选而跳过 DIB
+fn png_looks_decodable(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return false; }
+    let mut offset = 8usize;
+    let mut has_ihdr = false;
+    let mut has_idat = false;
+    loop {
+        let Some(chunk) = bytes.get(offset..) else { return false };
+        let Some(len_bytes) = chunk.get(..4).and_then(|b| b.try_into().ok()) else { return false };
+        let size = u32::from_be_bytes(len_bytes) as usize;
+        let Some(kind) = chunk.get(4..8) else { return false };
+        let Some(next) = offset.checked_add(12).and_then(|o| o.checked_add(size)) else { return false };
+        if next > bytes.len() { return false; }
+        if offset == 8 {
+            if kind != b"IHDR" || size != 13 { return false; }
+            let Some(ihdr) = chunk.get(8..21) else { return false };
+            let w = u32::from_be_bytes(ihdr[0..4].try_into().unwrap());
+            let h = u32::from_be_bytes(ihdr[4..8].try_into().unwrap());
+            if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return false; }
+            if (w as u64).checked_mul(h as u64).is_none_or(|p| p > CLIP_IMG_MAX_PIXELS) { return false; }
+            has_ihdr = true;
+        } else if kind == b"IDAT" && size > 0 {
+            has_idat = true;
+        } else if kind == b"IEND" {
+            return size == 0 && has_ihdr && has_idat;
+        }
+        offset = next;
+    }
+}
+
+fn parse_dib_header(dib: &[u8]) -> Option<(u32, u32, bool)> {
+    if dib.len() < 40 { return None; }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
+    if (bi_size as usize) < 40 || (bi_size as usize) > dib.len() { return None; }
+    let width = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let height = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    let planes = u16::from_le_bytes(dib[12..14].try_into().ok()?);
+    if planes != 1 || width <= 0 || width as u32 > CLIP_IMG_MAX_DIM || height == 0 || height.unsigned_abs() > CLIP_IMG_MAX_DIM {
+        return None;
+    }
+    let pixels = (width as u64).checked_mul(height.unsigned_abs() as u64)?;
+    if pixels > CLIP_IMG_MAX_PIXELS { return None; }
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+    // BITMAPINFOHEADER + BI_BITFIELDS/BI_ALPHABITFIELDS 掩码与调色板可同时存在，独立累加
+    let mask_bytes = match (bi_size, compression) {
+        (40, 3) => 12u32,
+        (40, 6) => 16u32,
+        _ => 0u32,
+    };
+    let palette_bytes = if bit_count <= 8 {
+        (if clr_used == 0 { 1u32.checked_shl(bit_count as u32)? } else { clr_used }).checked_mul(4)?
+    } else {
+        clr_used.checked_mul(4)?
+    };
+    let off_bits = 14u32
+        .checked_add(bi_size)?
+        .checked_add(mask_bytes)?
+        .checked_add(palette_bytes)?;
+    let file_size = 14u32.checked_add(u32::try_from(dib.len()).ok()?)?;
+    if off_bits > file_size { return None; }
+    // BI_RGB (0)、BI_BITFIELDS (3)、BI_ALPHABITFIELDS (6) 为未压缩位图，校验像素载荷长度防截断 DIBV5 误通过
+    if matches!(compression, 0 | 3 | 6) {
+        let row_bits = (width as u64).checked_mul(bit_count as u64)?;
+        let stride = row_bits.checked_add(31)?.checked_div(32)?.checked_mul(4)?;
+        let min_pixels = stride.checked_mul(height.unsigned_abs() as u64)?;
+        let header_bytes = (off_bits - 14) as u64;
+        if header_bytes.checked_add(min_pixels)? > dib.len() as u64 {
+            return None;
+        }
+    }
+    Some((off_bits, file_size, bit_count == 32 && compression == 0))
+}
+
+/// 给剪贴板 CF_DIB / CF_DIBV5 字节补上 14 字节 BITMAPFILEHEADER，并标记是否为 32 位 BI_RGB
+fn dib_to_bmp(dib: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let (off_bits, file_size, fix_alpha) = parse_dib_header(dib)?;
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&off_bits.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some((bmp, fix_alpha))
+}
+
+/// 将 32bppBGRA 顶向下像素打包为标准自底向上 32 位 CF_DIB
+fn bgra_to_dib(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 { return None; }
+    let stride = (w as usize).checked_mul(4)?;
+    let img_size = stride.checked_mul(h as usize)?;
+    if bgra.len() < img_size { return None; }
+    let mut out = Vec::with_capacity(40 + img_size);
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    out.extend_from_slice(&(u32::try_from(img_size).ok()?).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&[0u8; 16]); // XPels, YPels, ClrUsed, ClrImportant
+    for y in (0..h as usize).rev() {
+        let row = &bgra[y * stride..(y + 1) * stride];
+        out.extend_from_slice(row);
+    }
+    Some(out)
+}
+
+/// 将 32bppBGRA 编码为内存 PNG 字节（保持 1:1 原始分辨率，使用 HGlobal 流匹配主线峰值特征）
+#[cfg(any(test, feature = "shot"))]
+pub fn encode_png_from_bgra(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    encode_png_limited(w, h, bgra, HISTORY_PNG_LIMIT)
+}
+
+fn encode_png_limited(w: u32, h: u32, bgra: &[u8], png_limit: usize) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::*;
+    if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
+    if (w as u64).checked_mul(h as u64)? > CLIP_IMG_MAX_PIXELS { return None; }
+    if bgra.len() < (w as usize).checked_mul(h as usize)?.checked_mul(4)? { return None; }
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
+        let enc = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).ok()?;
+        enc.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let mut frame: Option<IWICBitmapFrameEncode> = None;
+        enc.CreateNewFrame(&mut frame, std::ptr::null_mut()).ok()?;
+        let frame = frame?;
+        frame.Initialize(None).ok()?;
+        frame.SetSize(w, h).ok()?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut fmt).ok()?;
+        if fmt != GUID_WICPixelFormat32bppBGRA { return None; }
+        frame.WritePixels(h, w * 4, bgra).ok()?;
+        frame.Commit().ok()?;
+        enc.Commit().ok()?;
+        let mut stat = STATSTG::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        let len = usize::try_from(stat.cbSize).ok()?;
+        if len == 0 || len > png_limit { return None; }
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).ok()?;
+        out.resize(len, 0);
+        let mut read = 0u32;
+        if stream.Read(out.as_mut_ptr() as _, len as u32, Some(&mut read)).is_err() { return None; }
+        out.truncate(read as usize);
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+/// 常见未压缩 24/32 位 CF_DIB / CF_DIBV5 原地转换为顶向下 32bppBGRA（复用原 Vec，零整图副本）：
+/// 返回 Ok((w, h, bgra, opaque))；冷门格式（调色板/16bpp/RLE/非标掩码）原样退回 Err(bytes) 交 WIC BMP 回退。
+pub(crate) fn decode_dib_inplace(mut bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>, bool), Vec<u8>> {
+    let get_i32 = |b: &[u8], i: usize| b.get(i..i + 4).and_then(|s| s.try_into().ok()).map(i32::from_le_bytes);
+    let get_u32 = |b: &[u8], i: usize| b.get(i..i + 4).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes);
+    let Some(hdr) = get_i32(&bytes, 0) else { return Err(bytes) };
+    let (Some(w), Some(h), Some(clr_used)) = (get_i32(&bytes, 4), get_i32(&bytes, 8), get_u32(&bytes, 32)) else {
+        return Err(bytes);
+    };
+    if ![40, 52, 56, 108, 124].contains(&hdr)
+        || w <= 0
+        || (w as u32) > CLIP_IMG_MAX_DIM
+        || h == 0
+        || h.unsigned_abs() > CLIP_IMG_MAX_DIM
+        || clr_used != 0
+        || bytes.get(12..14) != Some(&[1, 0])
+    {
+        return Err(bytes);
+    }
+    let bpp = match bytes.get(14..16) {
+        Some([24, 0]) => 3usize,
+        Some([32, 0]) => 4usize,
+        _ => return Err(bytes),
+    };
+    let Some(comp) = get_u32(&bytes, 16) else { return Err(bytes) };
+    let (offset, has_explicit_alpha) = match comp {
+        0 => (hdr as usize, false),
+        3 if bpp == 4 => {
+            let masks = (get_u32(&bytes, 40), get_u32(&bytes, 44), get_u32(&bytes, 48));
+            if masks != (Some(0x00ff_0000), Some(0x0000_ff00), Some(0x0000_00ff)) {
+                return Err(bytes);
+            }
+            let alpha_mask = if hdr >= 56 { get_u32(&bytes, 52) } else { None };
+            if matches!(alpha_mask, Some(a) if a != 0 && a != 0xff00_0000) {
+                return Err(bytes);
+            }
+            ((hdr as usize).max(52), alpha_mask == Some(0xff00_0000))
+        }
+        6 if bpp == 4 => {
+            let masks = (get_u32(&bytes, 40), get_u32(&bytes, 44), get_u32(&bytes, 48), get_u32(&bytes, 52));
+            if masks != (Some(0x00ff_0000), Some(0x0000_ff00), Some(0x0000_00ff), Some(0xff00_0000)) {
+                return Err(bytes);
+            }
+            ((hdr as usize).max(56), true)
+        }
+        _ => return Err(bytes),
+    };
+    let (width, height) = (w as usize, h.unsigned_abs() as usize);
+    let Some(pixels) = (width as u64).checked_mul(height as u64) else { return Err(bytes) };
+    if pixels > CLIP_IMG_MAX_PIXELS { return Err(bytes); }
+    let Some(stride) = width.checked_mul(bpp).and_then(|v| v.checked_add(3)).map(|v| v & !3) else { return Err(bytes) };
+    let Some(n) = width.checked_mul(height).and_then(|v| v.checked_mul(4)) else { return Err(bytes) };
+    let Some(end) = stride.checked_mul(height).and_then(|v| offset.checked_add(v)) else { return Err(bytes) };
+    if end > bytes.len() { return Err(bytes); }
+    if n > bytes.len() && bytes.try_reserve_exact(n - bytes.len()).is_err() {
+        return Err(bytes);
+    }
+    bytes.copy_within(offset..end, 0);
+    bytes.resize(n, 0);
+    let opaque = if bpp == 4 {
+        if has_explicit_alpha {
+            // 显式声明 Alpha 掩码时原样保留透明通道（含全透明像素）
+            bytes.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+        } else {
+            // BI_RGB / 3 掩码 BI_BITFIELDS 的高字节为保留填充位，统一规整为不透明
+            for p in bytes.as_chunks_mut::<4>().0 { p[3] = 255; }
+            true
+        }
+    } else {
+        // 24 位 BGR 每行字节数 <= BGRA 行宽，倒序原地展开不会覆盖未读源像素
+        for y in (0..height).rev() {
+            for x in (0..width).rev() {
+                let src = y * stride + x * 3;
+                let dst = (y * width + x) * 4;
+                let pixel = [bytes[src], bytes[src + 1], bytes[src + 2], 255];
+                bytes[dst..dst + 4].copy_from_slice(&pixel);
+            }
+        }
+        true
+    };
+    if h > 0 {
+        let row = width * 4;
+        for y in 0..height / 2 {
+            let (top, bottom) = bytes.split_at_mut((height - 1 - y) * row);
+            top[y * row..][..row].swap_with_slice(&mut bottom[..row]);
+        }
+    }
+    Ok((w as u32, h.unsigned_abs(), bytes, opaque))
+}
+
+/// 直接从 32bppBGRA 顶向下缓冲采样生成缩略图（预乘 32bppPBGRA），避免 PNG 编码后再次解码
+fn thumb_from_bgra(w: u32, h: u32, bgra: &[u8], opaque: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let (tw, th) = fit_dims(w, h, CLIP_THUMB_EDGE, CLIP_THUMB_EDGE);
+    let len = (tw as usize).checked_mul(th as usize)?.checked_mul(4)?;
+    let mut px = Vec::new();
+    px.try_reserve_exact(len).ok()?;
+    let (sw, sh) = (w as usize, h as usize);
+    for ty in 0..th as usize {
+        let sy = (ty * sh / th as usize).min(sh - 1);
+        for tx in 0..tw as usize {
+            let sx = (tx * sw / tw as usize).min(sw - 1);
+            let i = (sy * sw + sx) * 4;
+            let [b, g, r, a] = [bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]];
+            if opaque || a == 255 {
+                px.extend_from_slice(&[b, g, r, a]);
+            } else {
+                let pm = |c: u8| ((c as u16 * a as u16 + 127) / 255) as u8;
+                px.extend_from_slice(&[pm(b), pm(g), pm(r), a]);
+            }
+        }
+    }
+    Some((tw, th, px))
+}
+
+unsafe fn wic_scale_frame_pbgra(
+    f: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
+    w: u32,
+    h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    let (tw, th) = fit_dims(w, h, max_w, max_h);
+    let conv = f.CreateFormatConverter().ok()?;
+    if (tw, th) != (w, h) {
+        let scaler = f.CreateBitmapScaler().ok()?;
+        scaler.Initialize(frame, tw, th, WICBitmapInterpolationModeFant).ok()?;
+        conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+    } else {
+        conv.Initialize(frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+    }
+    let target_bytes = (tw as usize).checked_mul(th as usize)?.checked_mul(4)?;
+    let mut px = Vec::new();
+    px.try_reserve_exact(target_bytes).ok()?;
+    px.resize(target_bytes, 0);
+    conv.CopyPixels(std::ptr::null(), tw * 4, &mut px).ok()?;
+    Some((tw, th, px))
+}
+
+/// 零拷贝 PNG 捕获：使用 IWICStream::InitializeFromMemory 直接借用原始 Vec 流式生成缩略图，最后零拷贝移入 Arc<Vec<u8>>
+fn decode_png_owned(mut bytes: Vec<u8>) -> Option<ClipImg> {
+    use windows::Win32::Graphics::Imaging::*;
+    let len = png_length(&bytes)?;
+    if len > OFFER_PNG_LIMIT { return None; }
+    bytes.truncate(len);
+    let (w, h, tw, th, thumb_px) = unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = f.CreateStream().ok()?;
+        stream.InitializeFromMemory(&bytes).ok()?;
+        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        if dec.GetContainerFormat().ok() != Some(GUID_ContainerFormatPng) {
+            return None;
+        }
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
+        let pixels = (w as u64).checked_mul(h as u64)?;
+        if pixels > CLIP_IMG_MAX_PIXELS { return None; }
+        let (tw, th, thumb_px) = wic_scale_frame_pbgra(&f, &frame, w, h, CLIP_THUMB_EDGE, CLIP_THUMB_EDGE)?;
+        (w, h, tw, th, thumb_px)
+    };
+    let hash = fnv1a64(w, h, &thumb_px);
+    Some(ClipImg {
+        hash,
+        w,
+        h,
+        png: std::sync::Arc::new(bytes),
+        thumb_w: tw,
+        thumb_h: th,
+        thumb_px: std::sync::Arc::new(thumb_px),
+    })
+}
+
+/// 零拷贝 DIB 捕获：常见 24/32bpp 走原地转换、直接采样缩略图并单次编码 PNG；冷门格式走 WIC BMP 回退
+fn decode_dib_owned(bytes: Vec<u8>, png_limit: usize) -> Option<ClipImg> {
+    let (w, h, bgra, opaque) = match decode_dib_inplace(bytes) {
+        Ok(decoded) => decoded,
+        Err(orig) => {
+            use windows::Win32::Graphics::Imaging::*;
+            let (bmp, fix_alpha) = dib_to_bmp(&orig)?;
+            drop(orig);
+            unsafe {
+                let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+                let stream = f.CreateStream().ok()?;
+                stream.InitializeFromMemory(&bmp).ok()?;
+                let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+                let frame = dec.GetFrame(0).ok()?;
+                let (mut w, mut h) = (0u32, 0u32);
+                frame.GetSize(&mut w, &mut h).ok()?;
+                if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
+                let pixels = (w as u64).checked_mul(h as u64)?;
+                if pixels > CLIP_IMG_MAX_PIXELS { return None; }
+                let target_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+                let conv = f.CreateFormatConverter().ok()?;
+                conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+                let mut bgra = Vec::new();
+                bgra.try_reserve_exact(target_bytes).ok()?;
+                bgra.resize(target_bytes, 0);
+                conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
+                let opaque = if fix_alpha && bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+                    for p in bgra.as_chunks_mut::<4>().0 { p[3] = 255; }
+                    true
+                } else {
+                    bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+                };
+                (w, h, bgra, opaque)
+            }
+        }
+    };
+    let (tw, th, thumb_px) = thumb_from_bgra(w, h, &bgra, opaque)?;
+    let png_bytes = encode_png_limited(w, h, &bgra, png_limit)?;
+    drop(bgra);
+    let hash = fnv1a64(w, h, &thumb_px);
+    Some(ClipImg {
+        hash,
+        w,
+        h,
+        png: std::sync::Arc::new(png_bytes),
+        thumb_w: tw,
+        thumb_h: th,
+        thumb_px: std::sync::Arc::new(thumb_px),
+    })
+}
+
+/// 将内存 PNG 等比缩放解码为预乘 32bppPBGRA，供悬停大图预览与测试使用
+pub fn decode_png_fit(png: &[u8], max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    if png.is_empty() || max_w == 0 || max_h == 0 { return None; }
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = f.CreateStream().ok()?;
+        stream.InitializeFromMemory(png).ok()?;
+        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
+        if (w as u64).checked_mul(h as u64)? > CLIP_IMG_MAX_PIXELS { return None; }
+        wic_scale_frame_pbgra(&f, &frame, w, h, max_w, max_h)
+    }
+}
+
+/// 将内存 PNG 按 1:1 原始分辨率解码并打包为 32 位 CF_DIB（用于剪贴板回写）
+pub(crate) fn decode_png_to_dib(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    let clean_len = png_length(png)?;
+    let png = &png[..clean_len];
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = f.CreateStream().ok()?;
+        stream.InitializeFromMemory(png).ok()?;
+        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > CLIP_IMG_MAX_DIM || h > CLIP_IMG_MAX_DIM { return None; }
+        let pixels = (w as u64).checked_mul(h as u64)?;
+        if pixels > CLIP_IMG_MAX_PIXELS { return None; }
+        let raw_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let conv = f.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut bgra = Vec::new();
+        bgra.try_reserve_exact(raw_bytes).ok()?;
+        bgra.resize(raw_bytes, 0);
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra).ok()?;
+        let dib = bgra_to_dib(w, h, &bgra)?;
+        Some((w, h, dib))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn decode_raw_dib_for_profile(dib: Vec<u8>) -> Option<ClipImg> {
+    decode_dib_owned(dib, OFFER_PNG_LIMIT)
+}
+
+#[cfg(test)]
+pub(crate) fn decode_raw_png_for_profile(png: Vec<u8>) -> Option<ClipImg> {
+    decode_png_owned(png)
+}
+
+enum WriteImgResult {
+    Written(u32),
+    Superseded,
+    Failed { post_seq: u32 },
+}
+
+/// 在后台线程中将内存 PNG 1:1 解码为 32 位 CF_DIB 并双格式写回剪贴板；
+/// 写前及 OpenClipboard 加锁后紧接 EmptyClipboard 之前双重核对代次与 expected_seq，避免覆盖外部应用新复制的内容；
+/// 若 EmptyClipboard 之后双格式写失败，在持锁状态下记录 post_seq，避免被自身的序号递增误吞失败提示。
+fn write_image_clip_sync(png: &[u8], my_gen: u64, my_hist_gen: u64, my_img_gen: u64, expected_seq: u32) -> WriteImgResult {
+    use windows::Win32::System::{DataExchange::*, Memory::*};
+    let valid = || {
+        COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen
+            && current_clip_hist_gen() == my_hist_gen
+            && current_clip_img_gen() == my_img_gen
+    };
+    if !valid() || clip_seq() != expected_seq { return WriteImgResult::Superseded; }
+    let Some(clean_len) = png_length(png) else { return WriteImgResult::Failed { post_seq: expected_seq } };
+    let png = &png[..clean_len];
+    let dib = decode_png_to_dib(png).map(|(_, _, b)| b);
+    if !valid() || clip_seq() != expected_seq { return WriteImgResult::Superseded; }
+    unsafe {
+        let Some(owner) = crate::find_ctl() else {
+            return WriteImgResult::Failed { post_seq: expected_seq };
+        };
+        let alloc = |data: &[u8]| -> Option<HGLOBAL> {
+            let m = GlobalAlloc(GMEM_MOVEABLE, data.len()).ok()?;
+            let p = GlobalLock(m) as *mut u8;
+            if p.is_null() { let _ = GlobalFree(Some(m)); return None; }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            let _ = GlobalUnlock(m);
+            Some(m)
+        };
+        let Some(m_png) = alloc(png) else { return WriteImgResult::Failed { post_seq: expected_seq } };
+        let m_dib = dib.as_deref().and_then(alloc);
+        let mut n = 0;
+        while OpenClipboard(Some(owner)).is_err() {
+            n += 1;
+            if !valid() || clip_seq() != expected_seq {
+                let _ = GlobalFree(Some(m_png));
+                if let Some(m) = m_dib { let _ = GlobalFree(Some(m)); }
+                return WriteImgResult::Superseded;
+            }
+            if n > 5 {
+                let _ = GlobalFree(Some(m_png));
+                if let Some(m) = m_dib { let _ = GlobalFree(Some(m)); }
+                return WriteImgResult::Failed { post_seq: expected_seq };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        // 已持有剪贴板锁：此刻其他应用无法改写剪贴板，校验序号确保不覆盖外部新内容
+        if !valid() || GetClipboardSequenceNumber() != expected_seq {
+            let _ = GlobalFree(Some(m_png));
+            if let Some(m) = m_dib { let _ = GlobalFree(Some(m)); }
+            let _ = CloseClipboard();
+            return WriteImgResult::Superseded;
+        }
+        if EmptyClipboard().is_err() {
+            let _ = GlobalFree(Some(m_png));
+            if let Some(m) = m_dib { let _ = GlobalFree(Some(m)); }
+            let _ = CloseClipboard();
+            return WriteImgResult::Failed { post_seq: expected_seq };
+        }
+        let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+        let ok_png = png_fmt != 0 && SetClipboardData(png_fmt, Some(HANDLE(m_png.0))).is_ok();
+        if !ok_png { let _ = GlobalFree(Some(m_png)); }
+        let ok_dib = if let Some(m) = m_dib {
+            let ok = SetClipboardData(8, Some(HANDLE(m.0))).is_ok();
+            if !ok { let _ = GlobalFree(Some(m)); }
+            ok
+        } else { false };
+        let res = if ok_png || ok_dib {
+            let s = GetClipboardSequenceNumber();
+            LAST_SELF_CLIP_SEQ.store(s, std::sync::atomic::Ordering::SeqCst);
+            WriteImgResult::Written(s)
+        } else {
+            WriteImgResult::Failed { post_seq: GetClipboardSequenceNumber() }
+        };
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+pub fn take_failed_clip_img() -> Option<std::sync::Arc<Vec<u8>>> {
+    let failed = FAILED_CLIP_IMG.lock().unwrap().take()?;
+    (failed.copy_gen == COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst)
+        && failed.post_seq == clip_seq()).then_some(failed.png)
+}
+
+/// 异步在后台线程 1:1 解码图片、构造 DIB 并写回剪贴板，结果通过 NOTE_CLIP_COPIED / NOTE_CLIP_COPY_FAIL 回报界面线程
+pub fn copy_image_async(png: std::sync::Arc<Vec<u8>>, ctl: HWND, paste: Option<PasteTarget>) {
+    // 在解码前锁定粘贴代次。后续 Win+V 会话即使尚未写剪贴板，也能取消本次粘贴。
+    let paste_gen = PASTE_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let expected_seq = clip_seq();
+    let my_hist_gen = current_clip_hist_gen();
+    let my_img_gen = current_clip_img_gen();
+    let my_gen = COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let ui = ctl.0 as isize;
+    let _ = std::thread::Builder::new().name("clip-copy".into()).stack_size(256 * 1024).spawn(move || unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let written = write_image_clip_sync(&png, my_gen, my_hist_gen, my_img_gen, expected_seq);
+        if com.is_ok() { CoUninitialize(); }
+        let still_valid = || {
+            COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen
+                && current_clip_hist_gen() == my_hist_gen
+                && current_clip_img_gen() == my_img_gen
+        };
+        if !still_valid() { return; }
+        match written {
+            WriteImgResult::Written(seq) => {
+                if let Some(target) = paste {
+                    wait_and_paste(target, seq, paste_gen, ui, still_valid);
+                } else if ui != 0 && clip_seq() == seq {
+                    let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPIED), LPARAM(0));
+                }
+            }
+            WriteImgResult::Superseded => {}
+            WriteImgResult::Failed { post_seq } => {
+                if clip_seq() != post_seq { return; }
+                let stored = {
+                    let mut slot = FAILED_CLIP_IMG.lock().unwrap();
+                    if still_valid() && clip_seq() == post_seq {
+                        *slot = Some(FailedClipImg { copy_gen: my_gen, post_seq, png });
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if stored && ui != 0 {
+                    let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPY_FAIL), LPARAM(0));
+                }
+            }
+        }
+    });
+}
+
+pub fn cancel_preview_decode() {
+    let mut slot = READY_PREVIEW.lock().unwrap();
+    PREVIEW_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *slot = None;
+}
+
+pub fn take_ready_preview() -> Option<ReadyPreview> {
+    READY_PREVIEW.lock().unwrap().take()
+}
+
+/// 在后台线程执行悬停大图预览 PNG 解码与等比缩放，完成后通知界面线程上传位图
+#[allow(clippy::too_many_arguments)]
+pub fn request_preview_decode(
+    clip_id: u64,
+    img_id: u64,
+    ow: u32,
+    oh: u32,
+    png: std::sync::Arc<Vec<u8>>,
+    max_w: u32,
+    max_h: u32,
+    ctl: HWND,
+) {
+    let my_gen = PREVIEW_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let ui = ctl.0 as isize;
+    let _ = std::thread::Builder::new().name("clip-prev".into()).stack_size(256 * 1024).spawn(move || unsafe {
+        if PREVIEW_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen { return; }
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let decoded = decode_png_fit(&png, max_w, max_h);
+        if com.is_ok() { CoUninitialize(); }
+        if let Some((pw, ph, px)) = decoded {
+            let published = {
+                let mut slot = READY_PREVIEW.lock().unwrap();
+                if PREVIEW_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                    *slot = Some(ReadyPreview {
+                        clip_id,
+                        img_id,
+                        ow,
+                        oh,
+                        byte_len: png.len(),
+                        pw,
+                        ph,
+                        px,
+                    });
+                    true
+                } else {
+                    false
+                }
+            };
+            if published && ui != 0 {
+                let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_PREVIEW), LPARAM(0));
+            }
+        }
+    });
+}
+
 /// Clipboard must already be open on the calling thread.
 pub(crate) unsafe fn clip_barred() -> bool {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     let id = |s: PCWSTR| RegisterClipboardFormatW(s);
-    [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")].into_iter().any(|s| IsClipboardFormatAvailable(id(s)).is_ok())
-        || GetClipboardData(id(w!("CanIncludeInClipboardHistory"))).ok().is_some_and(|h| {
-            let g = HGLOBAL(h.0);
-            if GlobalSize(g) < 4 { return true; }
-            let p = GlobalLock(g) as *const u32;
-            if p.is_null() { return true; }
-            let no = *p == 0;
-            let _ = GlobalUnlock(g);
-            no
+    [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")]
+        .into_iter()
+        .any(|s| {
+            let f = id(s);
+            f != 0 && IsClipboardFormatAvailable(f).is_ok()
         })
+        || {
+            let f = id(w!("CanIncludeInClipboardHistory"));
+            f != 0 && GetClipboardData(f).ok().is_some_and(|h| {
+                let g = HGLOBAL(h.0);
+                if GlobalSize(g) < 4 { return true; }
+                let p = GlobalLock(g) as *const u32;
+                if p.is_null() { return true; }
+                let no = *p == 0;
+                let _ = GlobalUnlock(g);
+                no
+            })
+        }
 }
+
+enum ReadClipBytes {
+    Data(Vec<u8>),
+    TooLarge,
+    TransientErr,
+}
+
+unsafe fn read_clip_bytes_ex(fmt: u32, cap: usize) -> ReadClipBytes {
+    use windows::Win32::System::{DataExchange::*, Memory::*};
+    if fmt == 0 { return ReadClipBytes::TransientErr; }
+    let Ok(h) = GetClipboardData(fmt) else { return ReadClipBytes::TransientErr };
+    let g = HGLOBAL(h.0);
+    let sz = GlobalSize(g);
+    if sz == 0 { return ReadClipBytes::TransientErr; }
+    if sz > cap { return ReadClipBytes::TooLarge; }
+    let p = GlobalLock(g) as *const u8;
+    if p.is_null() { return ReadClipBytes::TransientErr; }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(sz).is_err() {
+        let _ = GlobalUnlock(g);
+        return ReadClipBytes::TransientErr;
+    }
+    out.extend_from_slice(std::slice::from_raw_parts(p, sz));
+    let _ = GlobalUnlock(g);
+    ReadClipBytes::Data(out)
+}
+
 /// 剪贴板历史用的全文。密码管理器等声明「不要记录」的内容返回 None
+#[cfg_attr(not(feature = "shot"), allow(dead_code))]
 pub fn clip_note() -> Option<String> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     unsafe {
+        if is_self_clip_seq(GetClipboardSequenceNumber()) { return None; }
         // 复制的程序可能还占着剪贴板
         let mut n = 0;
         while OpenClipboard(None).is_err() { n += 1; if n > 5 { return None; } std::thread::sleep(std::time::Duration::from_millis(8)); }
-        let barred = clip_barred();
+        let barred = is_self_clip_seq(GetClipboardSequenceNumber()) || clip_barred();
         let t = if barred { None } else { GetClipboardData(13).ok().and_then(|h| {
             let g = HGLOBAL(h.0);
             let p = GlobalLock(g) as *const u16;
@@ -1225,6 +2327,1130 @@ pub fn clip_note() -> Option<String> {
         let _ = CloseClipboard();
         t.filter(|s| !s.trim().is_empty())
     }
+}
+
+const CLIP_IMG_QUEUE_BYTES_CAP: usize = 48 << 20;
+const CLIP_IMG_DIB_WITH_PNG_CAP: usize = 24 << 20;
+const CLIP_IMG_DUAL_DIB_CAP: usize = 16 << 20;
+const CLIP_IMG_SINGLE_JOB_CAP: usize = CLIP_IMG_RAW_DIB_CAP + HISTORY_PNG_LIMIT;
+
+const DIB_FMT_V5: u8 = 1 << 0;
+const DIB_FMT_STD: u8 = 1 << 1;
+
+enum RawImgCand {
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+impl RawImgCand {
+    fn capacity(&self) -> usize {
+        match self { RawImgCand::Png(b) | RawImgCand::Dib(b) => b.capacity() }
+    }
+}
+
+struct RawPayload {
+    cands: Vec<RawImgCand>,
+    attempted_dib_fmts: u8,
+    has_omitted_dib: bool,
+    transient_read_err: bool,
+}
+
+enum RawSlot {
+    Raw(RawPayload),
+    InProgress,
+    Decoded(Option<ClipImg>),
+}
+
+struct RawClipImgData {
+    png_limit: usize,
+    byte_len: usize,
+    slot: std::sync::Mutex<RawSlot>,
+    cv: std::sync::Condvar,
+}
+
+impl RawClipImgData {
+    fn new(cands: Vec<RawImgCand>, attempted_dib_fmts: u8, has_omitted_dib: bool, transient_read_err: bool, byte_len: usize) -> Self {
+        Self {
+            byte_len,
+            png_limit: HISTORY_PNG_LIMIT,
+            slot: std::sync::Mutex::new(RawSlot::Raw(RawPayload {
+                cands,
+                attempted_dib_fmts,
+                has_omitted_dib,
+                transient_read_err,
+            })),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+}
+
+enum SeqImgState {
+    Reading(u64, usize),
+    // (epoch, raw, remaining waiters, keep_raw)
+    Handoff(u64, std::sync::Arc<RawClipImgData>, usize, bool),
+    Raw(std::sync::Arc<RawClipImgData>, std::time::Instant),
+    Decoding(u64, std::sync::Arc<RawClipImgData>),
+    Ready(Option<ClipImg>, std::time::Instant),
+}
+
+enum ReadRawOutcome {
+    Data(std::sync::Arc<RawClipImgData>),
+    Barred,
+    TransientMiss,
+}
+
+enum DecodeOutcome {
+    Decoded(ClipImg),
+    DefinitiveFail,
+    TransientFail,
+}
+
+enum AcquireRaw {
+    AlreadyDecoded(ClipImg),
+    Raw(std::sync::Arc<RawClipImgData>),
+    DefinitiveMiss,
+    CancelledOrTransient,
+}
+
+fn is_active_seq_state(st: &SeqImgState) -> bool {
+    matches!(st, SeqImgState::Reading(..) | SeqImgState::Handoff(..) | SeqImgState::Decoding(..))
+}
+
+type SeqImgCache = (std::sync::Mutex<Vec<(u32, SeqImgState)>>, std::sync::Condvar);
+static NEXT_SEQ_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SEQ_IMG_CACHE: std::sync::LazyLock<SeqImgCache> =
+    std::sync::LazyLock::new(|| (std::sync::Mutex::new(Vec::with_capacity(2)), std::sync::Condvar::new()));
+
+fn insert_seq_entry(entries: &mut Vec<(u32, SeqImgState)>, seq: u32, state: SeqImgState) {
+    if let Some(pos) = entries.iter().position(|(s, _)| *s == seq) {
+        entries[pos].1 = state;
+        return;
+    }
+    while entries.len() >= 2 {
+        if let Some(evict) = entries.iter().position(|(_, st)| !is_active_state(st)) {
+            entries.remove(evict);
+        } else {
+            break;
+        }
+    }
+    entries.push((seq, state));
+}
+
+#[inline]
+fn is_active_state(st: &SeqImgState) -> bool {
+    is_active_seq_state(st)
+}
+
+fn trim_seq_entries(entries: &mut Vec<(u32, SeqImgState)>) {
+    while entries.len() > 2 {
+        if let Some(evict) = entries.iter().position(|(_, st)| !is_active_seq_state(st)) {
+            entries.remove(evict);
+        } else {
+            break;
+        }
+    }
+}
+
+/// 清空按序号图片共享缓存（清空历史、关闭功能或空闲回收时释放引用）
+pub fn clear_shared_clip_image_cache() {
+    let (lock, cv) = &*SEQ_IMG_CACHE;
+    let mut guard = lock.lock().unwrap();
+    guard.clear();
+    cv.notify_all();
+}
+
+/// 淘汰超过指定存活期的图片共享缓存项，保留仍在读取、交接或解码中的条目
+pub fn evict_expired_shared_clip_image(max_age: std::time::Duration) {
+    let (lock, _) = &*SEQ_IMG_CACHE;
+    let mut guard = lock.lock().unwrap();
+    guard.retain(|(_, st)| match st {
+        SeqImgState::Reading(..) | SeqImgState::Handoff(..) | SeqImgState::Decoding(..) => true,
+        SeqImgState::Raw(_, at) | SeqImgState::Ready(_, at) => at.elapsed() < max_age,
+    });
+}
+
+fn mark_clip_seq_barred(seq: u32) {
+    if seq == 0 { return; }
+    let (lock, cv) = &*SEQ_IMG_CACHE;
+    let mut guard = lock.lock().unwrap();
+    if !guard.iter().any(|(s, st)| *s == seq && is_active_seq_state(st)) {
+        insert_seq_entry(&mut guard, seq, SeqImgState::Ready(None, std::time::Instant::now()));
+        cv.notify_all();
+    }
+}
+
+/// 原子占位并共享读取同一剪贴板序号的原始图片候选：
+/// 避免并发重复 OpenClipboard；瞬时读取失败仅释放占位不写入负缓存；失效调用方不残留缓存。
+fn acquire_raw_for_seq_with(
+    seq: u32,
+    still_valid: &impl Fn() -> bool,
+    reader: impl FnOnce() -> ReadRawOutcome,
+) -> AcquireRaw {
+    if seq == 0 || !still_valid() { return AcquireRaw::CancelledOrTransient; }
+    let (lock, cv) = &*SEQ_IMG_CACHE;
+    let my_epoch = NEXT_SEQ_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut guard = lock.lock().unwrap();
+        loop {
+            if !still_valid() { return AcquireRaw::CancelledOrTransient; }
+            match guard.iter().position(|(s, _)| *s == seq) {
+                Some(pos) => match &mut guard[pos].1 {
+                    SeqImgState::Reading(ep, waiters) => {
+                        let waited_epoch = *ep;
+                        *waiters += 1;
+                        guard = cv.wait(guard).unwrap();
+                        if let Some(p) = guard.iter().position(|(s, _)| *s == seq) {
+                            match &mut guard[p].1 {
+                                SeqImgState::Reading(e, w) if *e == waited_epoch => {
+                                    *w = w.saturating_sub(1);
+                                }
+                                SeqImgState::Handoff(e, r, rem, keep_raw) if *e == waited_epoch => {
+                                    let cloned = std::sync::Arc::clone(r);
+                                    let waiter_valid = still_valid();
+                                    if waiter_valid { *keep_raw = true; }
+                                    *rem = rem.saturating_sub(1);
+                                    let is_last = *rem == 0;
+                                    if is_last {
+                                        if *keep_raw {
+                                            guard[p].1 = SeqImgState::Raw(std::sync::Arc::clone(&cloned), std::time::Instant::now());
+                                        } else {
+                                            guard.remove(p);
+                                        }
+                                        trim_seq_entries(&mut guard);
+                                        cv.notify_all();
+                                    }
+                                    if waiter_valid {
+                                        return AcquireRaw::Raw(cloned);
+                                    } else {
+                                        return AcquireRaw::CancelledOrTransient;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    SeqImgState::Handoff(_, r, _, keep_raw) => {
+                        *keep_raw = true;
+                        return AcquireRaw::Raw(std::sync::Arc::clone(r));
+                    }
+                    SeqImgState::Raw(r, _) | SeqImgState::Decoding(_, r) => {
+                        return AcquireRaw::Raw(std::sync::Arc::clone(r));
+                    }
+                    SeqImgState::Ready(Some(img), _) => {
+                        return AcquireRaw::AlreadyDecoded(img.clone());
+                    }
+                    SeqImgState::Ready(None, _) => {
+                        return AcquireRaw::DefinitiveMiss;
+                    }
+                },
+                None => {
+                    insert_seq_entry(&mut guard, seq, SeqImgState::Reading(my_epoch, 0));
+                    break;
+                }
+            }
+        }
+    }
+    struct ReadingGuard {
+        seq: u32,
+        epoch: u64,
+        done: bool,
+    }
+    impl Drop for ReadingGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                let (lock, cv) = &*SEQ_IMG_CACHE;
+                let mut guard = lock.lock().unwrap();
+                guard.retain(|(s, st)| !(*s == self.seq && matches!(st, SeqImgState::Reading(e, _) if *e == self.epoch)));
+                cv.notify_all();
+            }
+        }
+    }
+    let mut guard_drop = ReadingGuard { seq, epoch: my_epoch, done: false };
+    if !still_valid() {
+        return AcquireRaw::CancelledOrTransient;
+    }
+    let outcome = reader();
+    let (lock, cv) = &*SEQ_IMG_CACHE;
+    let mut guard = lock.lock().unwrap();
+    let valid_now = still_valid();
+    let pos = guard.iter().position(|(s, st)| *s == seq && matches!(st, SeqImgState::Reading(e, _) if *e == my_epoch));
+    let ret = match outcome {
+        ReadRawOutcome::Data(raw) => {
+            if let Some(p) = pos {
+                let waiters = match guard[p].1 {
+                    SeqImgState::Reading(_, w) => w,
+                    _ => 0,
+                };
+                if waiters > 0 {
+                    // 只要有已注册等待方就经由 Handoff 移交，避免有效 leader 抢先进入 Decoding 并提前移除条目
+                    guard[p].1 = SeqImgState::Handoff(my_epoch, std::sync::Arc::clone(&raw), waiters, valid_now);
+                } else if valid_now {
+                    guard[p].1 = SeqImgState::Raw(std::sync::Arc::clone(&raw), std::time::Instant::now());
+                } else {
+                    guard.remove(p);
+                }
+            }
+            if valid_now { AcquireRaw::Raw(raw) } else { AcquireRaw::CancelledOrTransient }
+        }
+        ReadRawOutcome::Barred => {
+            if let Some(p) = pos {
+                if valid_now {
+                    guard[p].1 = SeqImgState::Ready(None, std::time::Instant::now());
+                } else {
+                    guard.remove(p);
+                }
+            }
+            AcquireRaw::DefinitiveMiss
+        }
+        ReadRawOutcome::TransientMiss => {
+            if let Some(p) = pos {
+                guard.remove(p);
+            }
+            AcquireRaw::CancelledOrTransient
+        }
+    };
+    trim_seq_entries(&mut guard);
+    guard_drop.done = true;
+    cv.notify_all();
+    ret
+}
+
+/// 按剪贴板序号共享读取与解码：
+/// 每个调用方拿到独立的 Arc<RawClipImgData>；发起解码的调用方失效时仅撤销自己的缓存占位，
+/// 其余仍有效的等待方（如剪贴板历史）可凭自己的 Arc 独立完成解码，不因序号变化或截图提示失效而丢图。
+fn shared_decode_for_seq_with(
+    seq: u32,
+    preloaded: Option<std::sync::Arc<RawClipImgData>>,
+    still_valid: impl Fn() -> bool,
+    reader: impl FnOnce() -> ReadRawOutcome,
+    mut decoder: impl FnMut(&RawClipImgData) -> DecodeOutcome,
+) -> Option<ClipImg> {
+    if seq == 0 || !still_valid() { return None; }
+    let raw = match preloaded {
+        Some(r) => r,
+        None => match acquire_raw_for_seq_with(seq, &still_valid, reader) {
+            AcquireRaw::AlreadyDecoded(img) => return Some(img),
+            AcquireRaw::Raw(r) => r,
+            AcquireRaw::DefinitiveMiss | AcquireRaw::CancelledOrTransient => return None,
+        },
+    };
+    let (lock, cv) = &*SEQ_IMG_CACHE;
+    loop {
+        if !still_valid() { return None; }
+        let my_epoch = NEXT_SEQ_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let became_leader = {
+            let mut guard = lock.lock().unwrap();
+            loop {
+                if !still_valid() { return None; }
+                match guard.iter().position(|(s, _)| *s == seq) {
+                    Some(pos) => match &guard[pos].1 {
+                        SeqImgState::Reading(..) | SeqImgState::Handoff(..) | SeqImgState::Decoding(..) => {
+                            guard = cv.wait(guard).unwrap();
+                        }
+                        SeqImgState::Ready(img, _) => {
+                            return img.clone();
+                        }
+                        SeqImgState::Raw(_, _) => {
+                            guard[pos].1 = SeqImgState::Decoding(my_epoch, std::sync::Arc::clone(&raw));
+                            break true;
+                        }
+                    },
+                    None => {
+                        insert_seq_entry(&mut guard, seq, SeqImgState::Decoding(my_epoch, std::sync::Arc::clone(&raw)));
+                        break true;
+                    }
+                }
+            }
+        };
+        if !became_leader { continue; }
+        struct DecodingGuard {
+            seq: u32,
+            epoch: u64,
+            done: bool,
+        }
+        impl Drop for DecodingGuard {
+            fn drop(&mut self) {
+                if !self.done {
+                    let (lock, cv) = &*SEQ_IMG_CACHE;
+                    let mut guard = lock.lock().unwrap();
+                    guard.retain(|(s, st)| !(*s == self.seq && matches!(st, SeqImgState::Decoding(e, _) if *e == self.epoch)));
+                    cv.notify_all();
+                }
+            }
+        }
+        let mut guard_drop = DecodingGuard { seq, epoch: my_epoch, done: false };
+        if !still_valid() {
+            return None;
+        }
+        let outcome = decoder(&raw);
+        let (valid_now, out) = {
+            let mut guard = lock.lock().unwrap();
+            let valid = still_valid();
+            let pos = guard.iter().position(|(s, st)| *s == seq && matches!(st, SeqImgState::Decoding(e, _) if *e == my_epoch));
+            let res = match outcome {
+                DecodeOutcome::Decoded(img) if valid => {
+                    if let Some(p) = pos {
+                        guard[p].1 = SeqImgState::Ready(Some(img.clone()), std::time::Instant::now());
+                    }
+                    Some(img)
+                }
+                DecodeOutcome::DefinitiveFail if valid => {
+                    if let Some(p) = pos {
+                        guard[p].1 = SeqImgState::Ready(None, std::time::Instant::now());
+                    }
+                    None
+                }
+                DecodeOutcome::Decoded(_) | DecodeOutcome::DefinitiveFail | DecodeOutcome::TransientFail => {
+                    if let Some(p) = pos {
+                        guard.remove(p);
+                    }
+                    None
+                }
+            };
+            trim_seq_entries(&mut guard);
+            guard_drop.done = true;
+            cv.notify_all();
+            (valid, res)
+        };
+        if valid_now { return out; }
+        return None;
+    }
+}
+
+struct DibReadResult {
+    cands: Vec<RawImgCand>,
+    attempted_fmts: u8,
+    omitted_fmts: u8,
+    transient_err: bool,
+}
+
+unsafe fn read_dib_candidates_unlocked(dibv5_fmt: u32, dib_fmt: u32, max_bytes: usize, skip_fmts: u8) -> DibReadResult {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    let has_v5 = (skip_fmts & DIB_FMT_V5) == 0 && IsClipboardFormatAvailable(dibv5_fmt).is_ok();
+    let has_dib = (skip_fmts & DIB_FMT_STD) == 0
+        && (IsClipboardFormatAvailable(dib_fmt).is_ok() || IsClipboardFormatAvailable(2).is_ok());
+    let mut out = DibReadResult {
+        cands: Vec::with_capacity(2),
+        attempted_fmts: skip_fmts,
+        omitted_fmts: 0,
+        transient_err: false,
+    };
+    if max_bytes < 40 {
+        if has_v5 { out.omitted_fmts |= DIB_FMT_V5; }
+        if has_dib { out.omitted_fmts |= DIB_FMT_STD; }
+        return out;
+    }
+    let mut used = 0usize;
+    if has_v5 {
+        match read_clip_bytes_ex(dibv5_fmt, max_bytes) {
+            ReadClipBytes::Data(mut b) => {
+                out.attempted_fmts |= DIB_FMT_V5;
+                if parse_dib_header(&b).is_some() {
+                    b.shrink_to_fit();
+                    used = b.capacity();
+                    out.cands.push(RawImgCand::Dib(b));
+                }
+            }
+            ReadClipBytes::TooLarge => {
+                if max_bytes >= CLIP_IMG_RAW_DIB_CAP {
+                    out.attempted_fmts |= DIB_FMT_V5;
+                } else {
+                    out.omitted_fmts |= DIB_FMT_V5;
+                }
+            }
+            ReadClipBytes::TransientErr => {
+                out.omitted_fmts |= DIB_FMT_V5;
+                out.transient_err = true;
+            }
+        }
+    }
+    if has_dib {
+        let cap = if out.cands.is_empty() {
+            max_bytes
+        } else {
+            CLIP_IMG_DUAL_DIB_CAP.min(max_bytes).saturating_sub(used)
+        };
+        if cap < 40 {
+            out.omitted_fmts |= DIB_FMT_STD;
+        } else {
+            match read_clip_bytes_ex(dib_fmt, cap) {
+                ReadClipBytes::Data(mut b) => {
+                    out.attempted_fmts |= DIB_FMT_STD;
+                    if parse_dib_header(&b).is_some() {
+                        b.shrink_to_fit();
+                        out.cands.push(RawImgCand::Dib(b));
+                    }
+                }
+                ReadClipBytes::TooLarge => {
+                    if cap >= CLIP_IMG_RAW_DIB_CAP {
+                        out.attempted_fmts |= DIB_FMT_STD;
+                    } else {
+                        out.omitted_fmts |= DIB_FMT_STD;
+                    }
+                }
+                ReadClipBytes::TransientErr => {
+                    out.omitted_fmts |= DIB_FMT_STD;
+                    out.transient_err = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn open_clipboard_for_seq(seq: u32, still_valid: &(impl Fn() -> bool + ?Sized)) -> bool {
+    use windows::Win32::System::DataExchange::OpenClipboard;
+    let mut n = 0;
+    while n < 12 {
+        if !still_valid() || clip_seq() != seq { return false; }
+        if unsafe { OpenClipboard(None) }.is_ok() { return true; }
+        n += 1;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
+fn read_raw_clip_image_seq(seq: u32, png_limit: usize, still_valid: &(impl Fn() -> bool + ?Sized)) -> ReadRawOutcome {
+    use windows::Win32::System::DataExchange::*;
+    if seq == 0 || !still_valid() || is_self_clip_seq(seq) || clip_seq() != seq {
+        return ReadRawOutcome::TransientMiss;
+    }
+    if !open_clipboard_for_seq(seq, still_valid) {
+        return ReadRawOutcome::TransientMiss;
+    }
+    unsafe {
+        let cur_seq = GetClipboardSequenceNumber();
+        let res = if !still_valid() || cur_seq != seq || is_self_clip_seq(cur_seq) {
+            ReadRawOutcome::TransientMiss
+        } else if clip_barred() {
+            ReadRawOutcome::Barred
+        } else {
+            let [png_fmt, mime_fmt, dibv5_fmt, dib_fmt] = clip_image_formats();
+            let mut cands = Vec::with_capacity(4);
+            let mut transient_png_err = false;
+            let png_fmts = [png_fmt, if mime_fmt == png_fmt { 0 } else { mime_fmt }];
+            for fmt in png_fmts {
+                if fmt == 0 { continue; }
+                if IsClipboardFormatAvailable(fmt).is_ok() {
+                    // PNG 与 image/png 常为同一份原图，限制候选总量，避免双份大图驻留。
+                    let used: usize = cands.iter().map(RawImgCand::capacity).sum();
+                    match read_clip_bytes_ex(fmt, png_limit.saturating_sub(used)) {
+                        ReadClipBytes::Data(mut b) => {
+                            if let Some(len) = png_length(&b) {
+                                b.truncate(len);
+                                b.shrink_to_fit();
+                                if !cands.iter().any(|c| matches!(c, RawImgCand::Png(prev) if prev == &b)) {
+                                    cands.push(RawImgCand::Png(b));
+                                }
+                            }
+                        }
+                        ReadClipBytes::TransientErr => transient_png_err = true,
+                        ReadClipBytes::TooLarge => {}
+                    }
+                }
+            }
+            let png_cap: usize = cands.iter().map(RawImgCand::capacity).sum();
+            let has_dib = IsClipboardFormatAvailable(dibv5_fmt).is_ok()
+                || IsClipboardFormatAvailable(dib_fmt).is_ok()
+                || IsClipboardFormatAvailable(2).is_ok();
+            let has_plausible_png = cands.iter().any(|c| matches!(c, RawImgCand::Png(b) if png_looks_decodable(b)));
+            let dib_res = if !has_dib {
+                DibReadResult { cands: Vec::new(), attempted_fmts: 0, omitted_fmts: 0, transient_err: false }
+            } else if !has_plausible_png {
+                read_dib_candidates_unlocked(dibv5_fmt, dib_fmt, CLIP_IMG_RAW_DIB_CAP, 0)
+            } else {
+                let rem = CLIP_IMG_DIB_WITH_PNG_CAP.saturating_sub(png_cap);
+                read_dib_candidates_unlocked(dibv5_fmt, dib_fmt, rem, 0)
+            };
+            cands.extend(dib_res.cands);
+            if cands.is_empty() {
+                ReadRawOutcome::TransientMiss
+            } else {
+                let byte_len = cands.iter().map(RawImgCand::capacity).sum();
+                let mut raw = RawClipImgData::new(
+                    cands,
+                    dib_res.attempted_fmts,
+                    dib_res.omitted_fmts != 0,
+                    dib_res.transient_err || transient_png_err,
+                    byte_len,
+                );
+                raw.png_limit = png_limit;
+                ReadRawOutcome::Data(std::sync::Arc::new(raw))
+            }
+        };
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+fn read_dib_fallback_seq(seq: u32, skip_fmts: u8, still_valid: &impl Fn() -> bool) -> (ReadRawOutcome, u8) {
+    use windows::Win32::System::DataExchange::*;
+    if seq == 0 || !still_valid() || is_self_clip_seq(seq) || clip_seq() != seq {
+        return (ReadRawOutcome::TransientMiss, skip_fmts);
+    }
+    if !open_clipboard_for_seq(seq, still_valid) {
+        return (ReadRawOutcome::TransientMiss, skip_fmts);
+    }
+    unsafe {
+        let cur_seq = GetClipboardSequenceNumber();
+        let out = if !still_valid() || cur_seq != seq || is_self_clip_seq(cur_seq) {
+            (ReadRawOutcome::TransientMiss, skip_fmts)
+        } else if clip_barred() {
+            (ReadRawOutcome::Barred, skip_fmts)
+        } else {
+            let [_, _, dibv5_fmt, dib_fmt] = clip_image_formats();
+            let res = read_dib_candidates_unlocked(dibv5_fmt, dib_fmt, CLIP_IMG_RAW_DIB_CAP, skip_fmts);
+            if res.cands.is_empty() {
+                if res.transient_err || res.omitted_fmts != 0 {
+                    (ReadRawOutcome::TransientMiss, res.attempted_fmts)
+                } else {
+                    (ReadRawOutcome::Barred, res.attempted_fmts)
+                }
+            } else {
+                let byte_len = res.cands.iter().map(RawImgCand::capacity).sum();
+                (
+                    ReadRawOutcome::Data(std::sync::Arc::new(RawClipImgData::new(
+                        res.cands,
+                        res.attempted_fmts,
+                        res.omitted_fmts != 0,
+                        res.transient_err,
+                        byte_len,
+                    ))),
+                    res.attempted_fmts,
+                )
+            }
+        };
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn decode_candidates_in_order_owned(png_limit: usize, cands: Vec<RawImgCand>) -> Option<ClipImg> {
+    cands.into_iter().find_map(|c| match c {
+        RawImgCand::Png(b) => decode_png_owned(b),
+        RawImgCand::Dib(b) => decode_dib_owned(b, png_limit),
+    })
+}
+
+fn decode_raw_clip_img_with_fallback(seq: u32, raw: &RawClipImgData, still_valid: &impl Fn() -> bool) -> DecodeOutcome {
+    decode_raw_clip_img_with_reader(seq, raw, still_valid, |s, v| read_raw_clip_image_seq(s, raw.png_limit, v))
+}
+
+fn decode_raw_clip_img_with_reader(
+    seq: u32,
+    raw: &RawClipImgData,
+    still_valid: &impl Fn() -> bool,
+    mut reread: impl FnMut(u32, &dyn Fn() -> bool) -> ReadRawOutcome,
+) -> DecodeOutcome {
+    if !still_valid() { return DecodeOutcome::TransientFail; }
+    let payload = {
+        let mut slot = raw.slot.lock().unwrap();
+        loop {
+            match std::mem::replace(&mut *slot, RawSlot::InProgress) {
+                RawSlot::Raw(p) => break p,
+                RawSlot::InProgress => {
+                    *slot = RawSlot::InProgress;
+                    if !still_valid() { return DecodeOutcome::TransientFail; }
+                    slot = raw.cv.wait(slot).unwrap();
+                }
+                RawSlot::Decoded(Some(img)) => {
+                    *slot = RawSlot::Decoded(Some(img.clone()));
+                    return DecodeOutcome::Decoded(img);
+                }
+                RawSlot::Decoded(None) => {
+                    *slot = RawSlot::Decoded(None);
+                    return DecodeOutcome::DefinitiveFail;
+                }
+            }
+        }
+    };
+    struct RawSlotGuard<'a> {
+        raw: &'a RawClipImgData,
+        done: bool,
+    }
+    impl Drop for RawSlotGuard<'_> {
+        fn drop(&mut self) {
+            if !self.done {
+                let mut slot = self.raw.slot.lock().unwrap();
+                if matches!(*slot, RawSlot::InProgress) {
+                    *slot = RawSlot::Raw(RawPayload {
+                        cands: Vec::new(),
+                        attempted_dib_fmts: DIB_FMT_V5 | DIB_FMT_STD,
+                        has_omitted_dib: false,
+                        transient_read_err: true,
+                    });
+                }
+                self.raw.cv.notify_all();
+            }
+        }
+    }
+    let mut guard = RawSlotGuard { raw, done: false };
+    let out = unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let exhausted_transient = payload.cands.is_empty() && !payload.has_omitted_dib && payload.transient_read_err;
+        let res = if exhausted_transient {
+            // 并发消费方拿到已被前任因瞬时错误耗尽的共享 Arc：若剪贴板序号仍未变，执行一次有界全新读取恢复
+            if !still_valid() || clip_seq() != seq {
+                DecodeOutcome::TransientFail
+            } else {
+                match reread(seq, still_valid) {
+                    ReadRawOutcome::TransientMiss => DecodeOutcome::TransientFail,
+                    ReadRawOutcome::Barred => DecodeOutcome::DefinitiveFail,
+                    ReadRawOutcome::Data(fresh) => {
+                        let fp = match std::mem::replace(&mut *fresh.slot.lock().unwrap(), RawSlot::Decoded(None)) {
+                            RawSlot::Raw(p) => p,
+                            _ => RawPayload { cands: Vec::new(), attempted_dib_fmts: 0, has_omitted_dib: false, transient_read_err: true },
+                        };
+                        if let Some(img) = decode_candidates_in_order_owned(raw.png_limit, fp.cands) {
+                            DecodeOutcome::Decoded(img)
+                        } else if fp.transient_read_err || fp.has_omitted_dib {
+                            DecodeOutcome::TransientFail
+                        } else {
+                            DecodeOutcome::DefinitiveFail
+                        }
+                    }
+                }
+            }
+        } else if let Some(img) = decode_candidates_in_order_owned(raw.png_limit, payload.cands) {
+            DecodeOutcome::Decoded(img)
+        } else if payload.has_omitted_dib {
+            let mut tried = payload.attempted_dib_fmts;
+            let mut final_out = DecodeOutcome::DefinitiveFail;
+            for _ in 0..2 {
+                if !still_valid() {
+                    final_out = DecodeOutcome::TransientFail;
+                    break;
+                }
+                if clip_seq() != seq {
+                    final_out = if payload.transient_read_err { DecodeOutcome::TransientFail } else { DecodeOutcome::DefinitiveFail };
+                    break;
+                }
+                let (fb, next_tried) = read_dib_fallback_seq(seq, tried, still_valid);
+                tried = next_tried;
+                match fb {
+                    ReadRawOutcome::TransientMiss => {
+                        final_out = DecodeOutcome::TransientFail;
+                        break;
+                    }
+                    ReadRawOutcome::Barred => {
+                        final_out = if payload.transient_read_err { DecodeOutcome::TransientFail } else { DecodeOutcome::DefinitiveFail };
+                        break;
+                    }
+                    ReadRawOutcome::Data(dib_raw) => {
+                        let cands = match std::mem::replace(&mut *dib_raw.slot.lock().unwrap(), RawSlot::Decoded(None)) {
+                            RawSlot::Raw(p) => p,
+                            _ => continue,
+                        };
+                        if let Some(img) = decode_candidates_in_order_owned(raw.png_limit, cands.cands) {
+                            final_out = DecodeOutcome::Decoded(img);
+                            break;
+                        }
+                        if !cands.has_omitted_dib {
+                            final_out = if cands.transient_read_err || payload.transient_read_err {
+                                DecodeOutcome::TransientFail
+                            } else {
+                                DecodeOutcome::DefinitiveFail
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
+            final_out
+        } else if payload.transient_read_err {
+            DecodeOutcome::TransientFail
+        } else {
+            DecodeOutcome::DefinitiveFail
+        };
+        if com.is_ok() { CoUninitialize(); }
+        res
+    };
+    {
+        let mut slot = raw.slot.lock().unwrap();
+        *slot = match &out {
+            DecodeOutcome::Decoded(img) => RawSlot::Decoded(Some(img.clone())),
+            DecodeOutcome::DefinitiveFail => RawSlot::Decoded(None),
+            DecodeOutcome::TransientFail => RawSlot::Raw(RawPayload {
+                cands: Vec::new(),
+                attempted_dib_fmts: payload.attempted_dib_fmts,
+                has_omitted_dib: payload.has_omitted_dib,
+                transient_read_err: true,
+            }),
+        };
+        guard.done = true;
+        raw.cv.notify_all();
+    }
+    out
+}
+
+/// 按剪贴板序号共享读取并解码剪贴板图片（供 5 秒截图预览使用），每次唤醒与写入前后均校验调用方有效性
+pub fn shared_clip_image_for_seq_if(seq: u32, still_valid: impl Fn() -> bool) -> Option<ClipImg> {
+    if seq == 0 || is_self_clip_seq(seq) || !still_valid() { return None; }
+    shared_decode_for_seq_with(
+        seq,
+        None,
+        &still_valid,
+        || read_raw_clip_image_seq(seq, OFFER_PNG_LIMIT, &still_valid),
+        |raw| decode_raw_clip_img_with_fallback(seq, raw, &still_valid),
+    )
+}
+
+/// 历史后台解码任务专用入口：优先解码入队时已抓取的原始字节，同时校验历史代次与图片开关代次
+fn shared_clip_image_for_hist_job(
+    seq: u32,
+    preloaded: Option<std::sync::Arc<RawClipImgData>>,
+    hist_gen: u64,
+    img_gen: u64,
+) -> Option<ClipImg> {
+    if seq == 0 || is_self_clip_seq(seq) { return None; }
+    let valid = || current_clip_hist_gen() == hist_gen && current_clip_img_gen() == img_gen;
+    shared_decode_for_seq_with(
+        seq,
+        preloaded,
+        valid,
+        || read_raw_clip_image_seq(seq, HISTORY_PNG_LIMIT, &valid),
+        |raw| decode_raw_clip_img_with_fallback(seq, raw, &valid),
+    ).filter(ClipImg::fits_history)
+}
+
+struct ClipReadReq {
+    seq: u32,
+    order: u64,
+    hist_gen: u64,
+    img_gen: u64,
+    want_hist: bool,
+    want_img: bool,
+    want_link: bool,
+    png_limit: usize,
+    ui: isize,
+}
+
+struct ImgDecodeJob {
+    seq: u32,
+    order: u64,
+    hist_gen: u64,
+    img_gen: u64,
+    ui: isize,
+    raw: Option<std::sync::Arc<RawClipImgData>>,
+}
+
+impl ImgDecodeJob {
+    fn byte_len(&self) -> usize {
+        self.raw.as_ref().map_or(0, |r| r.byte_len)
+    }
+}
+
+type ImgDecodeQueuePair = std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<ImgDecodeJob>>, std::sync::Condvar)>;
+static IMG_DECODE_QUEUE: std::sync::OnceLock<ImgDecodeQueuePair> = std::sync::OnceLock::new();
+
+fn push_img_decode_job_to(q: &mut std::collections::VecDeque<ImgDecodeJob>, job: ImgDecodeJob) -> bool {
+    let incoming = job.byte_len();
+    // 单任务超过硬上限时直接丢弃，避免空队列绕过字节预算接纳异常超大候选
+    if incoming > CLIP_IMG_SINGLE_JOB_CAP { return false; }
+    let mut total: usize = q.iter().map(ImgDecodeJob::byte_len).sum();
+    // 有界队列最多保留 2 个待解码任务且总原始字节不超过 48 MiB；空队列允许单张合法 4K DIB 入队
+    while !q.is_empty() && (q.len() >= 2 || total.saturating_add(incoming) > CLIP_IMG_QUEUE_BYTES_CAP) {
+        if let Some(old) = q.pop_front() {
+            total = total.saturating_sub(old.byte_len());
+        }
+    }
+    q.push_back(job);
+    true
+}
+
+fn push_img_decode_job(job: ImgDecodeJob) {
+    let (lock, cv) = &**img_decode_queue();
+    let mut q = lock.lock().unwrap();
+    if push_img_decode_job_to(&mut q, job) {
+        cv.notify_one();
+    }
+}
+
+fn clip_image_formats() -> [u32; 4] {
+    static FMTS: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
+    *FMTS.get_or_init(|| unsafe {
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+        [
+            RegisterClipboardFormatW(w!("PNG")),
+            RegisterClipboardFormatW(w!("image/png")),
+            17, // CF_DIBV5
+            8,  // CF_DIB
+        ]
+    })
+}
+
+fn has_clip_image_format() -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    let avail = |f: u32| f != 0 && unsafe { IsClipboardFormatAvailable(f) }.is_ok();
+    clip_image_formats().into_iter().any(avail) || avail(2)
+}
+
+/// 非阻塞检查剪贴板是否包含文本或图片格式（不打开剪贴板、不触发源应用延迟呈现）
+pub fn has_any_clip_format(want_image: bool) -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    if unsafe { IsClipboardFormatAvailable(13) }.is_ok() { return true; }
+    want_image && has_clip_image_format()
+}
+
+/// 取出后台读取/解码完成的全部剪贴板条目
+pub fn drain_ready_clips() -> Vec<ReadyClip> {
+    READY_CLIPS.lock().unwrap().drain(..).collect()
+}
+
+fn img_decode_queue() -> &'static ImgDecodeQueuePair {
+    IMG_DECODE_QUEUE.get_or_init(|| {
+        let pair = std::sync::Arc::new((
+            std::sync::Mutex::new(std::collections::VecDeque::<ImgDecodeJob>::new()),
+            std::sync::Condvar::new(),
+        ));
+        let bg = std::sync::Arc::clone(&pair);
+        let _ = std::thread::Builder::new().name("clip-decode".into()).stack_size(256 * 1024).spawn(move || {
+            loop {
+                let job = {
+                    let (lock, cv) = &*bg;
+                    let mut q = lock.lock().unwrap();
+                    while q.is_empty() {
+                        q = cv.wait(q).unwrap();
+                    }
+                    q.pop_front().unwrap()
+                };
+                if job.hist_gen != current_clip_hist_gen() || job.img_gen != current_clip_img_gen() { continue; }
+                let Some(img) = shared_clip_image_for_hist_job(job.seq, job.raw, job.hist_gen, job.img_gen) else { continue };
+                if job.hist_gen == current_clip_hist_gen() && job.img_gen == current_clip_img_gen() {
+                    READY_CLIPS.lock().unwrap().push_back(ReadyClip {
+                        order: job.order,
+                        hist_gen: job.hist_gen,
+                        img_gen: job.img_gen,
+                        want_hist: true,
+                        want_img: true,
+                        want_link: false,
+                        payload: ReadyClipPayload::Image(img),
+                    });
+                    if job.ui != 0 {
+                        unsafe { let _ = PostMessageW(Some(hw(job.ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_IMG), LPARAM(0)); }
+                    }
+                }
+            }
+        });
+        pair
+    })
+}
+
+fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<ClipReadReq>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ClipReadReq>();
+        let _ = std::thread::Builder::new().name("clip-read".into()).stack_size(256 * 1024).spawn(move || {
+            use windows::Win32::System::{DataExchange::*, Memory::*};
+            while let Ok(req) = rx.recv() {
+                if is_self_clip_seq(req.seq) || clip_seq() != req.seq { continue; }
+                let text_valid = || req.want_link || req.hist_gen == current_clip_hist_gen();
+                if !text_valid() { continue; }
+                let mut barred = false;
+                let text = if unsafe { IsClipboardFormatAvailable(13) }.is_ok() {
+                    unsafe {
+                        let mut n = 0;
+                        let mut opened = false;
+                        while n < 8 && text_valid() {
+                            if OpenClipboard(None).is_ok() { opened = true; break; }
+                            if clip_seq() != req.seq { break; }
+                            n += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        if !opened { continue; }
+                        let cur_seq = GetClipboardSequenceNumber();
+                        let res = if !text_valid() || cur_seq != req.seq || is_self_clip_seq(cur_seq) {
+                            None
+                        } else if clip_barred() {
+                            barred = true;
+                            None
+                        } else {
+                            GetClipboardData(13).ok().and_then(|h| {
+                                let g = HGLOBAL(h.0);
+                                let p = GlobalLock(g) as *const u16;
+                                if p.is_null() { return None; }
+                                let v = std::slice::from_raw_parts(p, GlobalSize(g) / 2);
+                                let len = v.iter().position(|c| *c == 0).unwrap_or(v.len());
+                                let s = (len <= 65536).then(|| String::from_utf16_lossy(&v[..len]));
+                                let _ = GlobalUnlock(g);
+                                s
+                            }).filter(|s| !s.trim().is_empty())
+                        };
+                        let _ = CloseClipboard();
+                        res
+                    }
+                } else {
+                    None
+                };
+                if barred {
+                    mark_clip_seq_barred(req.seq);
+                    continue;
+                }
+                if let Some(s) = text {
+                    if !text_valid() { continue; }
+                    READY_CLIPS.lock().unwrap().push_back(ReadyClip {
+                        order: req.order,
+                        hist_gen: req.hist_gen,
+                        img_gen: req.img_gen,
+                        want_hist: req.want_hist,
+                        want_img: false,
+                        want_link: req.want_link,
+                        payload: ReadyClipPayload::Text(s),
+                    });
+                    if req.ui != 0 {
+                        unsafe { let _ = PostMessageW(Some(hw(req.ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_IMG), LPARAM(0)); }
+                    }
+                } else if req.want_img
+                    && req.hist_gen == current_clip_hist_gen()
+                    && req.img_gen == current_clip_img_gen()
+                    && has_clip_image_format()
+                {
+                    let valid = || req.hist_gen == current_clip_hist_gen() && req.img_gen == current_clip_img_gen();
+                    match acquire_raw_for_seq_with(req.seq, &valid, || read_raw_clip_image_seq(req.seq, req.png_limit, &valid)) {
+                        AcquireRaw::AlreadyDecoded(img) => {
+                            if valid() && img.fits_history() {
+                                READY_CLIPS.lock().unwrap().push_back(ReadyClip {
+                                    order: req.order,
+                                    hist_gen: req.hist_gen,
+                                    img_gen: req.img_gen,
+                                    want_hist: true,
+                                    want_img: true,
+                                    want_link: false,
+                                    payload: ReadyClipPayload::Image(img),
+                                });
+                                if req.ui != 0 {
+                                    unsafe { let _ = PostMessageW(Some(hw(req.ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_IMG), LPARAM(0)); }
+                                }
+                            }
+                        }
+                        AcquireRaw::Raw(raw) => {
+                            if valid() {
+                                push_img_decode_job(ImgDecodeJob {
+                                    seq: req.seq,
+                                    order: req.order,
+                                    hist_gen: req.hist_gen,
+                                    img_gen: req.img_gen,
+                                    ui: req.ui,
+                                    raw: Some(raw),
+                                });
+                            }
+                        }
+                        AcquireRaw::DefinitiveMiss | AcquireRaw::CancelledOrTransient => {}
+                    }
+                }
+            }
+        });
+        tx
+    })
+}
+
+/// 将剪贴板文本/图片读取提交给后台线程，UI 线程绝不调用 OpenClipboard/GetClipboardData
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_clip_capture(
+    seq: u32,
+    order: u64,
+    hist_gen: u64,
+    img_gen: u64,
+    want_hist: bool,
+    want_img: bool,
+    want_link: bool,
+    offer: bool,
+    ctl: HWND,
+) {
+    let _ = clip_reader_tx().send(ClipReadReq {
+        seq,
+        order,
+        hist_gen,
+        img_gen,
+        want_hist,
+        want_img,
+        want_link,
+        png_limit: if offer { OFFER_PNG_LIMIT } else { HISTORY_PNG_LIMIT },
+        ui: ctl.0 as isize,
+    });
+}
+
+#[derive(Clone, Copy)]
+pub struct PasteTarget {
+    hwnd: isize,
+    pid: u32,
+}
+
+impl PasteTarget {
+    pub fn new(hwnd: isize, pid: u32) -> Option<Self> {
+        (hwnd != 0 && pid != 0 && pid != std::process::id()).then_some(Self { hwnd, pid })
+    }
+    fn matches(self, hwnd: isize, pid: u32) -> bool {
+        self.hwnd == hwnd && self.pid == pid
+    }
+}
+
+fn paste_is_current(expected_seq: u32, seq: u32, generation: u64, current: u64) -> bool {
+    expected_seq != 0 && expected_seq == seq && generation == current
+}
+
+unsafe fn wait_and_paste(target: PasteTarget, expected_seq: u32, my_gen: u64, ui: isize, valid: impl Fn() -> bool) {
+    let current = || valid() && paste_is_current(expected_seq, clip_seq(), my_gen,
+        PASTE_REQ_GEN.load(std::sync::atomic::Ordering::SeqCst));
+    let notify_copied = || {
+        if ui != 0 { let _ = PostMessageW(Some(hw(ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_COPIED), LPARAM(0)); }
+    };
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let conflict_mods = [
+        VK_LWIN, VK_RWIN, VK_LCONTROL, VK_RCONTROL,
+        VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT,
+    ];
+    // 等待 Win / Ctrl / Alt / Shift 全部松开，避免拼出 Win+Ctrl+V 或 Ctrl+Shift+V
+    let mut waited = 0u32;
+    while conflict_mods.into_iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) {
+        if !current() { return; }
+        if waited >= 450 {
+            notify_copied();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        waited += 15;
+    }
+    if !current() { return; }
+    let fg = GetForegroundWindow();
+    if fg.0.is_null()
+        || !IsWindow(Some(fg)).as_bool()
+        || !IsWindowVisible(fg).as_bool()
+        || IsIconic(fg).as_bool()
+    {
+        notify_copied();
+        return;
+    }
+    let fg_pid = crate::taskbar::pid_of(fg);
+    if !target.matches(fg.0 as isize, fg_pid) {
+        notify_copied();
+        return;
+    }
+    if matches!(class_of(fg).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        notify_copied();
+        return;
+    }
+    let mark = crate::winkey::MARK;
+    let mk = |k: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, dwExtraInfo: mark, ..Default::default() } },
+    };
+    let v = [mk(VK_LCONTROL, false), mk(VK_V, false), mk(VK_V, true), mk(VK_LCONTROL, true)];
+    if !current() || GetForegroundWindow() != fg { return; }
+    let sent = SendInput(&v, size_of::<INPUT>() as i32);
+    if sent != v.len() as u32 {
+        // 例如目标窗口为管理员权限被 UIPI 拒绝时，提示「已复制」方便用户手动粘贴
+        notify_copied();
+    }
+}
+
+/// 等全部冲突修饰键松开、剪贴板版本未变化且前台仍是原目标窗口时，发送带记号的 Ctrl+V 自动粘贴
+pub fn send_paste_to(target: PasteTarget, expected_seq: u32, ctl: HWND) {
+    let my_gen = PASTE_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let ui = ctl.0 as isize;
+    let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || unsafe {
+        wait_and_paste(target, expected_seq, my_gen, ui, || true);
+    });
 }
 
 /// 剪贴板里的文字（第一行）
@@ -1335,26 +3561,39 @@ fn pin_command(target: &str, extra: &str, cwd: &str) -> Option<(String, String, 
     Some((env_path(&exe), args, dir, admin))
 }
 
-pub fn launch(target: &str, args: &str) { launch_with(target, args, None); }
+pub fn launch(target: &str, args: &str) { launch_with(target, args, None, None); }
 
 pub fn launch_pin(target: &str, args: &str, cwd: &str) {
-    launch_with(target, args, (!args.is_empty() || !cwd.is_empty()).then_some(cwd));
+    launch_with(target, args, (!args.is_empty() || !cwd.is_empty()).then_some(cwd), None);
 }
 
-fn launch_with(target: &str, args: &str, cwd: Option<&str>) {
+pub(crate) fn is_local_exe_file(path: &str) -> bool {
+    crate::config::local_exe_path(path) && std::path::Path::new(path).is_file()
+}
+
+/// 只在不能切窗或唤醒托盘时检查文件，断开的映射盘也不能阻塞界面或通知监听。
+pub(crate) fn launch_tray_exe(path: &str, id: u32) { launch_with(path, "", None, Some(id)); }
+
+fn launch_with(target: &str, args: &str, cwd: Option<&str>, tray_note: Option<u32>) {
     // Dock/面板多为 WS_EX_NOACTIVATE，趁刚收到点击输入先放行前台权限，避免冷启动的应用被压在后面
     unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
-    // runas: 前缀表示以管理员身份运行，由系统弹出确认
-    let (target, admin) = match target.strip_prefix("runas:") { Some(t) => (t, true), None => (target, false) };
-    let (t, a, cwd) = (env_path(target), args.to_string(), cwd.map(str::to_owned));
+    // 通知路径已经展开，只当文件名用，不解释为 runas: 等启动指令。
+    let (t, admin) = if tray_note.is_some() { (target.to_owned(), false) }
+        else if let Some(t) = target.strip_prefix("runas:") { (env_path(t), true) }
+        else { (env_path(target), false) };
+    let (a, cwd) = (args.to_string(), cwd.map(str::to_owned));
     // 独立线程：某些 Shell 扩展会卡很久
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
+        if tray_note.is_some() && !is_local_exe_file(&t) { return; }
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let (t, a, dir, elevated) = cwd.as_deref().and_then(|d| pin_command(&t, &a, d))
             .unwrap_or((t, a, String::new(), false));
         let verb = if admin || elevated { "runas" } else { "" };
         let dir = if dir.is_empty() { launch_dir(&t, &a) } else { dir };
-        if let Err(e) = shell_execute(&t, &a, &dir, verb) { crate::config::log(&format!("启动失败 {t}: {e}")); }
+        match shell_execute(&t, &a, &dir, verb) {
+            Ok(()) => if let Some(id) = tray_note { crate::notify::send(crate::notify::Cmd::Remove(id)); },
+            Err(e) => crate::config::log(&format!("启动失败 {t}: {e}")),
+        }
         if com.is_ok() { CoUninitialize(); }
     });
 }
@@ -1850,6 +4089,35 @@ mod tests {
             (r"C:\Program Files\Editor.exe".into(), args.into(), env_path("%TEMP%"), false));
         assert!(pin_command(r"shell:AppsFolder\Vendor.App!Main", args, "").is_none());
         assert!(pin_command("site.url", args, "").is_none());
+    }
+
+    #[test]
+    fn chrome_links_keep_their_own_profile_directory() {
+        let dir = std::env::temp_dir();
+        let target = dir.join("chrome.exe");
+        let exe = target.to_str().unwrap();
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let mut keys = vec![];
+            for number in [1, 2] {
+                let f = dir.join(format!("deskglaze-profile-{}-{number}.lnk", std::process::id()));
+                let path = f.to_str().unwrap();
+                let args = format!("--profile-directory=\"Profile {number}\"");
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                link.SetPath(&HSTRING::from(exe)).unwrap();
+                link.SetArguments(&HSTRING::from(&args)).unwrap();
+                link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(path), true).unwrap();
+                drop(link);
+                let key = target_key(path);
+                let resolved = read_link(path).unwrap();
+                let _ = std::fs::remove_file(&f);
+                assert_eq!(resolved.args, args);
+                assert_eq!(key, pin_key(exe, &args));
+                keys.push(key);
+            }
+            if com.is_ok() { CoUninitialize(); }
+            assert_ne!(keys[0], keys[1]);
+        }
     }
 
     #[test]
@@ -2530,6 +4798,22 @@ mod prog_tests {
     }
 
     #[test]
+    fn chrome_profiles_match_shortcuts_and_shared_process_windows() {
+        let exe = r"C:\Google\Chrome\Application\chrome.exe";
+        let pin = pin_key(exe, r#"--profile-directory="Profile 1" --source-shortcut-location=taskbar"#);
+        let two = pin_key(exe, r#"--profile-directory="Profile 2""#);
+        assert_ne!(pin, two);
+        assert_eq!(chrome_profile(exe, "Chrome.UserData.Profile1", &[]).unwrap().key, pin);
+        let window = chrome_profile(exe, "Chrome", &split_cmd(r#"chrome.exe --profile-directory="Profile 2" https://example.org"#)).unwrap();
+        assert_eq!(window.key, two);
+        assert_eq!(window.args, r#"--profile-directory="Profile 2""#);
+        assert_eq!(pin_key(exe, "--profile-directory=Default"), target_key(exe));
+        assert_eq!(pin_key(exe, "--profile-directory=../escape"), target_key(exe));
+        assert!(chrome_profile(exe, "Chrome._crx_chat", &split_args(&window.args)).is_none());
+        assert!(chrome_profile("editor.exe", "Chrome", &split_args(&window.args)).is_none());
+    }
+
+    #[test]
     fn chrome_pwa_proxy_matches_only_its_own_window() {
         let proxy = r"C:\Chrome\Application\Chrome_Proxy.exe";
         let chrome = r"C:\Chrome\Application\chrome.exe";
@@ -2636,5 +4920,949 @@ mod prog_tests {
         let exe_s = exe.to_string_lossy().into_owned();
         assert_eq!(reveal_path(&exe_s), Some(exe_s.clone()));
         assert_eq!(reveal_path(&format!("shell:AppsFolder\\{exe_s}")), Some(exe_s));
+    }
+
+    #[test]
+    fn notify_icon_aumid_and_known_folder_helpers() {
+        assert!(is_notify_icon_aumid("NotifyIconGeneratedAumid_12345"));
+        assert!(is_notify_icon_aumid("notifyicongeneratedaumid_987"));
+        assert!(!is_notify_icon_aumid("Vendor.App!Main"));
+        // 多字节字符恰好跨越第 25 字节时不得切片 panic
+        let zh_boundary = format!("{}中", "A".repeat(24));
+        assert!(!is_notify_icon_aumid(&zh_boundary));
+        assert_eq!(notify_icon_aumid_id(&zh_boundary), None);
+        assert!(!is_notify_icon_aumid("中文通知"));
+        assert!(!is_notify_icon_aumid(""));
+        assert_eq!(notify_icon_aumid_id("NotifyIconGeneratedAumid_中文"), None);
+        assert_eq!(notify_icon_aumid_id("NotifyIconGeneratedAumid_123456"), Some("123456"));
+        assert_eq!(notify_icon_aumid_id("notifyicongeneratedaumid_42"), Some("42"));
+        assert_eq!(notify_icon_aumid_id("NotifyIconGeneratedAumid_"), None);
+        assert_eq!(notify_icon_aumid_id("NotifyIconGeneratedAumid_123\\..\\foo"), None);
+        assert_eq!(notify_icon_aumid_id("NotifyIconGeneratedAumid_abc"), None);
+        let max_id = "9".repeat(NOTIFY_ICON_MAX_ID_LEN);
+        let max_aumid = format!("NotifyIconGeneratedAumid_{max_id}");
+        let over_aumid = format!("NotifyIconGeneratedAumid_{}9", max_id);
+        assert_eq!(notify_icon_aumid_id(&max_aumid), Some(max_id.as_str()));
+        assert_eq!(notify_icon_aumid_id(&over_aumid), None);
+        assert_eq!(aumid_exe(&over_aumid), None);
+
+        // 中文普通路径原样保留；畸形合成标识必须在宽松路径判断前被拦截
+        assert_eq!(aumid_exe("C:\\工具\\示例.exe"), Some("C:\\工具\\示例.exe".into()));
+        assert_eq!(aumid_exe("NotifyIconGeneratedAumid_C:\\foo.exe"), None);
+        assert_eq!(aumid_exe("NotifyIconGeneratedAumid_123!App"), None);
+        assert_eq!(aumid_exe("NotifyIconGeneratedAumid_123\\..\\foo"), None);
+
+        // 校验本地 exe 路径规则
+        assert!(crate::config::local_exe_path("D:\\Tools\\demo.exe"));
+        assert!(crate::config::local_exe_path("C:\\工具\\示例.exe"));
+        assert!(!crate::config::local_exe_path("runas:C:\\a.exe"));
+        assert!(!crate::config::local_exe_path("foo:\\bar.exe"));
+        assert!(!crate::config::local_exe_path("C:rel.exe"));
+        assert!(!crate::config::local_exe_path("\\\\srv\\share\\a.exe"));
+        assert!(!crate::config::local_exe_path("D:\\a.bat"));
+        assert!(!crate::config::local_exe_path("D:\\a.exe\" --x"));
+
+        let lookup = |g: &str| g.eq_ignore_ascii_case("{6D809377-6AF0-444B-8957-A3773F02200E}").then(|| "C:\\Program Files\\".to_string());
+        assert_eq!(expand_known_folder("D:\\Tools\\demo.exe", lookup), "D:\\Tools\\demo.exe");
+        assert_eq!(
+            expand_known_folder("{6D809377-6AF0-444B-8957-A3773F02200E}\\App\\demo.exe", lookup),
+            "C:\\Program Files\\App\\demo.exe"
+        );
+        assert_eq!(
+            expand_known_folder("{6D809377-6AF0-444B-8957-A3773F02200E}/App/demo.exe", lookup),
+            "C:\\Program Files\\App\\demo.exe"
+        );
+        assert_eq!(
+            expand_known_folder("{00000000-0000-0000-0000-000000000000}\\App\\demo.exe", lookup),
+            "{00000000-0000-0000-0000-000000000000}\\App\\demo.exe"
+        );
+    }
+
+    #[test]
+    fn notify_icon_ui_does_not_wait_for_a_slow_lookup() {
+        let cache = std::sync::Mutex::new(NotifyIconCache::new());
+        let t = std::time::Instant::now();
+        let old = r"C:\Tools\old.exe";
+        let new = r"C:\Tools\new.exe";
+        assert!(refresh_notify_icon_with(&cache, "7", || t, |_| Some(old.into())));
+        let later = t + NOTIFY_ICON_HIT_TTL;
+        assert_eq!(cache.lock().unwrap().cached("7", later, || true).as_deref(), Some(old));
+        std::thread::scope(|scope| {
+            let (started, wait) = std::sync::mpsc::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let shared = &cache;
+            let worker = scope.spawn(move || refresh_notify_icon_with(shared, "7", || later, |_| {
+                started.send(()).unwrap();
+                paused.recv().unwrap();
+                Some(new.into())
+            }));
+            wait.recv().unwrap();
+            // 后台还在等系统返回，重画仍能立刻读到旧值，也不会反复入队。
+            let shown = cache.try_lock().unwrap().cached("7", later, || panic!("duplicate refresh"));
+            assert_eq!(shown.as_deref(), Some(old));
+            resume.send(()).unwrap();
+            assert!(worker.join().unwrap());
+        });
+        let mut c = cache.lock().unwrap();
+        assert!(c.pending.is_empty());
+        assert_eq!(c.cached("7", later, || panic!("fresh")).as_deref(), Some(new));
+    }
+
+    #[test]
+    fn notify_icon_refresh_retries_after_queue_failure_and_negative_ttl() {
+        let cache = std::sync::Mutex::new(NotifyIconCache::new());
+        let t = std::time::Instant::now();
+        assert_eq!(cache.lock().unwrap().cached("9", t, || false), None);
+        assert!(cache.lock().unwrap().pending.is_empty());
+        assert_eq!(cache.lock().unwrap().cached("9", t, || true), None);
+        assert!(cache.lock().unwrap().pending.contains("9"));
+        assert!(!refresh_notify_icon_with(&cache, "9", || t, |_| None));
+        let mut c = cache.lock().unwrap();
+        assert_eq!(c.cached("9", t, || panic!("negative cache")), None);
+        assert_eq!(c.cached("9", t + NOTIFY_ICON_MISS_TTL, || true), None);
+        assert!(c.pending.contains("9"));
+    }
+
+    #[test]
+    fn notify_icon_cache_expires_and_refreshes() {
+        let cache = std::sync::Mutex::new(NotifyIconCache::new());
+        let t0 = std::time::Instant::now();
+        let clock = std::cell::Cell::new(t0);
+        let mut calls = 0usize;
+
+        // 首次解析失败：短 TTL 内命中缓存，过期后重新查询并恢复成功
+        assert_eq!(resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; None }), None);
+        assert_eq!(calls, 1);
+        clock.set(t0 + std::time::Duration::from_millis(500));
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v1.exe".into()) }),
+            None
+        );
+        assert_eq!(calls, 1);
+        let t1 = t0 + NOTIFY_ICON_MISS_TTL;
+        clock.set(t1);
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v1.exe".into()) }),
+            Some("D:\\Tools\\v1.exe".into())
+        );
+        assert_eq!(calls, 2);
+
+        // 命中成功：短 TTL 内复用，过期后自动刷新为新路径
+        clock.set(t1 + std::time::Duration::from_secs(2));
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v2.exe".into()) }),
+            Some("D:\\Tools\\v1.exe".into())
+        );
+        assert_eq!(calls, 2);
+        let t2 = t1 + NOTIFY_ICON_HIT_TTL;
+        clock.set(t2);
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v2.exe".into()) }),
+            Some("D:\\Tools\\v2.exe".into())
+        );
+        assert_eq!(calls, 3);
+
+        // 强制刷新绕过未过期旧缓存并写回新结果
+        clock.set(t2 + std::time::Duration::from_millis(100));
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", true, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v3.exe".into()) }),
+            Some("D:\\Tools\\v3.exe".into())
+        );
+        assert_eq!(calls, 4);
+        clock.set(t2 + std::time::Duration::from_millis(200));
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "100", false, || clock.get(), |_| { calls += 1; Some("D:\\Tools\\v4.exe".into()) }),
+            Some("D:\\Tools\\v3.exe".into())
+        );
+        assert_eq!(calls, 4);
+
+        // 并发乱序写回：较早发起的慢查询不得覆盖较晚发起的新结果
+        let t3 = t2 + std::time::Duration::from_secs(1);
+        let slow_seq = cache.lock().unwrap().begin("200", false, t3).unwrap_err();
+        let fast_seq = cache.lock().unwrap().begin("200", true, t3).unwrap_err();
+        cache.lock().unwrap().finish("200", Some("D:\\Tools\\new.exe".into()), t3, fast_seq);
+        cache.lock().unwrap().finish("200", Some("D:\\Tools\\stale.exe".into()), t3, slow_seq);
+        assert_eq!(
+            resolve_notify_icon_with(&cache, "200", false, || t3, |_| panic!("should hit cache")),
+            Some("D:\\Tools\\new.exe".into())
+        );
+
+        // Case 1：满容量且 seq < max_live 时不清空未过期条目，同时不落表旧值并抬升 floor
+        let cap_cache = std::sync::Mutex::new(NotifyIconCache::new());
+        for i in 0..(NOTIFY_ICON_CACHE_CAP - 1) {
+            let k = format!("k{i}");
+            let s = cap_cache.lock().unwrap().begin(&k, false, t3).unwrap_err();
+            cap_cache.lock().unwrap().finish(&k, Some(format!("D:\\Tools\\{i}.exe")), t3, s);
+        }
+        let seq_y_old = cap_cache.lock().unwrap().begin("Y", false, t3).unwrap_err();
+        let seq_y_new = cap_cache.lock().unwrap().begin("Y", true, t3).unwrap_err();
+        let seq_x = cap_cache.lock().unwrap().begin("X", false, t3).unwrap_err();
+        cap_cache.lock().unwrap().finish("X", Some("D:\\Tools\\x.exe".into()), t3, seq_x);
+        cap_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\old.exe".into()), t3, seq_y_old);
+        cap_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\new.exe".into()), t3, seq_y_new);
+        assert_eq!(
+            resolve_notify_icon_with(&cap_cache, "X", false, || t3, |_| panic!("X should stay cached")),
+            Some("D:\\Tools\\x.exe".into())
+        );
+        assert_eq!(
+            resolve_notify_icon_with(&cap_cache, "Y", false, || t3, |_| Some("D:\\Tools\\fresh.exe".into())),
+            Some("D:\\Tools\\fresh.exe".into())
+        );
+
+        // Case 2：满容量且 seq_z > max_live 触发 clear() 后，更早的旧查询被 floor 拦截
+        let clr_cache = std::sync::Mutex::new(NotifyIconCache::new());
+        for i in 0..(NOTIFY_ICON_CACHE_CAP - 1) {
+            let k = format!("c{i}");
+            let s = clr_cache.lock().unwrap().begin(&k, false, t3).unwrap_err();
+            clr_cache.lock().unwrap().finish(&k, Some(format!("D:\\Tools\\{i}.exe")), t3, s);
+        }
+        let c_x_old = clr_cache.lock().unwrap().begin("X", false, t3).unwrap_err();
+        let c_x_new = clr_cache.lock().unwrap().begin("X", true, t3).unwrap_err();
+        let c_z = clr_cache.lock().unwrap().begin("Z", false, t3).unwrap_err();
+        clr_cache.lock().unwrap().finish("X", Some("D:\\Tools\\x_new.exe".into()), t3, c_x_new);
+        clr_cache.lock().unwrap().finish("Z", Some("D:\\Tools\\z.exe".into()), t3, c_z);
+        clr_cache.lock().unwrap().finish("X", Some("D:\\Tools\\x_stale.exe".into()), t3, c_x_old);
+        assert_eq!(
+            resolve_notify_icon_with(&clr_cache, "Z", false, || t3, |_| panic!("Z should hit cache")),
+            Some("D:\\Tools\\z.exe".into())
+        );
+        assert_eq!(
+            resolve_notify_icon_with(&clr_cache, "X", false, || t3, |_| Some("D:\\Tools\\x_fresh.exe".into())),
+            Some("D:\\Tools\\x_fresh.exe".into())
+        );
+
+        // Case 3：retain() 回收更高序号的过期条目抬升 floor 后，重检 seq < floor 拒绝 Y_old 落表
+        let ret_cache = std::sync::Mutex::new(NotifyIconCache::new());
+        for i in 0..(NOTIFY_ICON_CACHE_CAP - 1) {
+            let k = format!("r{i}");
+            let s = ret_cache.lock().unwrap().begin(&k, false, t3).unwrap_err();
+            ret_cache.lock().unwrap().finish(&k, Some(format!("D:\\Tools\\{i}.exe")), t3, s);
+        }
+        let r_y_old = ret_cache.lock().unwrap().begin("Y", false, t3).unwrap_err();
+        let r_y_new = ret_cache.lock().unwrap().begin("Y", true, t3).unwrap_err();
+        let r_x = ret_cache.lock().unwrap().begin("X", false, t3).unwrap_err();
+        ret_cache.lock().unwrap().finish("X", None, t3, r_x);
+        let t4 = t3 + NOTIFY_ICON_MISS_TTL;
+        ret_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\old.exe".into()), t4, r_y_old);
+        ret_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\new.exe".into()), t4, r_y_new);
+        assert_eq!(
+            resolve_notify_icon_with(&ret_cache, "Y", false, || t4, |_| Some("D:\\Tools\\fresh.exe".into())),
+            Some("D:\\Tools\\fresh.exe".into())
+        );
+
+        // Case 4：已存在槽位不受无关条目抬升的 floor 影响，仍按自身 prev 就地更新
+        let slot_cache = std::sync::Mutex::new(NotifyIconCache::new());
+        for i in 0..(NOTIFY_ICON_CACHE_CAP - 2) {
+            let k = format!("s{i}");
+            let s = slot_cache.lock().unwrap().begin(&k, false, t3).unwrap_err();
+            slot_cache.lock().unwrap().finish(&k, Some(format!("D:\\Tools\\{i}.exe")), t3, s);
+        }
+        let s_y_old = slot_cache.lock().unwrap().begin("Y", false, t3).unwrap_err();
+        let s_y_new = slot_cache.lock().unwrap().begin("Y", true, t3).unwrap_err();
+        let s_x = slot_cache.lock().unwrap().begin("X", false, t3).unwrap_err();
+        let s_w = slot_cache.lock().unwrap().begin("W", false, t3).unwrap_err();
+        slot_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\old.exe".into()), t3, s_y_old);
+        slot_cache.lock().unwrap().finish("X", None, t3, s_x);
+        slot_cache.lock().unwrap().finish("W", Some("D:\\Tools\\w.exe".into()), t4, s_w);
+        slot_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\new.exe".into()), t4, s_y_new);
+        assert_eq!(
+            resolve_notify_icon_with(&slot_cache, "Y", false, || t4, |_| panic!("Y should hit updated slot")),
+            Some("D:\\Tools\\new.exe".into())
+        );
+
+        // Case 5：被 max_live 挡下的 Y_new 仍抬升 floor，后续即便有无关条目过期也能拦住更旧的 Y_old
+        let drop_cache = std::sync::Mutex::new(NotifyIconCache::new());
+        let d_miss = drop_cache.lock().unwrap().begin("m0", false, t3).unwrap_err();
+        drop_cache.lock().unwrap().finish("m0", None, t3, d_miss);
+        for i in 0..(NOTIFY_ICON_CACHE_CAP - 2) {
+            let k = format!("d{i}");
+            let s = drop_cache.lock().unwrap().begin(&k, false, t3).unwrap_err();
+            drop_cache.lock().unwrap().finish(&k, Some(format!("D:\\Tools\\{i}.exe")), t3, s);
+        }
+        let d_y_old = drop_cache.lock().unwrap().begin("Y", false, t3).unwrap_err();
+        let d_y_new = drop_cache.lock().unwrap().begin("Y", true, t3).unwrap_err();
+        let d_x = drop_cache.lock().unwrap().begin("X", false, t3).unwrap_err();
+        drop_cache.lock().unwrap().finish("X", Some("D:\\Tools\\x.exe".into()), t3, d_x);
+        drop_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\new.exe".into()), t3, d_y_new);
+        drop_cache.lock().unwrap().finish("Y", Some("D:\\Tools\\old.exe".into()), t4, d_y_old);
+        assert_eq!(
+            resolve_notify_icon_with(&drop_cache, "Y", false, || t4, |_| Some("D:\\Tools\\fresh.exe".into())),
+            Some("D:\\Tools\\fresh.exe".into())
+        );
+    }
+
+    #[test]
+    fn notify_icon_reg_utf16_retry_and_bounds() {
+        // 栈缓冲快速路径（含中文）只需一次读取
+        let mut calls = 0usize;
+        let short = "C:\\工具\\示例.exe";
+        let got = read_reg_utf16_with(|buf, len| {
+            calls += 1;
+            let w: Vec<u16> = short.encode_utf16().chain([0]).collect();
+            buf[..w.len()].copy_from_slice(&w);
+            *len = (w.len() * 2) as u32;
+            ERROR_SUCCESS
+        });
+        assert_eq!(got.as_deref(), Some(short));
+        assert_eq!(calls, 1);
+
+        // 超过 520 字符返回 ERROR_MORE_DATA，按需求长度重读并以第二次返回的实际字节数解码
+        let long = format!("C:\\{}\\{}.exe", "dir_".repeat(140), "app");
+        let long_w: Vec<u16> = long.encode_utf16().chain([0]).collect();
+        assert!(long_w.len() > 520);
+        calls = 0;
+        let got_long = read_reg_utf16_with(|buf, len| {
+            calls += 1;
+            if calls == 1 {
+                *len = ((long_w.len() + 8) * 2) as u32;
+                return ERROR_MORE_DATA;
+            }
+            buf.fill('X' as u16);
+            buf[..long_w.len()].copy_from_slice(&long_w);
+            *len = (long_w.len() * 2) as u32;
+            ERROR_SUCCESS
+        });
+        assert_eq!(got_long.as_deref(), Some(long.as_str()));
+        assert_eq!(calls, 2);
+
+        // 超过上限直接有界失败，不再重试分配
+        calls = 0;
+        let got_huge = read_reg_utf16_with(|_, len| {
+            calls += 1;
+            *len = ((NOTIFY_ICON_MAX_CHARS + 16) * 2) as u32;
+            ERROR_MORE_DATA
+        });
+        assert_eq!(got_huge, None);
+        assert_eq!(calls, 1);
+
+        // 其他错误码不触发重试
+        calls = 0;
+        let got_err = read_reg_utf16_with(|_, _| {
+            calls += 1;
+            ERROR_FILE_NOT_FOUND
+        });
+        assert_eq!(got_err, None);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn clip_image_png_and_zero_alpha_dib_roundtrip() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let mut bgra = vec![0u8; 32 * 16 * 4];
+        for px in bgra.as_chunks_mut::<4>().0 { px.copy_from_slice(&[0xFF, 0x84, 0x0A, 0xFF]); }
+        let png = encode_png_from_bgra(32, 16, &bgra).expect("png encode");
+        let img1 = decode_png_owned(png.clone()).expect("png decode");
+        assert_eq!((img1.w, img1.h), (32, 16));
+        assert_eq!((img1.thumb_w, img1.thumb_h), (32, 16));
+        // 模拟 GDI BitBlt 32 位 BI_RGB 全零 Alpha 剪贴板 DIB，修复后应恢复为不透明并与原图一致
+        let mut zero_alpha = bgra.clone();
+        for px in zero_alpha.as_chunks_mut::<4>().0 { px[3] = 0; }
+        let dib = bgra_to_dib(32, 16, &zero_alpha).expect("dib build");
+        let img2 = decode_dib_owned(dib, HISTORY_PNG_LIMIT).expect("dib decode");
+        assert_eq!((img2.w, img2.h), (32, 16));
+        assert_eq!(img2.hash, img1.hash);
+        assert!(img2.thumb_px.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        // 等比缩放拟合预览尺寸
+        let (fw, fh, fpx) = decode_png_fit(&img1.png, 16, 16).expect("fit decode");
+        assert_eq!((fw, fh), (16, 8));
+        assert_eq!(fpx.len(), (fw * fh * 4) as usize);
+        // GlobalSize 尾部零填充在 PNG IEND 后应被精确截断
+        let mut padded = png.clone();
+        padded.extend_from_slice(&[0u8; 64]);
+        assert_eq!(png_length(&padded), Some(png.len()));
+        let img3 = decode_png_owned(padded).expect("padded png decode");
+        assert_eq!(img3.png.len(), png.len());
+        // BITMAPINFOHEADER + BI_BITFIELDS (12B 掩码) + 16 色调色板 (64B) 偏移应独立累加到 14+40+12+64=130
+        let mut bf = vec![0u8; 40 + 12 + 64 + 16];
+        bf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bf[4..8].copy_from_slice(&2i32.to_le_bytes());
+        bf[8..12].copy_from_slice(&2i32.to_le_bytes());
+        bf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bf[14..16].copy_from_slice(&32u16.to_le_bytes());
+        bf[16..20].copy_from_slice(&3u32.to_le_bytes());
+        bf[32..36].copy_from_slice(&16u32.to_le_bytes());
+        let (bmp_bf, fix_bf) = dib_to_bmp(&bf).expect("bitfields+palette dib");
+        assert!(!fix_bf);
+        assert_eq!(u32::from_le_bytes(bmp_bf[10..14].try_into().unwrap()), 130);
+    }
+
+    #[cfg(test)]
+    static SEQ_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn shared_seq_decoder_deduplicates_concurrent_and_repeat_reads() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Barrier};
+        let _serial = SEQ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_shared_clip_image_cache();
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Barrier::new(2));
+        let seq = 0x51A0_0001u32;
+        let mk_raw = |tag: u8| Arc::new(RawClipImgData::new(
+            vec![RawImgCand::Png(vec![tag; 16])],
+            0,
+            false,
+            false,
+            16,
+        ));
+        let mk = |tag: u8| ClipImg {
+            hash: tag as u64,
+            w: 64,
+            h: 32,
+            png: Arc::new(vec![tag; 16]),
+            thumb_w: 64,
+            thumb_h: 32,
+            thumb_px: Arc::new(vec![tag; 64 * 32 * 4]),
+        };
+        let (rc1, dc1, b1) = (Arc::clone(&read_calls), Arc::clone(&decode_calls), Arc::clone(&started));
+        let t1 = std::thread::spawn(move || {
+            shared_decode_for_seq_with(
+                seq,
+                None,
+                || true,
+                || {
+                    rc1.fetch_add(1, Ordering::SeqCst);
+                    ReadRawOutcome::Data(mk_raw(7))
+                },
+                |_| {
+                    dc1.fetch_add(1, Ordering::SeqCst);
+                    b1.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    DecodeOutcome::Decoded(mk(7))
+                },
+            )
+        });
+        started.wait();
+        let r2 = shared_decode_for_seq_with(
+            seq,
+            None,
+            || true,
+            || { read_calls.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::Data(mk_raw(9)) },
+            |_| { decode_calls.fetch_add(1, Ordering::SeqCst); DecodeOutcome::Decoded(mk(9)) },
+        ).expect("concurrent hit");
+        let r1 = t1.join().unwrap().expect("leader result");
+        let r3 = shared_decode_for_seq_with(
+            seq,
+            None,
+            || true,
+            || { read_calls.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::Data(mk_raw(11)) },
+            |_| { decode_calls.fetch_add(1, Ordering::SeqCst); DecodeOutcome::Decoded(mk(11)) },
+        ).expect("repeat cache hit");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&r1.png, &r2.png) && Arc::ptr_eq(&r1.png, &r3.png));
+        assert!(Arc::ptr_eq(&r1.thumb_px, &r2.thumb_px));
+        // 新序号保留在两槽缓存中并读取解码一次
+        let r4 = shared_decode_for_seq_with(
+            seq + 1,
+            None,
+            || true,
+            || { read_calls.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::Data(mk_raw(22)) },
+            |_| { decode_calls.fetch_add(1, Ordering::SeqCst); DecodeOutcome::Decoded(mk(22)) },
+        ).expect("next seq");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r4.hash, 22);
+        clear_shared_clip_image_cache();
+        // 清空缓存后同一序号会重新读取解码
+        let _ = shared_decode_for_seq_with(
+            seq + 1,
+            None,
+            || true,
+            || { read_calls.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::Data(mk_raw(33)) },
+            |_| { decode_calls.fetch_add(1, Ordering::SeqCst); DecodeOutcome::Decoded(mk(33)) },
+        ).expect("after clear");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 3);
+        clear_shared_clip_image_cache();
+    }
+
+    #[test]
+    fn shared_seq_invalidated_waiter_does_not_reload_or_cache() {
+        use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc, Barrier};
+        let _serial = SEQ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_shared_clip_image_cache();
+        let seq = 0x51A0_0020u32;
+        let mk_raw = |tag: u8| Arc::new(RawClipImgData::new(
+            vec![RawImgCand::Png(vec![tag; 8])],
+            0,
+            false,
+            false,
+            8,
+        ));
+        let mk = |tag: u8| ClipImg {
+            hash: tag as u64,
+            w: 4,
+            h: 4,
+            png: Arc::new(vec![tag; 8]),
+            thumb_w: 4,
+            thumb_h: 4,
+            thumb_px: Arc::new(vec![tag; 4 * 4 * 4]),
+        };
+        // 情况 A：leader 与 waiter 同时失效且缓存被清空，waiter 唤醒后不能重读，缓存必须为空
+        let calls = Arc::new(AtomicUsize::new(0));
+        let valid1 = Arc::new(AtomicBool::new(true));
+        let valid2 = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (c1, v1, e1, rel1) = (Arc::clone(&calls), Arc::clone(&valid1), Arc::clone(&entered), Arc::clone(&release));
+        let t1 = std::thread::spawn(move || {
+            shared_decode_for_seq_with(
+                seq,
+                None,
+                || v1.load(Ordering::SeqCst),
+                || ReadRawOutcome::Data(mk_raw(1)),
+                |_| {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    e1.wait();
+                    rel1.wait();
+                    DecodeOutcome::Decoded(mk(1))
+                },
+            )
+        });
+        entered.wait();
+        let (c2, v2) = (Arc::clone(&calls), Arc::clone(&valid2));
+        let t2 = std::thread::spawn(move || {
+            shared_decode_for_seq_with(
+                seq,
+                None,
+                || v2.load(Ordering::SeqCst),
+                || { c2.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::Data(mk_raw(2)) },
+                |_| { c2.fetch_add(1, Ordering::SeqCst); DecodeOutcome::Decoded(mk(2)) },
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        valid1.store(false, Ordering::SeqCst);
+        valid2.store(false, Ordering::SeqCst);
+        clear_shared_clip_image_cache();
+        release.wait();
+        assert!(t1.join().unwrap().is_none());
+        assert!(t2.join().unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(SEQ_IMG_CACHE.0.lock().unwrap().is_empty());
+
+        // 情况 B：screenshot offer 发起解码后因 seq 变化失效，history 已借得独立 Arc<RawClipImgData> 仍可无重读完成解码
+        let offer_valid = Arc::new(AtomicBool::new(true));
+        let hist_reads = Arc::new(AtomicUsize::new(0));
+        let offer_entered = Arc::new(Barrier::new(2));
+        let offer_release = Arc::new(Barrier::new(2));
+        let (ov, oe, orl) = (Arc::clone(&offer_valid), Arc::clone(&offer_entered), Arc::clone(&offer_release));
+        let tb1 = std::thread::spawn(move || {
+            shared_decode_for_seq_with(
+                seq + 1,
+                None,
+                || ov.load(Ordering::SeqCst),
+                || ReadRawOutcome::Data(mk_raw(10)),
+                |_| { oe.wait(); orl.wait(); DecodeOutcome::Decoded(mk(10)) },
+            )
+        });
+        offer_entered.wait();
+        let hr = Arc::clone(&hist_reads);
+        let acquired = acquire_raw_for_seq_with(seq + 1, &|| true, || {
+            hr.fetch_add(1, Ordering::SeqCst);
+            ReadRawOutcome::TransientMiss
+        });
+        let hist_raw = match acquired {
+            AcquireRaw::Raw(r) => r,
+            _ => panic!("expected shared raw arc while offer is decoding"),
+        };
+        assert_eq!(hist_reads.load(Ordering::SeqCst), 0);
+        offer_valid.store(false, Ordering::SeqCst);
+        offer_release.wait();
+        assert!(tb1.join().unwrap().is_none());
+        let got_hist = shared_decode_for_seq_with(
+            seq + 1,
+            Some(hist_raw),
+            || true,
+            || { hist_reads.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::TransientMiss },
+            |_| DecodeOutcome::Decoded(mk(20)),
+        ).expect("history completes with cloned raw arc");
+        assert_eq!(got_hist.hash, 20);
+        assert_eq!(hist_reads.load(Ordering::SeqCst), 0);
+
+        // 情况 C：瞬时读取失败与瞬时解码回退失败均不写入负缓存，后续仍可重试成功
+        let miss = acquire_raw_for_seq_with(seq + 2, &|| true, || ReadRawOutcome::TransientMiss);
+        assert!(matches!(miss, AcquireRaw::CancelledOrTransient));
+        let retry = acquire_raw_for_seq_with(seq + 2, &|| true, || ReadRawOutcome::Data(mk_raw(30)));
+        assert!(matches!(retry, AcquireRaw::Raw(_)));
+        let tfail = shared_decode_for_seq_with(
+            seq + 2,
+            None,
+            || true,
+            || ReadRawOutcome::TransientMiss,
+            |_| DecodeOutcome::TransientFail,
+        );
+        assert!(tfail.is_none());
+        let retry_dec = shared_decode_for_seq_with(
+            seq + 2,
+            None,
+            || true,
+            || ReadRawOutcome::Data(mk_raw(30)),
+            |_| DecodeOutcome::Decoded(mk(31)),
+        ).expect("retry after transient decode fail");
+        assert_eq!(retry_dec.hash, 31);
+        clear_shared_clip_image_cache();
+
+        // 必须等第二个线程确实登记为等待者后再释放读取线程。固定休眠在高负载下会错过交接。
+        let wait_for_reader = |seq: u32| {
+            let start = std::time::Instant::now();
+            while !SEQ_IMG_CACHE.0.lock().unwrap().iter().any(|(s, state)|
+                *s == seq && matches!(state, SeqImgState::Reading(_, n) if *n > 0))
+            {
+                assert!(start.elapsed().as_secs() < 5, "no waiter for clipboard sequence {seq}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        // 情况 D：Reading 阶段 leader 失效时，已注册的 valid waiter 通过 Handoff 接管原始字节且不重读；双失效不残留缓存
+        let h_valid = Arc::new(AtomicBool::new(true));
+        let h_entered = Arc::new(Barrier::new(2));
+        let h_release = Arc::new(Barrier::new(2));
+        let h_reads = Arc::new(AtomicUsize::new(0));
+        let (hv, he, hr2, hcnt) = (Arc::clone(&h_valid), Arc::clone(&h_entered), Arc::clone(&h_release), Arc::clone(&h_reads));
+        let th1 = std::thread::spawn(move || {
+            acquire_raw_for_seq_with(seq + 3, &|| hv.load(Ordering::SeqCst), || {
+                hcnt.fetch_add(1, Ordering::SeqCst);
+                he.wait();
+                hr2.wait();
+                ReadRawOutcome::Data(mk_raw(44))
+            })
+        });
+        h_entered.wait();
+        let hcnt2 = Arc::clone(&h_reads);
+        let th2 = std::thread::spawn(move || {
+            acquire_raw_for_seq_with(seq + 3, &|| true, || {
+                hcnt2.fetch_add(1, Ordering::SeqCst);
+                ReadRawOutcome::TransientMiss
+            })
+        });
+        wait_for_reader(seq + 3);
+        h_valid.store(false, Ordering::SeqCst);
+        h_release.wait();
+        assert!(matches!(th1.join().unwrap(), AcquireRaw::CancelledOrTransient));
+        assert!(matches!(th2.join().unwrap(), AcquireRaw::Raw(_)));
+        assert_eq!(h_reads.load(Ordering::SeqCst), 1);
+        clear_shared_clip_image_cache();
+
+        // 情况 D2 (Astra 4a)：leader 在 Reading 阶段 valid_now=true，但仍有已注册 waiter 时须经由 Handoff，
+        // 即使 leader 随后在解码阶段失效，waiter 仍凭自己的 Arc 无重读完成解码
+        let d2_leader_valid = Arc::new(AtomicBool::new(true));
+        let d2_entered = Arc::new(Barrier::new(2));
+        let d2_release = Arc::new(Barrier::new(2));
+        let d2_reads = Arc::new(AtomicUsize::new(0));
+        let (lv, le, lr, lrc) = (Arc::clone(&d2_leader_valid), Arc::clone(&d2_entered), Arc::clone(&d2_release), Arc::clone(&d2_reads));
+        let td1 = std::thread::spawn(move || {
+            acquire_raw_for_seq_with(seq + 4, &|| lv.load(Ordering::SeqCst), || {
+                lrc.fetch_add(1, Ordering::SeqCst);
+                le.wait();
+                lr.wait();
+                ReadRawOutcome::Data(mk_raw(55))
+            })
+        });
+        d2_entered.wait();
+        let lrc2 = Arc::clone(&d2_reads);
+        let td2 = std::thread::spawn(move || {
+            acquire_raw_for_seq_with(seq + 4, &|| true, || {
+                lrc2.fetch_add(1, Ordering::SeqCst);
+                ReadRawOutcome::TransientMiss
+            })
+        });
+        wait_for_reader(seq + 4);
+        d2_release.wait();
+        let leader_raw = match td1.join().unwrap() {
+            AcquireRaw::Raw(r) => r,
+            _ => panic!("expected leader raw"),
+        };
+        let waiter_raw = match td2.join().unwrap() {
+            AcquireRaw::Raw(r) => r,
+            _ => panic!("expected waiter raw via handoff"),
+        };
+        assert_eq!(d2_reads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&leader_raw, &waiter_raw));
+        d2_leader_valid.store(false, Ordering::SeqCst);
+        let got_waiter = shared_decode_for_seq_with(
+            seq + 4,
+            Some(waiter_raw),
+            || true,
+            || { d2_reads.fetch_add(1, Ordering::SeqCst); ReadRawOutcome::TransientMiss },
+            |_| DecodeOutcome::Decoded(mk(55)),
+        ).expect("waiter completes despite invalidated leader");
+        assert_eq!(got_waiter.hash, 55);
+        assert_eq!(d2_reads.load(Ordering::SeqCst), 1);
+        clear_shared_clip_image_cache();
+
+        // 情况 E：parse_dib_header 应拒绝仅含文件头的截断未压缩 DIBV5
+        let mut trunc_v5 = vec![0u8; 124];
+        trunc_v5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        trunc_v5[4..8].copy_from_slice(&4i32.to_le_bytes());
+        trunc_v5[8..12].copy_from_slice(&4i32.to_le_bytes());
+        trunc_v5[12..14].copy_from_slice(&1u16.to_le_bytes());
+        trunc_v5[14..16].copy_from_slice(&32u16.to_le_bytes());
+        assert!(parse_dib_header(&trunc_v5).is_none());
+        let good_dib = bgra_to_dib(2, 2, &[0xFFu8; 2 * 2 * 4]).expect("good dib");
+        assert!(parse_dib_header(&good_dib).is_some());
+
+        // 情况 F：bump_clip_hist_gen 与 clear_clip_img_tasks 均作废 COPY_IMG_GEN、CLIP_IMG_HIST_GEN 并清空 FAILED_CLIP_IMG
+        let gen0 = COPY_IMG_GEN.load(Ordering::SeqCst);
+        let old_img = current_clip_img_gen();
+        let failure = || FailedClipImg { copy_gen: gen0, post_seq: clip_seq(), png: Arc::new(vec![1, 2, 3]) };
+        *FAILED_CLIP_IMG.lock().unwrap() = Some(failure());
+        let _ = bump_clip_hist_gen();
+        assert_ne!(COPY_IMG_GEN.load(Ordering::SeqCst), gen0);
+        assert_ne!(current_clip_img_gen(), old_img);
+        assert!(take_failed_clip_img().is_none());
+        // 清空后迟到的失败通知
+        *FAILED_CLIP_IMG.lock().unwrap() = Some(failure());
+        assert!(take_failed_clip_img().is_none());
+        // 仅关闭图片记录开关（clear_clip_img_tasks）不改文字历史代次，但作废在途图片采集代次
+        let hist_before = current_clip_hist_gen();
+        let img_before = current_clip_img_gen();
+        clear_clip_img_tasks();
+        assert_eq!(current_clip_hist_gen(), hist_before);
+        assert_ne!(current_clip_img_gen(), img_before);
+
+        // 情况 G (Astra #5)：存在瞬时读取失败时，剩余损坏候选不写入负缓存，
+        // 且持有同一共享 Arc 的第二并发消费方在剪贴板序号未变时能通过一次有界重读恢复成功
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        clear_shared_clip_image_cache();
+        let cur_seq = clip_seq();
+        let good_png = encode_png_from_bgra(2, 2, &[0xAAu8; 2 * 2 * 4]).expect("recovery png");
+        let trans_raw = Arc::new(RawClipImgData::new(
+            vec![RawImgCand::Png(vec![0u8; 8])],
+            0,
+            false,
+            true,
+            8,
+        ));
+        let got_none = shared_decode_for_seq_with(
+            cur_seq,
+            Some(Arc::clone(&trans_raw)),
+            || true,
+            || ReadRawOutcome::TransientMiss,
+            |raw| decode_raw_clip_img_with_fallback(cur_seq, raw, &|| true),
+        );
+        assert!(got_none.is_none());
+        assert!(SEQ_IMG_CACHE.0.lock().unwrap().is_empty(), "transient PNG read error must not poison negative cache");
+        if cur_seq != 0 {
+            let mut reread_calls = 0usize;
+            let recovered = decode_raw_clip_img_with_reader(cur_seq, &trans_raw, &|| true, |_, _| {
+                reread_calls += 1;
+                ReadRawOutcome::Data(Arc::new(RawClipImgData::new(
+                    vec![RawImgCand::Png(good_png.clone())],
+                    0,
+                    false,
+                    false,
+                    good_png.len(),
+                )))
+            });
+            assert_eq!(reread_calls, 1);
+            assert!(matches!(recovered, DecodeOutcome::Decoded(ref img) if img.w == 2 && img.h == 2));
+        }
+    }
+
+    #[test]
+    fn decode_clip_candidates_falls_back_from_corrupt_png_to_valid_png_and_dib() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        // 仅含签名与空 IEND 的 20 字节伪 PNG
+        let stub_png: Vec<u8> = [
+            &b"\x89PNG\r\n\x1a\n"[..],
+            &[0, 0, 0, 0],
+            b"IEND",
+            &[0xAE, 0x42, 0x60, 0x82],
+        ].concat();
+        assert_eq!(png_length(&stub_png), Some(20));
+        assert!(!png_looks_decodable(&stub_png));
+
+        let px = vec![0xFFu8; 4 * 4 * 4];
+        let valid_png = encode_png_from_bgra(4, 4, &px).expect("valid png");
+        assert!(png_looks_decodable(&valid_png));
+        let valid_dib = bgra_to_dib(4, 4, &px).expect("valid dib");
+
+        // 1) 伪 PNG 回退到有效 image/png
+        let got_png = decode_candidates_in_order_owned(HISTORY_PNG_LIMIT, vec![
+            RawImgCand::Png(stub_png.clone()),
+            RawImgCand::Png(valid_png.clone()),
+        ]).expect("fallback to valid png");
+        assert_eq!((got_png.w, got_png.h), (4, 4));
+
+        // 2) 含合法 IHDR/IDAT/IEND 头但 IDAT 数据损坏的 PNG 回退到有效 CF_DIB
+        let mut corrupt_idat = valid_png;
+        if let Some(pos) = corrupt_idat.windows(4).position(|w| w == b"IDAT") {
+            let idx = pos + 4;
+            if idx < corrupt_idat.len() { corrupt_idat[idx] ^= 0xFF; }
+        }
+        assert!(png_looks_decodable(&corrupt_idat));
+        let got_dib = decode_candidates_in_order_owned(HISTORY_PNG_LIMIT, vec![
+            RawImgCand::Png(stub_png),
+            RawImgCand::Png(corrupt_idat),
+            RawImgCand::Dib(valid_dib),
+        ]).expect("fallback to valid dib");
+        assert_eq!((got_dib.w, got_dib.h), (4, 4));
+    }
+
+    #[test]
+    fn queued_clip_image_with_preloaded_bytes_survives_clipboard_seq_change() {
+        use std::sync::Arc;
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let _serial = SEQ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_shared_clip_image_cache();
+        let px = vec![0x80u8; 2 * 2 * 4];
+        let png = encode_png_from_bgra(2, 2, &px).expect("png");
+        let raw = Arc::new(RawClipImgData::new(
+            vec![RawImgCand::Png(png)],
+            0,
+            false,
+            false,
+            0,
+        ));
+        let stale_seq = clip_seq().wrapping_add(0x12345).max(1);
+        let img = shared_clip_image_for_hist_job(stale_seq, Some(raw), current_clip_hist_gen(), current_clip_img_gen())
+            .expect("preloaded raw survives seq change");
+        assert_eq!((img.w, img.h), (2, 2));
+        clear_shared_clip_image_cache();
+
+        // 有界队列应同时受条数 (2) 与字节上限 (48 MiB) 约束
+        let mk_job = |seq: u32, byte_len: usize| ImgDecodeJob {
+            seq,
+            order: seq as u64,
+            hist_gen: 1,
+            img_gen: 1,
+            ui: 0,
+            raw: Some(Arc::new(RawClipImgData::new(vec![], 0, false, false, byte_len))),
+        };
+        let mut q = std::collections::VecDeque::new();
+        assert!(!push_img_decode_job_to(&mut q, mk_job(99, CLIP_IMG_SINGLE_JOB_CAP + 1)));
+        assert!(q.is_empty());
+        assert!(push_img_decode_job_to(&mut q, mk_job(1, 30 << 20)));
+        assert!(push_img_decode_job_to(&mut q, mk_job(2, 30 << 20)));
+        assert_eq!(q.iter().map(|j| j.seq).collect::<Vec<_>>(), vec![2]);
+        assert!(push_img_decode_job_to(&mut q, mk_job(3, 10 << 20)));
+        assert!(push_img_decode_job_to(&mut q, mk_job(4, 10 << 20)));
+        assert_eq!(q.iter().map(|j| j.seq).collect::<Vec<_>>(), vec![3, 4]);
+    }
+
+    #[test]
+    fn large_4k_image_capture_and_copy_back_preserve_exact_dimensions() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let (w, h) = (4096u32, 2160u32);
+        // 1) 4096x2160 32bpp DIB（原始像素 33.75 MiB > 旧 32 MiB 误判阈值）：捕获与回写均保持 1:1 原图尺寸
+        let mut grad = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            let row = &mut grad[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
+            let v = (y & 0xFF) as u8;
+            for p in row.as_chunks_mut::<4>().0 {
+                p.copy_from_slice(&[v, 0x40, 0xA0, 0xFF]);
+            }
+        }
+        let dib = bgra_to_dib(w, h, &grad).expect("4k dib");
+        let from_dib = decode_dib_owned(dib, HISTORY_PNG_LIMIT).expect("4k dib decode");
+        assert_eq!((from_dib.w, from_dib.h), (w, h));
+        assert_eq!((from_dib.thumb_w, from_dib.thumb_h), (256, 135));
+        let (dw, dh, out_dib) = decode_png_to_dib(from_dib.png.as_slice()).expect("4k dib copy-back");
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(i32::from_le_bytes(out_dib[4..8].try_into().unwrap()), w as i32);
+        assert_eq!(i32::from_le_bytes(out_dib[8..12].try_into().unwrap()), h as i32);
+        assert_eq!(out_dib.len(), 40 + (w as usize) * (h as usize) * 4);
+        drop(grad);
+        drop(out_dib);
+
+        // 2) 4096x2160 且体积 > 8 MiB（旧 8 MiB 软降采样阈值）的 PNG：完整保留原 PNG 字节与 4096x2160 回写尺寸
+        let mut noisy = vec![0xFFu8; (w as usize) * (h as usize) * 4];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        // 填充约 12 MiB 不可压缩像素行，使 PNG 体积落在 10~15 MiB（> 8 MiB 且 <= 24 MiB）
+        for chunk in noisy[..((w as usize) * 800 * 4)].as_chunks_mut::<8>().0 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut b = state.to_le_bytes();
+            b[3] = 0xFF;
+            b[7] = 0xFF;
+            chunk.copy_from_slice(&b);
+        }
+        let big_png = encode_png_from_bgra(w, h, &noisy).expect("4k >8MiB png encode");
+        drop(noisy);
+        assert!(big_png.len() > (8 << 20), "expected > 8 MiB png, got {}", big_png.len());
+        let expected_len = big_png.len();
+        let expected_ptr = big_png.as_ptr();
+        let from_png = decode_png_owned(big_png).expect("4k >8MiB png decode");
+        assert_eq!((from_png.w, from_png.h), (w, h));
+        assert_eq!((from_png.thumb_w, from_png.thumb_h), (256, 135));
+        assert_eq!(from_png.png.len(), expected_len);
+        assert_eq!(from_png.png.as_ptr(), expected_ptr, "PNG buffer should move into Arc<Vec<u8>> without copying");
+        let (pw, ph, out_dib2) = decode_png_to_dib(from_png.png.as_slice()).expect("4k >8MiB copy-back");
+        assert_eq!((pw, ph), (w, h));
+        assert_eq!(i32::from_le_bytes(out_dib2[4..8].try_into().unwrap()), w as i32);
+        assert_eq!(i32::from_le_bytes(out_dib2[8..12].try_into().unwrap()), h as i32);
+    }
+
+    #[test]
+    fn pending_paste_requires_original_target_and_written_sequence() {
+        assert!(PasteTarget::new(0, 1).is_none());
+        assert!(PasteTarget::new(7, std::process::id()).is_none());
+        let target = PasteTarget::new(7, 123).unwrap();
+        assert!(target.matches(7, 123));
+        assert!(!target.matches(8, 123));
+        assert!(!target.matches(7, 124));
+        assert!(paste_is_current(81, 81, 3, 3));
+        assert!(!paste_is_current(81, 82, 3, 3));
+        assert!(!paste_is_current(81, 81, 3, 4));
+        assert!(!paste_is_current(0, 0, 3, 3));
+    }
+
+    #[test]
+    fn old_image_failure_cannot_replace_a_new_copy() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _serial = SEQ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let failure = || FailedClipImg {
+            copy_gen: COPY_IMG_GEN.load(SeqCst),
+            post_seq: clip_seq(),
+            png: std::sync::Arc::new(vec![42]),
+        };
+        *FAILED_CLIP_IMG.lock().unwrap() = Some(failure());
+        COPY_IMG_GEN.fetch_add(1, SeqCst);
+        assert!(take_failed_clip_img().is_none());
+        let mut external = failure();
+        external.post_seq = external.post_seq.wrapping_add(42);
+        *FAILED_CLIP_IMG.lock().unwrap() = Some(external);
+        assert!(take_failed_clip_img().is_none());
+    }
+
+    #[test]
+    fn large_screenshot_is_offered_but_not_saved_to_history() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let (w, h) = (4096u32, 2160u32);
+        let mut dib = vec![0u8; 40 + (w * h * 4) as usize];
+        dib[0] = 40;
+        dib[4..8].copy_from_slice(&w.to_le_bytes());
+        dib[8..12].copy_from_slice(&h.to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 32;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for px in dib[40..].chunks_exact_mut(4) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            px.copy_from_slice(&(state as u32).to_le_bytes());
+            px[3] = 255;
+        }
+        let mut raw = RawClipImgData::new(vec![RawImgCand::Dib(dib)], 0, false, false, 0);
+        raw.png_limit = OFFER_PNG_LIMIT;
+        let DecodeOutcome::Decoded(img) = decode_raw_clip_img_with_fallback(1, &raw, &|| true) else {
+            panic!("large DIB must still be available for the screenshot offer");
+        };
+        assert_eq!((img.w, img.h), (w, h));
+        assert!(img.png.len() > HISTORY_PNG_LIMIT);
+        assert!(!img.fits_history());
+        let png = decode_png_owned(img.png.as_ref().clone()).expect("large PNG offer");
+        assert!(!png.fits_history());
+    }
+
+    #[test]
+    fn self_clip_seq_recorded_only_for_winv_writeback() {
+        let prev = LAST_SELF_CLIP_SEQ.swap(0, std::sync::atomic::Ordering::SeqCst);
+        record_self_clip_seq(0x1234_5678, false);
+        assert!(!is_self_clip_seq(0x1234_5678));
+        record_self_clip_seq(0x1234_5679, true);
+        assert!(is_self_clip_seq(0x1234_5679));
+        LAST_SELF_CLIP_SEQ.store(prev, std::sync::atomic::Ordering::SeqCst);
     }
 }

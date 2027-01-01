@@ -153,7 +153,7 @@ function dialog(title,items) {
   return new Promise(resolve=>{
     const finish=v=>{overlay=null;renderPanel();resolve(v);};
     const body=[{tag:"title",text:title},...items.map((v,i)=>({tag:"button",text:v.title??S(v),onClick:()=>finish(v.value??i)})),
-      {tag:"button",text:i.lang==="zh"?"取消":"Cancel",onClick:()=>finish(null)}];
+      {tag:"button",text:i.cancel??(i.lang==="zh"||i.lang==="zh-TW"?"取消":"Cancel"),onClick:()=>finish(null)}];
     overlay={finish,body};renderPanel();
   });
 }

@@ -1,5 +1,5 @@
-/** DeskGlaze API 11. Add a triple-slash reference to this file in main.js. */
-type DGPermission = 'net'|'run'|'window'|'media'|'layer'|'layout'|'ipc'|'bus'|'audio'|'clipboard'|'apps'|'files'|'wallpaper'|'island'|'notifications'|'manage'|'devices'|'sound'|'calendar'|'spectrum';
+/** DeskGlaze API 12. Add a triple-slash reference to this file in main.js. */
+type DGPermission = 'net'|'run'|'window'|'media'|'layer'|'layout'|'ipc'|'bus'|'audio'|'clipboard'|'apps'|'files'|'wallpaper'|'island'|'notifications'|'manage'|'devices'|'sound'|'calendar'|'spectrum'|'waveform';
 type DGAction = {act:string;text:string};
 type DGItem = {text?:string; compactText?:string; priority?:number; sub?:string; icon?:string; color?:string; act?:string; value?:string|number; open?:string; args?:string; [k:string]:unknown};
 type DGActivity = DGItem & {level?:'active'|'urgent'|'passive'; bare?:boolean; w?:number; draw?:string[]};
@@ -44,7 +44,7 @@ type DGSurface = DGChrome & {page:DGSurfacePage;top:number;idle:string[];accent?
 type DGRegion = DGRect & ({act:string;bind?:never}|{bind:string;act?:never});
 type DGSnapshot = {version:1;surface?:DGSurface;provider:string;rev:number;focus:string;width:number;height:number;expanded:boolean;activities:(DGActivity & {id:string;canvas:boolean})[]};
 type DGFrame = DGChromeFrame & {rev:number;status?:string;bodyHeight?:number;body?:string[];controls?:DGRegion[];bg?:string;radius?:number;draw?:string[];compact?:string[];header?:string[];buttons?:(DGRect & {act:string})[]};
-type DGControl = DGItem & {tag?:string;type?:string;id?:string;children?:DGControl[];items?:unknown[];onClick?:(e:DGAction)=>void;draw?:string[]};
+type DGControl = DGItem & {tag?:string;type?:string;id?:string;panel_only?:boolean;children?:DGControl[];items?:unknown[];onClick?:(e:DGAction)=>void;draw?:string[]};
 type DGNotice={id?:string;title:string;sub?:string;icon?:string;sound?:string;actions?:{text:string;act:string}[]};
 type DGService={id:string;name:string;version:number};
 type DGSound={id:number;pause():Promise<void>;resume():Promise<void>;setVolume(value:number):Promise<void>;stop():Promise<void>};
@@ -56,16 +56,27 @@ type DGHandlers<T,C>={open?:(connection:C)=>void;message?:(data:T)=>void;close?:
 type DGAlarm=(event:{id:string;due:number})=>unknown;
 type DGAlarmOptions={missed?:'skip'|'fire'};
 type DGSlotRect=DGRect&{id:number;kind:string;name?:string};
-type DGSpace={w:number;h:number;scale:number;hz:number;full:boolean;idle:boolean;saver:boolean;dock?:DGRect&{pos:number;items?:DGSlotRect[]};bar?:DGRect&{low:boolean;parts?:DGSlotRect[]}};
+/** Drawn Dock plate in screen-local logical pixels, excluding the edge gap. Absent on older hosts and tiled Docks. */
+type DGDockPlate=DGRect&{radius:number};
+type DGSpace={w:number;h:number;scale:number;hz:number;full:boolean;idle:boolean;saver:boolean;dock?:DGRect&{pos:number;items?:DGSlotRect[];plate?:DGDockPlate};bar?:DGRect&{low:boolean;parts?:DGSlotRect[]}};
 type DGStats = Record<'cpu'|'mem'|'mem_used'|'mem_total'|'disk_free'|'battery',number|null>;
 type DGRect = {x:number;y:number;w:number;h:number};
 type DGMedia = {title:string;artist:string;playing:boolean;position:number;duration:number;lyric:string|null};
+/** 8–256 bands (default 64), 1–60 fps (default 60). Waveform requires both spectrum and waveform permissions. */
+type DGSpectrumOptions = {bands?:number;fps?:number;wave?:boolean};
+/** Levels in [0,1]. Wave contains 128 points in [-1,1] when enabled and permitted, otherwise []. */
+type DGSpectrumFrame = {seq:number;bands:number[];wave:number[];bass:number;mid:number;high:number;peak:number;silent:boolean};
+type DGLayerVisibility = {
+  name:string;screen:string;visible:boolean;covered:boolean;
+  reason:'visible'|'covered'|'hidden'|'displayOff'|'disconnected'|'fullscreen'|'game'|'removed';
+};
 type DGAudio = {state:[number,boolean]|null;outputs:[string,string,boolean][]};
 type DGLayer = Partial<DGRect> & DGTransform & {acceptDrop?:'files'[];draw?:string[];screen?:string;level?:'desktop'|'top';hit?:boolean;[k:string]:unknown};
 type DGEventMap = {
   act:DGAction; set:Record<string,string>; theme:{dark:boolean}; input:DGAction; islandState:DGSnapshot;
-  media:Pick<DGMedia,'title'|'artist'|'playing'>; search:{q:string;n:number}; window:{title:string;exe:string};
-  layer:{name:string;type:string;x:number;y:number;button:number;delta:number}; peer:{from:string;data:unknown};
+  media:Pick<DGMedia,'title'|'artist'|'playing'>&{hasCover:boolean;tone:string;dur:number}; search:{q:string;n:number}; window:{title:string;exe:string};
+  'media.progress':DGMedia|null; 'layer.visibility':DGLayerVisibility;
+  layer:{name:string;type:string;x?:number;y?:number;button?:number;delta?:number;covered?:boolean}; peer:{from:string;data:unknown};
   drop:{target:string;files:{id:number;name:string}[]};spectrum:number[];
   'system.lock':{};'system.unlock':{};'system.suspend':{};'system.resume':{};
   'app.started':{exe:string;id:number};'app.closed':{exe:string;id:number};
@@ -77,12 +88,14 @@ type DGEventMap = {
 declare const desk: {
   id:string;instance:string;lang:string;dark:boolean;api:number;settings:Record<string,string>;permissions:readonly DGPermission[];
   on<K extends keyof DGEventMap>(event:K,fn:(e:DGEventMap[K])=>unknown):()=>void;
+  on(event:'spectrum',options:DGSpectrumOptions,fn:(frame:DGSpectrumFrame)=>unknown):()=>void;
   on(event:string,fn:(e:any)=>unknown):()=>void;
   bar(value:DGItem|null):void;bar(name:string,value:DGItem|null):void;
   sub(text:string):void;menu(items:DGItem[]):void;panel(value:DGControl[]|DGControl):void;
   island(value:DGActivity|null):void;island(name:string,value:DGActivity|null):void;
   islandHost:{render(frame:DGFrame|null):void;onChange(fn:(s:DGSnapshot)=>void):()=>void;focus(id:string):Promise<boolean>};
   control(value:DGItem|null):void;layer:{(name:string,value:DGLayer|null):void;
+    onVisibility(fn:(state:DGLayerVisibility)=>void):()=>void;
     animate(name:string,to:DGTransform,options?:{duration?:number;fps?:number;easing?:'spring'|'out'|'smooth'|'linear'}):Promise<boolean>};
   animation:{cancel(name:string):void;sprite(name:string,o:{image:string;columns:number;rows?:number;fps?:number;loop?:boolean}):Promise<boolean>};
   sound:{play(name:string,opts?:DGSoundOptions):Promise<DGSound>;beep(tone?:'warning'|'error'|'info'):Promise<void>;stopAll():Promise<void>};
@@ -109,7 +122,13 @@ declare const desk: {
     disk(letter?:string):Promise<{free:number;total:number}>;screens():Promise<(DGRect&{id:string;dpi:number;hz:number;primary:boolean})[]>};
   devices:{brightness(value?:number):Promise<number|null>;microphoneMuted(muted?:boolean):Promise<boolean|null>;radio(device:'wifi'|'bluetooth',on:boolean):Promise<boolean>};
   audio:{sessions():Promise<{id:number;name:string;volume:number;mute:boolean;active:boolean}[]>;setSession(id:number,opts:{volume?:number;mute?:boolean}):Promise<boolean>;get():Promise<DGAudio>;set(opts:{volume?:number;mute?:boolean}):Promise<DGAudio>;output(id:string):Promise<boolean>};
-  media:{onSpectrum(fn:(bands:number[])=>void):()=>void;get():Promise<DGMedia|null>;on(fn:(state:DGEventMap['media'])=>void):()=>void;cover():Promise<{width:number;pixels:number[]}|null>;seek(fraction:number):Promise<boolean>;playPause():void;next():void;previous():void};
+  media:{
+    onSpectrum(fn:(bands:number[])=>void):()=>void;
+    onSpectrum(options:DGSpectrumOptions,fn:(frame:DGSpectrumFrame)=>void):()=>void;
+    /** Initial snapshot, playback changes and a tick each second while playing. Times in seconds. */
+    onProgress(fn:(media:DGMedia|null)=>void):()=>void;
+    get():Promise<DGMedia|null>;on(fn:(state:DGEventMap['media'])=>void):()=>void;cover():Promise<{width:number;pixels:number[]}|null>;seek(fraction:number):Promise<boolean>;playPause():void;next():void;previous():void
+  };
   apps:{list():Promise<{id:string;name:string}[]>;launch(id:string):Promise<boolean>};
   windows:{list():Promise<{id:string;title:string;exe:string}[]>;activate(id:string):Promise<boolean>;minimize(id:string):Promise<boolean>;maximize(id:string):Promise<boolean>;restore(id:string):Promise<boolean>;move(id:string,rect:DGRect):Promise<boolean>};
   files:{readBytes(name:string):Promise<ArrayBuffer>;readDropped(id:number):Promise<ArrayBuffer>;writeBytes(name:string,data:ArrayBuffer|ArrayBufferView):Promise<void>;chooseFolder():Promise<boolean>;releaseFolder():Promise<void>;list():Promise<string[]>;readSelected(name:string):Promise<string>;readText(name:string):Promise<string>;writeText(name:string,value:string):Promise<void>};

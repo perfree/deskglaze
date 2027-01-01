@@ -13,7 +13,7 @@ impl Grant {
             "choose"=>{
                 let Ok(mut root)=self.0.try_lock() else {return Err("picker busy".into())};
                 *root=None;
-                let label=if crate::lang::zh(){format!("允许插件 {id} 在本次运行期间读取所选目录中的文件")}else{format!("Allow {id} to read files in this folder for this session")};
+                let label=t!("plugin.folder.ask", id);
                 let pick=||->windows::core::Result<PathBuf>{
                     unsafe {
                         let dialog:IFileOpenDialog=CoCreateInstance(&FileOpenDialog,None,CLSCTX_ALL)?;

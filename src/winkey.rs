@@ -20,7 +20,7 @@ pub fn double_vk(m: u8) -> VIRTUAL_KEY { VIRTUAL_KEY(0xE9 + m as u16) }
 /// 注册时要带的修饰键：双击 Win 的键是在 Win 还按着时补发的，不写上就对不上；其他的都在松开之后才补发
 pub fn double_mod(m: u8) -> HOT_KEY_MODIFIERS { if m == 3 { MOD_WIN } else { HOT_KEY_MODIFIERS(0) } }
 /// 自己补发的按键带上这个记号，钩子见到就放行
-const MARK: usize = 0x4447_574B;
+pub(crate) const MARK: usize = 0x4447_574B;
 /// 双击修饰键的单次按下上限和两次松开最大间隔（毫秒）
 const TAP_MS: u64 = 350;
 const DOUBLE_MS: u64 = 400;
@@ -31,8 +31,207 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn test_hook_ready() -> bool { THREAD.load(SeqCst) != 0 }
 static WIN_SOLO: AtomicBool = AtomicBool::new(false);
 static NUMBERS: AtomicU32 = AtomicU32::new(0);
+static WIN_V: AtomicBool = AtomicBool::new(false);
+static WINV_OPEN: AtomicBool = AtomicBool::new(false);
+static WINV_OPENING_UNTIL: AtomicU64 = AtomicU64::new(0);
+static WINV_SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
+static WINV_SNAP_VALID: AtomicBool = AtomicBool::new(false);
+static WINV_SNAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WINV_SNAP_IDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// WM_WINV 消息子类型（搭配进程内 ID 精确匹配队列条目与代际，防止已取消消息消费新请求）
+pub const WINV_MSG_OPEN: usize = 1;
+pub const WINV_MSG_KEY: usize = 2;
+
+fn next_nonzero_id(c: &AtomicUsize) -> usize {
+    loop {
+        let id = c.fetch_add(1, SeqCst);
+        if id != 0 { return id; }
+    }
+}
+
+// Win+V 打开请求 FIFO 队列与代际：关联每次 WM_WINV(OPEN) 与按下瞬间的前台目标，取消后旧消息不得重开或出队新请求
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WinVOpenReq {
+    id: usize,
+    pub gen: u64,
+    pub toggle_close: bool,
+    pub fg_hwnd: isize,
+    pub fg_pid: u32,
+}
+static WINV_OPEN_GEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_WINV_OPEN_REQ: AtomicUsize = AtomicUsize::new(1);
+static WINV_OPEN_QUEUE: std::sync::LazyLock<std::sync::Mutex<std::collections::VecDeque<WinVOpenReq>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(4)));
+const WINV_OPEN_QUEUE_CAP: usize = 8;
+
+pub fn current_winv_open_gen() -> u64 {
+    WINV_OPEN_GEN.load(SeqCst)
+}
+
+fn push_winv_open_req(expected_gen: u64, toggle_close: bool, fg_hwnd: isize, fg_pid: u32) -> Option<(usize, u64)> {
+    let mut q = WINV_OPEN_QUEUE.try_lock().ok()?;
+    if WINV_OPEN_GEN.load(SeqCst) != expected_gen || q.len() >= WINV_OPEN_QUEUE_CAP { return None; }
+    let id = next_nonzero_id(&NEXT_WINV_OPEN_REQ);
+    let prev_until = WINV_OPENING_UNTIL.load(SeqCst);
+    q.push_back(WinVOpenReq { id, gen: expected_gen, toggle_close, fg_hwnd, fg_pid });
+    WINV_OPENING_UNTIL.store(if !toggle_close { now_ms().saturating_add(300) } else { 0 }, SeqCst);
+    Some((id, prev_until))
+}
+
+fn rollback_winv_open_req(id: usize, expected_gen: u64, prev_until: u64) {
+    if let Ok(mut q) = WINV_OPEN_QUEUE.lock() {
+        if let Some(pos) = q.iter().rposition(|r| r.id == id) {
+            q.remove(pos);
+            if WINV_OPEN_GEN.load(SeqCst) == expected_gen {
+                WINV_OPENING_UNTIL.store(prev_until, SeqCst);
+            }
+        }
+    }
+}
+
+pub fn clear_winv_open_reqs() {
+    match WINV_OPEN_QUEUE.lock() {
+        Ok(mut q) => {
+            WINV_OPEN_GEN.fetch_add(1, SeqCst);
+            WINV_OPENING_UNTIL.store(0, SeqCst);
+            q.clear();
+        }
+        Err(_) => {
+            WINV_OPEN_GEN.fetch_add(1, SeqCst);
+            WINV_OPENING_UNTIL.store(0, SeqCst);
+        }
+    }
+}
+
+pub fn take_winv_open_req(id: usize) -> Option<WinVOpenReq> {
+    if id == 0 { return None; }
+    let mut q = WINV_OPEN_QUEUE.lock().ok()?;
+    let pos = q.iter().position(|r| r.id == id)?;
+    let req = q.remove(pos)?;
+    let cur_gen = WINV_OPEN_GEN.load(SeqCst);
+    (req.gen == cur_gen).then_some(req)
+}
+
+// 按键捕获队列：统一用非零 ID + 代际精确匹配每次 WM_WINV(KEY) 数字直选与翻页消息
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinVKeyCapture {
+    NotRendered,
+    ClipId(u64),
+    OutOfRange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinVKeyEvent {
+    Pick { slot: usize, capture: WinVKeyCapture },
+    Page { next: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipKeyAction {
+    Pick(usize),
+    Page(bool),
+}
+
+struct WinVCaptureEntry {
+    id: usize,
+    gen: u64,
+    ev: WinVKeyEvent,
+}
+
+static WINV_CAPTURE_GEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_WINV_CAPTURE: AtomicUsize = AtomicUsize::new(1);
+static WINV_KEY_CAPTURES: std::sync::LazyLock<std::sync::Mutex<std::collections::VecDeque<WinVCaptureEntry>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(8)));
+const WINV_CAPTURE_CAP: usize = 32;
+
+pub fn set_winv_snapshot(ids: [u64; 6], count: usize) {
+    WINV_SNAP_SEQ.fetch_add(1, SeqCst);
+    let n = count.min(6);
+    for (i, slot) in WINV_SNAP_IDS.iter().enumerate() {
+        slot.store(if i < n { ids[i] } else { 0 }, SeqCst);
+    }
+    WINV_SNAP_COUNT.store(n, SeqCst);
+    WINV_SNAP_VALID.store(true, SeqCst);
+    WINV_SNAP_SEQ.fetch_add(1, SeqCst);
+}
+
+/// 仅清空已绘制快照（保留待 UI 消费的按键捕获队列，避免快速 Win+V -> 1 丢失）
+pub fn clear_winv_snapshot() {
+    WINV_SNAP_SEQ.fetch_add(1, SeqCst);
+    WINV_SNAP_VALID.store(false, SeqCst);
+    WINV_SNAP_COUNT.store(0, SeqCst);
+    for slot in &WINV_SNAP_IDS { slot.store(0, SeqCst); }
+    WINV_SNAP_SEQ.fetch_add(1, SeqCst);
+}
+
+/// 递增代际并清空尚未消费的按键捕获队列（会话退出、关闭钩子或切换提供者时调用）
+pub fn clear_winv_captures() {
+    match WINV_KEY_CAPTURES.lock() {
+        Ok(mut q) => {
+            WINV_CAPTURE_GEN.fetch_add(1, SeqCst);
+            q.clear();
+        }
+        Err(_) => {
+            WINV_CAPTURE_GEN.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+fn push_winv_key_event(expected_gen: u64, ev: WinVKeyEvent) -> Option<usize> {
+    let mut q = WINV_KEY_CAPTURES.try_lock().ok()?;
+    // 队列满或代际已变时直接拒绝新按键而非淘汰旧捕获，防止 WM_WINV(KEY) 与捕获错位
+    if WINV_CAPTURE_GEN.load(SeqCst) != expected_gen || q.len() >= WINV_CAPTURE_CAP {
+        return None;
+    }
+    let cid = next_nonzero_id(&NEXT_WINV_CAPTURE);
+    q.push_back(WinVCaptureEntry { id: cid, gen: expected_gen, ev });
+    Some(cid)
+}
+
+fn rollback_winv_capture(cid: usize) {
+    if let Ok(mut q) = WINV_KEY_CAPTURES.lock() {
+        if let Some(pos) = q.iter().rposition(|e| e.id == cid) {
+            q.remove(pos);
+        }
+    }
+}
+
+fn capture_winv_slot_at_keydown(slot: usize) -> WinVKeyCapture {
+    if slot >= 6 { return WinVKeyCapture::OutOfRange; }
+    for _ in 0..2 {
+        let s1 = WINV_SNAP_SEQ.load(SeqCst);
+        if s1 & 1 != 0 { continue; }
+        let valid = WINV_SNAP_VALID.load(SeqCst);
+        let count = WINV_SNAP_COUNT.load(SeqCst);
+        let id = if valid && slot < count { WINV_SNAP_IDS[slot].load(SeqCst) } else { 0 };
+        let s2 = WINV_SNAP_SEQ.load(SeqCst);
+        if s1 == s2 {
+            return if !valid {
+                WinVKeyCapture::NotRendered
+            } else if slot < count && id != 0 {
+                WinVKeyCapture::ClipId(id)
+            } else {
+                WinVKeyCapture::OutOfRange
+            };
+        }
+    }
+    WinVKeyCapture::OutOfRange
+}
+
+pub fn take_winv_key_event(cid: usize) -> Option<WinVKeyEvent> {
+    if cid == 0 { return None; }
+    let mut q = WINV_KEY_CAPTURES.lock().ok()?;
+    let pos = q.iter().position(|e| e.id == cid)?;
+    let entry = q.remove(pos)?;
+    let cur_gen = WINV_CAPTURE_GEN.load(SeqCst);
+    (entry.gen == cur_gen).then_some(entry.ev)
+}
 static DOCK_SLOTS: std::sync::Mutex<Vec<(RECT, usize)>> = std::sync::Mutex::new(Vec::new());
-thread_local! { static OWNED_DIGITS: Cell<u32> = const { Cell::new(0) }; }
+thread_local! {
+    static OWNED_DIGITS: Cell<u32> = const { Cell::new(0) };
+    static OWNED_V: Cell<bool> = const { Cell::new(false) };
+    static OWNED_CLIP_KEYS: Cell<u32> = const { Cell::new(0) };
+}
 
 pub fn dock_slots(slots: Vec<(RECT, usize)>) { *DOCK_SLOTS.lock().unwrap() = slots; }
 
@@ -66,12 +265,119 @@ fn dock_key(slot: usize, down: bool, held: bool, on: impl Fn(VIRTUAL_KEY) -> boo
     unsafe { SendInput(&mask, size_of::<INPUT>() as i32); }
     true
 }
+
+/// 剪贴板 Win+V 展开期间直选与翻页键映射：(位掩码, 动作)
+fn clip_key_bit(vk: VIRTUAL_KEY) -> Option<(u32, ClipKeyAction)> {
+    match vk {
+        VIRTUAL_KEY(c @ 0x31..=0x36) => {
+            let slot = (c - 0x31) as usize;
+            Some((1u32 << slot, ClipKeyAction::Pick(slot)))
+        }
+        VK_LEFT => Some((1u32 << 6, ClipKeyAction::Page(false))),
+        VK_PRIOR => Some((1u32 << 7, ClipKeyAction::Page(false))),
+        VK_RIGHT => Some((1u32 << 8, ClipKeyAction::Page(true))),
+        VK_NEXT => Some((1u32 << 9, ClipKeyAction::Page(true))),
+        _ => None,
+    }
+}
+
+fn send_mask_tap() {
+    let mask = [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT { r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: MASK, dwFlags: flags, dwExtraInfo: MARK, ..Default::default() } } });
+    unsafe { SendInput(&mask, size_of::<INPUT>() as i32); }
+}
+
+fn now_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+fn winv_accepts_key(open: bool, is_digit: bool, opening_until: u64, now: u64) -> bool {
+    open || (is_digit && now < opening_until)
+}
+
+fn win_v_key(vk: VIRTUAL_KEY, down: bool, held: bool, on: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    if vk != VK_V { return false; }
+    if OWNED_V.get() {
+        if !down { OWNED_V.set(false); }
+        return true;
+    }
+    if !down || held || !WIN_V.load(SeqCst) || !(on(VK_LWIN) ^ on(VK_RWIN))
+        || [VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT].into_iter().any(on)
+        || is_ui_hung_now() { return false; }
+    let gen_before = WINV_OPEN_GEN.load(SeqCst);
+    let fg_snap = FgSnap::capture();
+    // 副屏全屏刚切回前台尚未完成延迟刷新时（无论当前是否已展开），直接放行给系统 Win+V
+    if is_fg_fullscreen_for(fg_snap.as_ref()) { return false; }
+    let ui = HWND(TARGET.load(SeqCst) as _);
+    let was_open = WINV_OPEN.load(SeqCst);
+    let (fg_hwnd, fg_pid) = if !was_open {
+        match fg_snap.as_ref() {
+            Some(s) => {
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(s.hwnd, Some(&mut pid)); }
+                (s.hwnd.0 as isize, pid)
+            }
+            None => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+    let Some((req_id, prev_until)) = push_winv_open_req(gen_before, was_open, fg_hwnd, fg_pid) else { return false };
+    if unsafe { PostMessageW(Some(ui), crate::WM_WINV, WPARAM(WINV_MSG_OPEN), LPARAM(req_id as isize)) }.is_err() {
+        rollback_winv_open_req(req_id, gen_before, prev_until);
+        return false;
+    }
+    OWNED_V.set(true);
+    SOLO.set(false);
+    send_mask_tap();
+    true
+}
+
+fn reset_owned_v_on_win_edge(vk: VIRTUAL_KEY, down: bool, held: bool) {
+    // 仅在新一轮物理 Win 按下时兜底清理可能遗留的 OWNED_V；松开 Win 时保留归属直到对应 V 松开
+    if (vk == VK_LWIN || vk == VK_RWIN) && down && !held {
+        OWNED_V.set(false);
+    }
+}
+
+fn clip_open_key(vk: VIRTUAL_KEY, down: bool, held: bool, on: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    let Some((bit, action)) = clip_key_bit(vk) else { return false };
+    let is_digit = matches!(action, ClipKeyAction::Pick(_));
+    let owned = OWNED_CLIP_KEYS.get();
+    if owned & bit != 0 {
+        if !down { OWNED_CLIP_KEYS.set(owned & !bit); }
+        return true;
+    }
+    if !down || held || !winv_accepts_key(WINV_OPEN.load(SeqCst), is_digit, WINV_OPENING_UNTIL.load(SeqCst), now_ms()) { return false; }
+    if [VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT].into_iter().any(&on) || is_ui_hung_now() { return false; }
+    let win_held = on(VK_LWIN) || on(VK_RWIN);
+    // 方向键/翻页键在按住 Win 时放行给系统窗口贴靠；数字 1–6 允许按完 Win+V 尚未松开 Win 时连续直选
+    if !is_digit && win_held { return false; }
+    let gen_before = WINV_CAPTURE_GEN.load(SeqCst);
+    let ev = match action {
+        ClipKeyAction::Pick(slot) => WinVKeyEvent::Pick { slot, capture: capture_winv_slot_at_keydown(slot) },
+        ClipKeyAction::Page(next) => WinVKeyEvent::Page { next },
+    };
+    let Some(cid) = push_winv_key_event(gen_before, ev) else { return false };
+    let ui = HWND(TARGET.load(SeqCst) as _);
+    if unsafe { PostMessageW(Some(ui), crate::WM_WINV, WPARAM(WINV_MSG_KEY), LPARAM(cid as isize)) }.is_err() {
+        rollback_winv_capture(cid);
+        return false;
+    }
+    OWNED_CLIP_KEYS.set(owned | bit);
+    if win_held {
+        SOLO.set(false);
+        send_mask_tap();
+    }
+    true
+}
 static DOUBLE_UI: AtomicIsize = AtomicIsize::new(0);
 static DOUBLE_IDS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static DOUBLE_SIG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static DOUBLE_VIA_HK: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 static DOUBLE_GEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static ALTTAB_ON: AtomicBool = AtomicBool::new(false);
+static HELPER: AtomicBool = AtomicBool::new(false);
 static SKIP_FULL: AtomicBool = AtomicBool::new(false);
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static ALT_GEN: AtomicUsize = AtomicUsize::new(0);
@@ -235,7 +541,8 @@ fn is_ui_hung_now() -> bool {
     let hung_api = unsafe { IsHungAppWindow(target) }.as_bool();
     is_ui_unresponsive(
         unsafe { GetTickCount64() },
-        UI_ALIVE_MS.load(SeqCst),
+        // 助手和 UI 不在一个进程，UI 的周期心跳不可见。只看目标窗口和队列应答超时。
+        if HELPER.load(SeqCst) { 0 } else { UI_ALIVE_MS.load(SeqCst) },
         PENDING_STEP_AT.load(SeqCst),
         hung_api,
     )
@@ -610,7 +917,7 @@ fn push_alttab_ev(ev: AltTabEv) -> bool {
     let mut q = ALT_QUEUE.lock().unwrap();
     if !q.push(ev) { return false; }
     PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
-    let ok = unsafe { PostMessageW(Some(HWND(t as _)), crate::WM_ALTTAB, WPARAM(0), LPARAM(0)).is_ok() };
+    let ok = unsafe { PostMessageW(Some(HWND(t as _)), crate::WM_ALTTAB, WPARAM(HELPER.load(SeqCst) as usize), LPARAM(0)).is_ok() };
     if !ok {
         q.rollback_back(ev);
         PENDING_STEP_AT.store(q.pending_step_at(), SeqCst);
@@ -724,6 +1031,15 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 // 没能补发时放行原来的松开，绝不让 Win 键卡在按下状态
                 if tap && release(vk) { return LRESULT(1); }
             }
+            if k.flags.0 & LLKHF_INJECTED.0 == 0 {
+                reset_owned_v_on_win_edge(vk, down, held);
+            }
+            if k.flags.0 & LLKHF_INJECTED.0 == 0 && win_v_key(vk, down, held, on) {
+                return LRESULT(1);
+            }
+            if k.flags.0 & LLKHF_INJECTED.0 == 0 && clip_open_key(vk, down, held, on) {
+                return LRESULT(1);
+            }
             if k.flags.0 & LLKHF_INJECTED.0 == 0 && number_slot(k.vkCode).is_some_and(|slot| dock_key(slot, down, held, on)) {
                 return LRESULT(1);
             }
@@ -764,8 +1080,12 @@ unsafe extern "system" fn hook(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let prev_mode = ALT_MODE.get();
                 let fg_snap = if fresh_alt_tab && alt_seen_down && !ui_hung { FgSnap::capture() } else { None };
                 let sys_switcher_fg = fg_snap.as_ref().is_some_and(FgSnap::is_system_switcher);
+                // 助手不参与普通窗口的切换。面板取得前台后，原来的助手会话继续到 Alt 松开。
+                let helper_pass = fresh_alt_tab && prev_mode == AltMode::Idle && HELPER.load(SeqCst)
+                    && (k.flags.0 & LLKHF_INJECTED.0 != 0 || !fg_snap.as_ref().is_some_and(|s| crate::admin::elevated_window(s.hwnd)));
                 let yield_system = fresh_alt_tab
                     && (!alt_seen_down
+                        || helper_pass
                         || ui_hung
                         || sys_switcher_fg
                         || (SKIP_FULL.load(SeqCst) && prev_mode == AltMode::Idle && is_fg_fullscreen_for(fg_snap.as_ref())));
@@ -915,7 +1235,7 @@ fn alt_tap() -> bool {
 }
 
 fn sync_hook(quiet: bool) {
-    let want = WIN_SOLO.load(SeqCst) || NUMBERS.load(SeqCst) != 0 || DOUBLE_IDS.iter().any(|id| id.load(SeqCst) != 0) || ALTTAB_ON.load(SeqCst);
+    let want = WIN_SOLO.load(SeqCst) || NUMBERS.load(SeqCst) != 0 || WIN_V.load(SeqCst) || DOUBLE_IDS.iter().any(|id| id.load(SeqCst) != 0) || ALTTAB_ON.load(SeqCst);
     let id = THREAD.load(SeqCst);
     if want == (id != 0) { return; }
     if !want {
@@ -948,6 +1268,8 @@ fn sync_hook(quiet: bool) {
         CUR_SESSION.set(0);
         ENDED_SESSION.set(0);
         let _ = UnhookWindowsHookEx(h);
+        OWNED_V.set(false);
+        OWNED_CLIP_KEYS.set(0);
     });
     THREAD.store(rx.recv().unwrap_or(0), SeqCst);
 }
@@ -974,10 +1296,49 @@ pub fn configure(win: bool, ui: isize, doubles: &[(u8, usize, bool, u64)], numbe
     sync_hook(quiet);
 }
 
+/// 当前 Win+V 全局钩子是否真的安装并运行中
+pub fn is_win_v_active() -> bool {
+    WIN_V.load(SeqCst) && THREAD.load(SeqCst) != 0
+}
+
+/// 开关 Win+V 打开灵动岛剪贴板监听；返回钩子线程是否成功处于目标激活状态
+pub fn set_win_v(on: bool, quiet: bool) -> bool {
+    let prev = WIN_V.swap(on, SeqCst);
+    if !on {
+        WINV_OPEN.store(false, SeqCst);
+        cancel_winv_opening();
+        clear_winv_snapshot();
+        clear_winv_captures();
+    }
+    if prev != on || (on && THREAD.load(SeqCst) == 0) {
+        sync_hook(quiet);
+    }
+    if on && THREAD.load(SeqCst) == 0 {
+        WIN_V.store(false, SeqCst);
+        return false;
+    }
+    true
+}
+
+/// 显式取消正在排队等待 UI 处理的 Win+V 展开窗口并作废已排队的 WM_WINV(OPEN) 请求
+pub fn cancel_winv_opening() {
+    clear_winv_open_reqs();
+}
+
+/// 标记灵动岛剪贴板是否正由 Win+V 展开；仅在建立会话时清除 opening 窗口，避免无关刷新误清排队按键
+pub fn set_winv_open(on: bool) {
+    if on {
+        WINV_OPENING_UNTIL.store(0, SeqCst);
+        WINV_OPEN.store(true, SeqCst);
+    } else {
+        WINV_OPEN.store(false, SeqCst);
+    }
+}
+
 /// 开关 Alt+Tab 窗口切换监听
 pub fn set_alt_tab(on: bool, quiet: bool) {
     clear_alttab_queue();
-    if on { ui_heartbeat(); }
+    if on && !HELPER.load(SeqCst) { ui_heartbeat(); }
     let prev = ALTTAB_ON.swap(on, SeqCst);
     if prev != on {
         ALT_GEN.fetch_add(1, SeqCst);
@@ -988,10 +1349,65 @@ pub fn set_alt_tab(on: bool, quiet: bool) {
 pub fn set_alt_tab_skip_full(on: bool) { SKIP_FULL.store(on, SeqCst); }
 pub fn set_target(ctl: HWND) { TARGET.store(ctl.0 as isize, SeqCst); }
 
+pub fn helper_target(main: HWND) {
+    HELPER.store(true, SeqCst);
+    set_target(main);
+}
+
+pub fn helper_switch(on: bool, skip_full: bool) {
+    set_alt_tab_skip_full(skip_full);
+    if ALTTAB_ON.load(SeqCst) != on { set_alt_tab(on, true); }
+}
+
+// 进程间只约定六种操作。主程序自己分配会话编号，和普通快切共用去重及取消逻辑。
+fn switch_code(ev: AltTabEv) -> usize {
+    match ev {
+        AltTabEv::Step { delta, is_new, .. } => 1 + usize::from(delta < 0) + 2 * usize::from(!is_new),
+        AltTabEv::Up(_) => 5,
+        AltTabEv::Cancel(_) => 6,
+    }
+}
+
+pub fn take_helper_switch() -> usize {
+    let Some(ev) = pop_alttab_event() else { return 0 };
+    finish_alttab_event();
+    switch_code(ev)
+}
+
+fn helper_event(active: &mut u64, code: usize) -> Option<AltTabEv> {
+    match code {
+        1..=4 => {
+            if code > 2 && *active == 0 { return None; }
+            let is_new = code <= 2 || is_session_ended(*active);
+            if is_new { *active = next_session_id(); }
+            Some(AltTabEv::Step { sid: *active, is_new, delta: if code % 2 == 1 { 1 } else { -1 }, at: now_ms() })
+        }
+        5 | 6 if *active != 0 => {
+            let sid = std::mem::take(active);
+            Some(if code == 5 { AltTabEv::Up(sid) } else { AltTabEv::Cancel(sid) })
+        }
+        _ => None,
+    }
+}
+
+pub fn receive_helper_switch() -> Option<AltTabEv> {
+    thread_local! { static ACTIVE: Cell<u64> = const { Cell::new(0) }; }
+    if !ALTTAB_ON.load(SeqCst) { ACTIVE.set(0); return None; }
+    let mut active = ACTIVE.get();
+    let ev = helper_event(&mut active, crate::admin::take_switch());
+    ACTIVE.set(active);
+    ev
+}
+
 /// 退出前关闭所有监听并结束钩子线程
 pub fn stop() {
     clear_alttab_queue();
     NUMBERS.store(0, SeqCst);
+    WIN_V.store(false, SeqCst);
+    WINV_OPEN.store(false, SeqCst);
+    cancel_winv_opening();
+    clear_winv_snapshot();
+    clear_winv_captures();
     WIN_SOLO.store(false, SeqCst);
     for i in 0..4 {
         DOUBLE_IDS[i].store(0, SeqCst);
@@ -1029,6 +1445,51 @@ mod tests {
         assert!(dock_key(1, true, false, |_| false));
         assert!(dock_key(1, false, false, |_| false));
         assert!(!dock_key(1, false, false, |_| false));
+    }
+
+    #[test]
+    fn win_v_and_clip_keys_keep_down_up_symmetry() {
+        assert_eq!(clip_key_bit(VIRTUAL_KEY(0x31)), Some((1 << 0, ClipKeyAction::Pick(0))));
+        assert_eq!(clip_key_bit(VIRTUAL_KEY(0x36)), Some((1 << 5, ClipKeyAction::Pick(5))));
+        assert_eq!(clip_key_bit(VIRTUAL_KEY(0x37)), None);
+        assert_eq!(clip_key_bit(VK_LEFT), Some((1 << 6, ClipKeyAction::Page(false))));
+        assert_eq!(clip_key_bit(VK_RIGHT), Some((1 << 8, ClipKeyAction::Page(true))));
+        // Owned V 维持按下/松开对称
+        OWNED_V.set(true);
+        assert!(win_v_key(VK_V, true, true, |_| false));
+        assert!(win_v_key(VK_V, false, false, |_| false));
+        assert!(!win_v_key(VK_V, false, false, |_| false));
+        // 先松 Win、后松 V：Win Up 不提前清除 OWNED_V，后续 V 自动重复与 V Up 仍被对称吞掉
+        reset_owned_v_on_win_edge(VK_LWIN, true, false);
+        assert!(!OWNED_V.get());
+        OWNED_V.set(true);
+        reset_owned_v_on_win_edge(VK_LWIN, false, false);
+        assert!(OWNED_V.get());
+        assert!(win_v_key(VK_V, true, true, |_| false));
+        assert!(win_v_key(VK_V, false, false, |_| false));
+        assert!(!OWNED_V.get());
+        // 若锁屏等导致 V Up 丢失，下一轮物理 Win Down 兜底清理 OWNED_V（长按重复的 Win Down 不清）
+        OWNED_V.set(true);
+        reset_owned_v_on_win_edge(VK_LWIN, true, true);
+        assert!(OWNED_V.get());
+        reset_owned_v_on_win_edge(VK_LWIN, true, false);
+        assert!(!OWNED_V.get());
+        // 多键交叠（Right + Left 同时按下、交错松开）各自按位维持 Down/Up 对称，即使 WINV_OPEN 已关
+        WINV_OPEN.store(false, SeqCst);
+        OWNED_CLIP_KEYS.set((1 << 6) | (1 << 8));
+        assert!(clip_open_key(VK_RIGHT, true, true, |_| false));
+        assert!(clip_open_key(VK_LEFT, false, false, |_| false));
+        assert!(!clip_open_key(VK_LEFT, false, false, |_| false));
+        assert!(clip_open_key(VK_RIGHT, false, false, |_| false));
+        assert!(!clip_open_key(VK_RIGHT, false, false, |_| false));
+        assert_eq!(OWNED_CLIP_KEYS.get(), 0);
+        // 有 Ctrl/Shift/Alt 修饰键时不拦截 1..6；按住 Win 时方向键放行给系统窗口贴靠
+        WINV_OPEN.store(true, SeqCst);
+        assert!(!clip_open_key(VIRTUAL_KEY(0x31), true, false, |k| k == VK_LCONTROL));
+        assert!(!clip_open_key(VIRTUAL_KEY(0x31), true, false, |k| k == VK_LSHIFT));
+        assert!(!clip_open_key(VK_LEFT, true, false, |k| k == VK_LWIN));
+        assert!(!clip_open_key(VK_RIGHT, true, false, |k| k == VK_RWIN));
+        WINV_OPEN.store(false, SeqCst);
     }
 
     #[test]
@@ -1086,6 +1547,20 @@ mod tests {
         assert_eq!(run(&[(Some(0), true, false, 0), (Some(0), false, false, 40), (Some(0), true, false, 100), (Some(0), false, false, 140), (Some(0), true, false, 200), (Some(0), false, false, 240), (Some(0), true, false, 300), (Some(0), false, false, 340)], 1), [0, 0]);
         // Ctrl 后接 Alt 不触发
         assert!(run(&[(Some(0), true, false, 0), (Some(0), false, false, 40), (Some(1), true, false, 100), (Some(1), false, false, 140)], 0b11).is_empty());
+    }
+
+    #[test]
+    fn helper_switch_actions_are_scoped_to_a_local_session() {
+        let mut active = 0;
+        for code in [0, 3, 4, 5, 6, 7, usize::MAX] { assert!(helper_event(&mut active, code).is_none()); }
+        for code in [1, 4, 3, 5, 2, 6] {
+            let old = active;
+            let ev = helper_event(&mut active, code).unwrap();
+            assert_eq!(switch_code(ev), code);
+            assert_ne!(ev.sid(), 0);
+            if code > 2 { assert_eq!(ev.sid(), old); }
+            assert_eq!(active == 0, code >= 5);
+        }
     }
 
     #[test]
@@ -1494,6 +1969,88 @@ mod tests {
         assert!(!looks_fullscreen(false, false, false, false, false, false, exact, mon));
         assert!(!looks_fullscreen(false, false, true, true, false, false, exact, mon));
         assert!(!looks_fullscreen(false, false, true, false, false, false, part, mon));
+        assert!(winv_accepts_key(true, false, 0, 100));
+        assert!(winv_accepts_key(false, true, 400, 150));
+        assert!(!winv_accepts_key(false, false, 400, 150));
+        assert!(!winv_accepts_key(false, true, 400, 400));
+        assert!(!winv_accepts_key(false, true, 0, 150));
+        // set_winv_open(false) 不应误清尚未处理的 WINV_OPENING_UNTIL，仅 cancel_winv_opening 清理
+        WINV_OPENING_UNTIL.store(999_999, SeqCst);
+        set_winv_open(false);
+        assert_eq!(WINV_OPENING_UNTIL.load(SeqCst), 999_999);
+        cancel_winv_opening();
+        assert_eq!(WINV_OPENING_UNTIL.load(SeqCst), 0);
+        // 按键捕获队列按 ID + 代际精确匹配：清空快照不丢待处理按键；已取消旧 cid 不得出队新会话同槽位捕获；翻页也受代际作废
+        clear_winv_snapshot();
+        clear_winv_captures();
+        let cg1 = WINV_CAPTURE_GEN.load(SeqCst);
+        assert!(take_winv_key_event(0).is_none());
+        let c_pre = push_winv_key_event(cg1, WinVKeyEvent::Pick { slot: 0, capture: capture_winv_slot_at_keydown(0) }).unwrap();
+        clear_winv_snapshot();
+        assert_eq!(take_winv_key_event(c_pre), Some(WinVKeyEvent::Pick { slot: 0, capture: WinVKeyCapture::NotRendered }));
+        set_winv_snapshot([42, 43, 0, 0, 0, 0], 2);
+        let c1 = push_winv_key_event(cg1, WinVKeyEvent::Pick { slot: 0, capture: capture_winv_slot_at_keydown(0) }).unwrap();
+        let c_page = push_winv_key_event(cg1, WinVKeyEvent::Page { next: true }).unwrap();
+        let c2 = push_winv_key_event(cg1, WinVKeyEvent::Pick { slot: 2, capture: capture_winv_slot_at_keydown(2) }).unwrap();
+        set_winv_snapshot([99, 42, 43, 0, 0, 0], 3);
+        let c3 = push_winv_key_event(cg1, WinVKeyEvent::Pick { slot: 0, capture: capture_winv_slot_at_keydown(0) }).unwrap();
+        assert_eq!(take_winv_key_event(c1), Some(WinVKeyEvent::Pick { slot: 0, capture: WinVKeyCapture::ClipId(42) }));
+        assert_eq!(take_winv_key_event(c3), Some(WinVKeyEvent::Pick { slot: 0, capture: WinVKeyCapture::ClipId(99) }));
+        assert_eq!(take_winv_key_event(c2), Some(WinVKeyEvent::Pick { slot: 2, capture: WinVKeyCapture::OutOfRange }));
+        assert_eq!(take_winv_key_event(c_page), Some(WinVKeyEvent::Page { next: true }));
+        // 跨代际：旧数字与翻页消息不得消费新会话同槽位捕获
+        let old_pick = push_winv_key_event(cg1, WinVKeyEvent::Pick { slot: 0, capture: WinVKeyCapture::ClipId(42) }).unwrap();
+        let old_page = push_winv_key_event(cg1, WinVKeyEvent::Page { next: false }).unwrap();
+        clear_winv_captures();
+        let cg2 = WINV_CAPTURE_GEN.load(SeqCst);
+        assert!(push_winv_key_event(cg1, WinVKeyEvent::Pick { slot: 0, capture: WinVKeyCapture::ClipId(77) }).is_none());
+        let new_pick = push_winv_key_event(cg2, WinVKeyEvent::Pick { slot: 0, capture: WinVKeyCapture::ClipId(99) }).unwrap();
+        assert!(take_winv_key_event(old_pick).is_none());
+        assert!(take_winv_key_event(old_page).is_none());
+        assert_eq!(take_winv_key_event(new_pick), Some(WinVKeyEvent::Pick { slot: 0, capture: WinVKeyCapture::ClipId(99) }));
+        clear_winv_snapshot();
+        clear_winv_captures();
+        // 队列满时拒绝新捕获而不淘汰已排队条目，且回滚精确移除失败 cid
+        let cg3 = WINV_CAPTURE_GEN.load(SeqCst);
+        let mut ids = Vec::with_capacity(WINV_CAPTURE_CAP);
+        for i in 0..WINV_CAPTURE_CAP {
+            ids.push(push_winv_key_event(cg3, WinVKeyEvent::Pick { slot: 0, capture: WinVKeyCapture::ClipId(100 + i as u64) }).expect("slot fits"));
+        }
+        assert!(push_winv_key_event(cg3, WinVKeyEvent::Pick { slot: 0, capture: WinVKeyCapture::ClipId(999) }).is_none());
+        rollback_winv_capture(ids[0]);
+        assert!(take_winv_key_event(ids[0]).is_none());
+        assert_eq!(take_winv_key_event(ids[1]), Some(WinVKeyEvent::Pick { slot: 0, capture: WinVKeyCapture::ClipId(101) }));
+        clear_winv_captures();
+        // 打开请求队列按 ID + 代际精确匹配：cancel_winv_opening 阻止并发旧 gen 入队，旧 req_id 不得消费新请求
+        clear_winv_open_reqs();
+        let og1 = current_winv_open_gen();
+        let (r1, p1) = push_winv_open_req(og1, false, 0x1234, 5678).expect("req1");
+        let (r2, _) = push_winv_open_req(og1, false, 0x2222, 9999).expect("req2");
+        rollback_winv_open_req(r1, og1, p1);
+        assert!(take_winv_open_req(r1).is_none());
+        assert_eq!(take_winv_open_req(r2).map(|r| (r.fg_hwnd, r.fg_pid)), Some((0x2222, 9999)));
+        let (old_r, _) = push_winv_open_req(og1, false, 0x3333, 1111).expect("old_req");
+        cancel_winv_opening();
+        assert!(push_winv_open_req(og1, false, 0x4444, 2222).is_none());
+        let og2 = current_winv_open_gen();
+        let (new_r, _) = push_winv_open_req(og2, false, 0x5555, 3333).expect("new_req");
+        assert!(take_winv_open_req(old_r).is_none());
+        assert_eq!(take_winv_open_req(new_r).map(|r| (r.fg_hwnd, r.fg_pid)), Some((0x5555, 3333)));
+        clear_winv_open_reqs();
+        // 已呈现退化为空帧时发布 0 条有效快照，须捕获 OutOfRange 而非首次未渲染的 NotRendered
+        set_winv_snapshot([0; 6], 0);
+        assert_eq!(capture_winv_slot_at_keydown(0), WinVKeyCapture::OutOfRange);
+        clear_winv_snapshot();
+        assert_eq!(capture_winv_slot_at_keydown(0), WinVKeyCapture::NotRendered);
+        // 打开请求队列满 8 条后拒收第 9 条且不覆盖既有请求
+        let og3 = current_winv_open_gen();
+        let mut open_ids = Vec::with_capacity(WINV_OPEN_QUEUE_CAP);
+        for i in 0..WINV_OPEN_QUEUE_CAP {
+            open_ids.push(push_winv_open_req(og3, false, 0x6000 + i as isize, 4000 + i as u32).expect("open slot fits").0);
+        }
+        assert!(push_winv_open_req(og3, false, 0x7000, 5000).is_none());
+        assert_eq!(take_winv_open_req(open_ids[0]).map(|r| (r.fg_hwnd, r.fg_pid)), Some((0x6000, 4000)));
+        clear_winv_open_reqs();
     }
 
     #[test]

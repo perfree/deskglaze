@@ -31,6 +31,22 @@ pub fn stage_for(a: &mut App, k: &str) {
         "timer" => a.isle_do(Do::Timer(1500)),
         "watch" => a.isle_do(Do::Watch),
         "jobs" => a.isle.jobs = vec![Job { win: 0, name: "示例浏览器".into(), pct: 0.64, state: 2 }, Job { win: 0, name: "示例安装程序".into(), pct: 0.3, state: 8 }],
+        "jobexit" => {
+            // 用不在任务列表中的控制窗口模拟退到托盘。句柄仍有效，不能靠 IsWindow 清理。
+            let hwnd = a.ctl.0 as isize;
+            a.wins.push(tasks::Win { hwnd, key: "localsend.exe".into(), title: "LocalSend".into(), mon: a.mon, ..Default::default() });
+            a.isle.past.push(("历史".into(), 0, notify::now_filetime(), false));
+            let note = tray::heed(hwnd, 65, 8).unwrap();
+            a.note(note);
+            assert!(a.isle.jobs.iter().any(|j| j.win == hwnd && j.state == 8 && j.pct == 0.));
+            a.isle.page = Some(A::Job(0));
+            a.island.as_mut().unwrap().open = true;
+            a.refresh();
+            assert!(!a.isle.jobs.iter().any(|j| j.win == hwnd));
+            assert_eq!(a.isle.past.len(), 1);
+            tray::TASKS.lock().unwrap().remove(&hwnd);
+            config::log("jobexit ok");
+        }
         "shelf" => a.isle.shelf = vec!["C:\\示例\\报告.docx".into(), "C:\\示例\\照片.png".into()],
         "mic" => (a.isle.mic, a.isle.cam) = (Some("示例会议".into()), Some("示例会议".into())),
         "msg" => a.say(0xE7F6, 0x64D2FF, "示例蓝牙耳机", "声音已切换到此设备"),

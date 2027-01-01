@@ -22,7 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForeg
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note { pub id: u32, /** 代记提醒的来源进程，系统通知等未知来源为 0 */ pub pid: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
 
-pub enum Cmd { Sync, /** 通知库变了，看看通知有没有变 */ Check, Quiet, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
+pub enum Cmd {
+    Sync, /** 通知库变了，看看通知有没有变 */ Check, Quiet, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask,
+    Icon(String), OpenTray { id: u32, aumid: String, pid: u32, mon: isize },
+}
 
 pub static LIST: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
@@ -155,7 +158,13 @@ pub fn send(c: Cmd) {
         }
         return;
     }
-    if let Some(t) = TX.get() { let _ = t.lock().unwrap().send(c); }
+    enqueue(c);
+}
+
+fn enqueue(c: Cmd) -> bool { TX.get().is_some_and(|t| t.lock().unwrap().send(c).is_ok()) }
+
+pub(crate) fn request_icon(aumid: &str) -> bool {
+    !faked() && enqueue(Cmd::Icon(aumid.into()))
 }
 
 /// 弹过的（横幅或灵动岛），新的在前：很多应用的通知弹完就被系统收走，留着才能回看。只在内存里，主人点过、清掉的不留
@@ -219,6 +228,18 @@ pub fn recent(skip: impl Fn(&Note) -> bool) -> Vec<Note> {
     let shown = SHOWN.lock().unwrap().clone();
     merge(list, shown, skip)
 }
+/// 只清理岛上选中的快照。插件提示共用 PLUG 编号，已过期的横幅也只需移除本地记录。
+pub fn dismiss_recent(notes: &[Note]) {
+    forget(|n| notes.contains(n));
+    let mut ids = Vec::new();
+    LIST.lock().unwrap().retain(|n| {
+        if !notes.contains(n) { return true; }
+        if n.plug().is_none() { ids.push(n.id); }
+        false
+    });
+    if !ids.is_empty() { send(Cmd::RemoveMany(ids)); }
+}
+
 fn merge(list: Vec<Note>, shown: Vec<Note>, skip: impl Fn(&Note) -> bool) -> Vec<Note> {
     let mut v = list;
     for n in shown {
@@ -364,8 +385,34 @@ fn queue_banners(fresh: &mut Vec<Note>, seen: &HashSet<u32>, all: &[Note], silen
         && !silent.contains(&n.id) && !crate::update::own_note(n.id)).cloned());
 }
 
-/// 取图标、打开应用用的目标：系统通知给的是应用标识，代记的是程序路径
-pub fn target(aumid: &str) -> String { if aumid.contains(":\\") { aumid.into() } else { format!("shell:AppsFolder\\{}", aumid.replace('/', "\\")) } }
+fn target_with(aumid: &str, resolve_notify: impl Fn(&str) -> Option<String>) -> String {
+    if aumid.is_empty() { return String::new(); }
+    if crate::tasks::is_notify_icon_aumid(aumid) {
+        return resolve_notify(aumid).unwrap_or_default();
+    }
+    if aumid.contains(":\\") { return aumid.into(); }
+    format!("shell:AppsFolder\\{}", aumid.replace('/', "\\"))
+}
+
+fn launch_target_with(
+    aumid: &str,
+    resolve_notify: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let t = target_with(aumid, resolve_notify);
+    if t.is_empty() { return None; }
+    if crate::tasks::is_notify_icon_aumid(aumid) && !exists(&t) { return None; }
+    Some(t)
+}
+
+/// 取图标、打开应用用的目标：系统通知给的是应用标识，代记的是程序路径；
+/// `NotifyIconGeneratedAumid_*` 不在 `shell:AppsFolder` 里，改为从托盘设置反查真实程序路径
+pub fn target(aumid: &str) -> String { target_with(aumid, crate::tasks::aumid_exe) }
+
+/// 协议或激活器失败后仅在后台线程重新确认目标。
+fn launch_target(aumid: &str) -> Option<String> {
+    launch_target_with(aumid, crate::tasks::notify_icon_aumid_exe_fresh, crate::tasks::is_local_exe_file)
+}
 
 // ---------- 系统横幅 ----------
 // 自己显示横幅时，把各应用的系统横幅关掉：就是「设置 → 通知 → 某应用 → 显示通知横幅」那个开关，
@@ -467,6 +514,19 @@ pub enum Open {
     /// `<toast>` 未写 launch，但通知库带 Tag：交由 Electron Notification Activator 触发 `NotificationClicked()`
     Tag(String),
 }
+
+pub(crate) struct TrayOpen {
+    pub id: u32, pub aumid: String, pub pid: u32, pub mon: isize,
+    pub exe: Option<String>, pub action: Option<Open>,
+}
+static READY: Mutex<Vec<TrayOpen>> = Mutex::new(Vec::new());
+
+pub(crate) fn prepare_tray_open(id: u32, aumid: &str, pid: u32, mon: isize) -> bool {
+    !faked() && enqueue(Cmd::OpenTray { id, aumid: aumid.into(), pid, mon })
+}
+
+pub(crate) fn take_tray_opens() -> Vec<TrayOpen> { std::mem::take(&mut *READY.lock().unwrap()) }
+
 /// 带跳转参数的通知：（编号，跳转动作）
 static OPENS: Mutex<Vec<(u32, Open)>> = Mutex::new(Vec::new());
 fn open_action(id: u32) -> Option<Open> { OPENS.lock().unwrap().iter().find(|l| l.0 == id).map(|l| l.1.clone()) }
@@ -494,13 +554,9 @@ pub fn logo(id: u32) -> Option<(String, bool)> { LOGOS.lock().unwrap().iter().fi
 pub fn fake_logo(id: u32, file: &str, round: bool) { LOGOS.lock().unwrap().push((id, file.into(), round)); }
 
 fn fallback_open(app: &str, fallback_win: Option<isize>, fallback_tray: Option<(isize, u32)>) {
-    if let Some(h) = fallback_win {
-        crate::tasks::activate(h);
-    } else if let Some((h, u)) = fallback_tray {
-        if !crate::tray::wake(h, u) && !app.is_empty() { crate::tasks::launch(&target(app), ""); }
-    } else if !app.is_empty() {
-        crate::tasks::launch(&target(app), "");
-    }
+    if let Some(h) = fallback_win { return crate::tasks::activate(h); }
+    if fallback_tray.is_some_and(|(h, u)| crate::tray::wake(h, u)) { return; }
+    if let Some(t) = launch_target(app) { crate::tasks::launch(&t, ""); }
 }
 
 /// 传空用户输入列表时显式传 NULL（不传 Rust 空切片的悬空对齐地址），避免跨进程 COM 封送异常
@@ -951,7 +1007,8 @@ pub fn start(ui: HWND) {
     let ui = ui.0 as isize;
     let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
         unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-        let tell = || unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_NOTIF), LPARAM(0)); };
+        let post = |kind| unsafe { PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(kind), LPARAM(0)).is_ok() };
+        let tell = || { post(crate::NOTE_NOTIF); };
         let Ok(l) = UserNotificationListener::Current() else { return };
         let mut seen: HashSet<u32> = HashSet::new();
         let mut first = true;
@@ -963,17 +1020,31 @@ pub fn start(ui: HWND) {
         // 系统横幅现在是不是由我们关着；已经确认处理过横幅设置的应用；每条通知读取正文的尝试状态
         let (mut quiet, mut known, mut asked): (bool, HashSet<String>, HashMap<u32, u8>) = (false, HashSet::new(), HashMap::new());
         let mut sq: Option<Option<Sq>> = None;
-        let mut cmd = Some(Cmd::Sync);
-        loop {
+        for cmd in std::iter::once(Cmd::Sync).chain(rx) {
             let mut recheck_banners = false;
-            let check = matches!(cmd, Some(Cmd::Check));
-            match cmd.take() {
-                Some(Cmd::Ask) => {
+            let check = matches!(cmd, Cmd::Check);
+            match cmd {
+                // 解析路径不触发通知列表同步，也不持有列表锁。回到界面后再按当时的窗口和托盘选目标。
+                Cmd::OpenTray { id, aumid, pid, mon } => {
+                    let exe = crate::tasks::notify_icon_aumid_exe_fresh(&aumid);
+                    let action = open_action_now(id);
+                    {
+                        let mut ready = READY.lock().unwrap();
+                        ready.push(TrayOpen { id, aumid, pid, mon, exe, action });
+                        if !post(crate::NOTE_OPEN_READY) { ready.pop(); }
+                    }
+                    continue;
+                }
+                Cmd::Icon(aumid) => {
+                    if crate::tasks::refresh_notify_icon(&aumid) { post(crate::NOTE_NOTIFY_ICON); }
+                    continue;
+                }
+                Cmd::Ask => {
                     let ok = l.RequestAccessAsync().and_then(|o| o.join()).ok() == Some(UserNotificationListenerAccessStatus::Allowed);
                     if !ok { crate::tasks::launch("ms-settings:privacy-notifications", ""); }
                 }
-                Some(Cmd::Quiet) => { recheck_banners = true; }
-                Some(c @ (Cmd::Remove(_) | Cmd::RemoveMany(_) | Cmd::Clear)) => {
+                Cmd::Quiet => { recheck_banners = true; }
+                c @ (Cmd::Remove(_) | Cmd::RemoveMany(_) | Cmd::Clear) => {
                     let ids: Vec<u32> = match c {
                         Cmd::Remove(id) => vec![id],
                         Cmd::RemoveMany(v) => v,
@@ -1058,6 +1129,15 @@ pub fn start(ui: HWND) {
                     gone.retain(|id| all.iter().any(|n| n.id == *id));
                     all.retain(|n| !gone.contains(&n.id));
                     all.sort_by_key(|n| -n.time);
+                    let mut icon_changed = false;
+                    if ask {
+                        let mut warmed = HashSet::new();
+                        for n in &all {
+                            if n.is_system() && crate::tasks::is_notify_icon_aumid(&n.aumid) && warmed.insert(&n.aumid) {
+                                icon_changed |= crate::tasks::refresh_notify_icon(&n.aumid);
+                            }
+                        }
+                    }
                     queue_banners(&mut FRESH.lock().unwrap(), &seen, &all, &silent_ids, first);
                     // 内容也要比：下载进度之类的通知会原地更新
                     let same = !first && *LIST.lock().unwrap() == all;
@@ -1070,7 +1150,10 @@ pub fn start(ui: HWND) {
                     seen = next;
                     first = false;
                     if !same { IDLE.store(0, Relaxed); } else if check { IDLE.fetch_add(1, Relaxed); }
-                    if same { match rx.recv() { Ok(c) => { cmd = Some(c); continue } Err(_) => return } }
+                    if same {
+                        if icon_changed { post(crate::NOTE_NOTIFY_ICON); }
+                        continue;
+                    }
                 }
             } else {
                 was = None;
@@ -1085,7 +1168,6 @@ pub fn start(ui: HWND) {
                 if !faked() { *list = all; }
             }
             tell();
-            match rx.recv() { Ok(c) => cmd = Some(c), Err(_) => return }
         }
     });
 }
@@ -1424,6 +1506,43 @@ mod tests {
     fn target_and_local_cleanup() {
         assert_eq!(target("C:\\App\\a.exe"), "C:\\App\\a.exe");
         assert_eq!(target("{6D80}/Nutstore/NutstoreClient.exe"), "shell:AppsFolder\\{6D80}\\Nutstore\\NutstoreClient.exe");
+        assert_eq!(target("Vendor.App!Main"), "shell:AppsFolder\\Vendor.App!Main");
+        assert_eq!(
+            target_with("NotifyIconGeneratedAumid_1001", |_| Some("D:\\Tools\\demo.exe".into())),
+            "D:\\Tools\\demo.exe"
+        );
+        assert_eq!(
+            launch_target_with("NotifyIconGeneratedAumid_1001", |_| Some("D:\\Tools\\demo.exe".into()), |p| p == "D:\\Tools\\demo.exe"),
+            Some("D:\\Tools\\demo.exe".into())
+        );
+        assert_eq!(
+            launch_target_with("NotifyIconGeneratedAumid_1001", |_| Some("D:\\Tools\\missing.exe".into()), |_| false),
+            None
+        );
+        assert_eq!(target_with("NotifyIconGeneratedAumid_9999", |_| None), "");
+        assert_eq!(launch_target_with("NotifyIconGeneratedAumid_9999", |_| None, |_| true), None);
+        // 中文标识跨越第 25 字节不 panic，中文路径原样返回
+        let zh_boundary = format!("{}中", "A".repeat(24));
+        assert_eq!(target_with(&zh_boundary, |_| None), format!("shell:AppsFolder\\{zh_boundary}"));
+        assert_eq!(launch_target_with(&zh_boundary, |_| None, |_| false), Some(format!("shell:AppsFolder\\{zh_boundary}")));
+        assert_eq!(target("C:\\工具\\示例.exe"), "C:\\工具\\示例.exe");
+        assert_eq!(launch_target_with("C:\\工具\\示例.exe", |_| None, |_| false), Some("C:\\工具\\示例.exe".into()));
+        // 畸形合成标识即使含 `:\` 也按合成标识拦截
+        assert_eq!(target_with("NotifyIconGeneratedAumid_C:\\foo.exe", |_| None), "");
+        assert_eq!(launch_target_with("NotifyIconGeneratedAumid_C:\\foo.exe", |_| None, |_| true), None);
+        // 现存本地可执行文件可通过生产校验；同名 .exe 目录不得通过
+        let cur_exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            launch_target_with("NotifyIconGeneratedAumid_1001", |_| Some(cur_exe.clone()), crate::tasks::is_local_exe_file),
+            Some(cur_exe)
+        );
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("deskglaze_dir_test_{}_{nanos}.exe", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let got_dir = launch_target_with("NotifyIconGeneratedAumid_1001", |_| Some(dir_str.clone()), crate::tasks::is_local_exe_file);
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(got_dir, None);
         let exe = "C:\\DeskGlazeTest\\SeenCleanup.exe";
         let sys_aumid = "deskglaze.test.seen";
         let sys_note = Note { pid: 0, id: 42, app: "Demo".into(), aumid: sys_aumid.into(), title: "hi".into(), body: "body".into(), time: 1 };

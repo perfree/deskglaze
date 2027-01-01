@@ -6,6 +6,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
+use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, MediaConnectStateDisconnected};
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::StructuredStorage::*;
@@ -334,27 +335,59 @@ pub fn battery() -> Option<(u8, bool)> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Net { Off, Wifi, Wired }
 
-/// 看系统路由表里默认路由走哪块网卡；只查本机，不发任何数据包
+/// 默认路由可能比网线晚消失。驱动未报告媒体状态时仍以实际运行状态为准。
+fn link_up(r: &MIB_IF_ROW2) -> bool {
+    const NOT_MEDIA_CONNECTED: u8 = 1 << 4;
+    r.OperStatus == IfOperStatusUp && r.MediaConnectState != MediaConnectStateDisconnected
+        && r.InterfaceAndOperStatusFlags._bitfield & NOT_MEDIA_CONNECTED == 0
+}
+
+fn physical_link(r: &MIB_IF_ROW2) -> Option<Net> {
+    const HARDWARE: u8 = 1;
+    const FILTER: u8 = 2;
+    if !link_up(r) || r.InterfaceAndOperStatusFlags._bitfield & (HARDWARE | FILTER) != HARDWARE { return None; }
+    match r.Type {
+        IF_TYPE_IEEE80211 => Some(Net::Wifi),
+        IF_TYPE_ETHERNET_CSMACD | IF_TYPE_WWANPP | IF_TYPE_WWANPP2 => Some(Net::Wired),
+        _ => None,
+    }
+}
+
+// VPN、虚拟网卡或切换中的路由不能单独证明网线仍连接。
+fn underlying_net(rows: &[MIB_IF_ROW2]) -> Net {
+    let mut net = Net::Off;
+    for row in rows {
+        match physical_link(row) {
+            Some(Net::Wifi) => return Net::Wifi,
+            Some(Net::Wired) => net = Net::Wired,
+            _ => {}
+        }
+    }
+    net
+}
+
+/// 只查本机路由和网卡状态，不发任何数据包。
 pub fn net() -> Net {
     unsafe {
         let mut idx = 0u32;
         if GetBestInterface(0x0808_0808, &mut idx) != 0 { return Net::Off; }
         let mut r = MIB_IF_ROW2 { InterfaceIndex: idx, ..Default::default() };
-        if GetIfEntry2(&mut r).is_err() { return Net::Wired; }
-        if r.Type == 71 { return Net::Wifi; }
-        if r.Type == 6 && r.InterfaceAndOperStatusFlags._bitfield & 1 != 0 { return Net::Wired; }
-        // VPN / 虚拟网卡：看看物理无线网卡是否在线
-        let mut t = std::ptr::null_mut();
-        let mut wifi = false;
-        if GetIfTable2(&mut t).is_ok() {
-            let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
-            wifi = rows.iter().any(|r| r.Type == 71 && r.InterfaceAndOperStatusFlags._bitfield & 1 != 0 && r.OperStatus.0 == 1);
-            FreeMibTable(t as _);
+        if GetIfEntry2(&mut r).is_ok() {
+            if let Some(link) = physical_link(&r) { return link; }
         }
-        if wifi { Net::Wifi } else { Net::Wired }
+        let mut t = std::ptr::null_mut();
+        if GetIfTable2(&mut t).is_err() { return Net::Off; }
+        let net = underlying_net(std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize));
+        FreeMibTable(t as _);
+        net
     }
 }
 unsafe extern "system" fn ip_changed(ctx: *const core::ffi::c_void, _: *const MIB_IPINTERFACE_ROW, _: MIB_NOTIFICATION_TYPE) {
+    let _ = PostMessageW(Some(HWND(ctx as _)), crate::WM_NOTE, WPARAM(crate::NOTE_STATUS), LPARAM(0));
+}
+unsafe extern "system" fn route_changed(ctx: *const core::ffi::c_void, row: *const MIB_IPFORWARD_ROW2, _: MIB_NOTIFICATION_TYPE) {
+    // 默认路由和 VPN 拆分的两条半网路由。忽略局域网主机路由更新。
+    if row.as_ref().is_some_and(|r| r.DestinationPrefix.PrefixLength > 1) { return; }
     let _ = PostMessageW(Some(HWND(ctx as _)), crate::WM_NOTE, WPARAM(crate::NOTE_STATUS), LPARAM(0));
 }
 /// 最近一次后台查询的结果
@@ -376,7 +409,10 @@ pub fn net_async(ui: HWND) {
 }
 pub fn watch_net(ui: HWND) {
     let mut h = HANDLE::default();
-    unsafe { let _ = NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_changed), Some(ui.0 as _), false, &mut h); }
+    unsafe {
+        let _ = NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_changed), Some(ui.0 as _), false, &mut h);
+        let _ = NotifyRouteChange2(AF_UNSPEC, Some(route_changed), ui.0 as _, false, &mut h);
+    }
 }
 
 /// 可以单独看网速的网卡。用名字认：VPN 每次连接都会换一块新网卡，名字不变
@@ -421,7 +457,7 @@ fn nics() -> Vec<Nic> {
         for r in std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize) {
             let text = |s: &[u16]| String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap_or(&[]));
             let name = text(&r.Alias);
-            if nic_ok(&name, r.Type, r.InterfaceAndOperStatusFlags._bitfield, r.OperStatus.0) { v.push(Nic { name, desc: text(&r.Description), up: r.OperStatus.0 == 1 }); }
+            if nic_ok(&name, r.Type, r.InterfaceAndOperStatusFlags._bitfield, r.OperStatus.0) { v.push(Nic { name, desc: text(&r.Description), up: link_up(r) }); }
         }
         FreeMibTable(t as _);
     }
@@ -898,6 +934,31 @@ mod tests {
         assert_eq!(shutdown_args("/r", true), ["/r", "/t", "0"]);
         assert_eq!(shutdown_args("/l", true), ["/l"]);
     }
+    #[test]
+    fn unplugged_ethernet_does_not_look_connected_through_a_stale_route_or_vpn() {
+        use super::{physical_link, underlying_net, Net, MIB_IF_ROW2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211};
+        use windows::Win32::NetworkManagement::Ndis::*;
+        let mut cable = MIB_IF_ROW2 { Type: IF_TYPE_ETHERNET_CSMACD, OperStatus: IfOperStatusUp, ..Default::default() };
+        cable.InterfaceAndOperStatusFlags._bitfield = 5;
+        let wifi = MIB_IF_ROW2 { Type: IF_TYPE_IEEE80211, ..cable };
+        let mut vpn = cable;
+        vpn.InterfaceAndOperStatusFlags._bitfield = 0;
+        assert_eq!(physical_link(&cable), Some(Net::Wired));
+        assert_eq!(underlying_net(&[vpn, cable]), Net::Wired);
+        cable.MediaConnectState = MediaConnectStateDisconnected;
+        assert_eq!(physical_link(&cable), None);
+        assert_eq!(underlying_net(&[vpn, cable]), Net::Off);
+        assert_eq!(underlying_net(&[vpn, cable, wifi]), Net::Wifi);
+        cable.MediaConnectState = MediaConnectStateConnected;
+        cable.OperStatus = IfOperStatusDown;
+        assert_eq!(underlying_net(&[cable]), Net::Off);
+        cable.OperStatus = IfOperStatusUp;
+        cable.InterfaceAndOperStatusFlags._bitfield |= 16;
+        assert_eq!(underlying_net(&[cable]), Net::Off);
+        cable.InterfaceAndOperStatusFlags._bitfield = 5;
+        assert_eq!(physical_link(&cable), Some(Net::Wired));
+    }
+
     #[test]
     fn adapters() {
         assert!(nic_ok("以太网", 6, 5, 2) && nic_ok("WLAN", 71, 5, 1) && nic_ok("wg0", 53, 0, 1));

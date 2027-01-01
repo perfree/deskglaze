@@ -38,9 +38,10 @@ static UI: AtomicIsize = AtomicIsize::new(0);
 /// 正常取得焦点的全屏上方面板。只在焦点临时回到游戏时替它收 Esc。
 static PANEL: AtomicIsize = AtomicIsize::new(0);
 
-pub fn watch_panel(panel: isize, ui: HWND) {
-    PANEL.store(panel, SeqCst);
-    watch(panel != 0, ui);
+/// 统一同步外部点击与 Esc 监听：任意来源（不抢焦点面板、全屏面板、Win+V 灵动岛）仍存活时不误停钩子
+pub fn sync(want: bool, panel: isize, ui: HWND) {
+    PANEL.store(if want { panel } else { 0 }, SeqCst);
+    watch(want, ui);
 }
 /// 从什么时候开始看着的（GetTickCount64）
 static SINCE: AtomicU64 = AtomicU64::new(0);

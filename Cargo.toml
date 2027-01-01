@@ -1,6 +1,6 @@
 [package]
 name = "deskglaze"
-version = "0.2.8"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 homepage = "https://deskglaze.perfree.org.cn"
@@ -18,7 +18,7 @@ windows-numerics = "0.3"
 windows-future = "0.3"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 
 [dependencies.windows]
 version = "0.62"
@@ -55,6 +55,10 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# 脚本引擎按速度编译：插件每秒要跑几十帧，按体积编译会明显变慢
+[profile.release.package.rquickjs-sys]
+opt-level = 3
 
 [profile.dev]
 panic = "abort"

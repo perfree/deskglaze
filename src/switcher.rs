@@ -1,5 +1,7 @@
 //! 自研 Alt+Tab 窗口切换器（含 DeskGlaze 设置窗口）。
-//! 视觉复用 Kind::Preview 的毛玻璃/液态玻璃预览卡片网格，排序基于真实 MRU + Z 序。
+//! 各视图共享同一份 MRU 候选和会话。快切路径不创建视图。
+pub(crate) mod views;
+use views::View;
 use crate::app::*;
 use crate::gfx::*;
 use crate::popup::{Act, At, Kind, Popup, M};
@@ -147,6 +149,10 @@ fn matches_filter(name: &str, q: &str) -> bool {
 
 fn filtered(cards: &[Item], q: &str) -> Vec<Item> {
     cards.iter().filter(|it| matches_filter(&it.app, q) || matches_filter(&it.title, q)).cloned().collect()
+}
+
+fn numbered_title(i: usize, it: &Item) -> std::borrow::Cow<'_, str> {
+    if i < 9 { format!("{}  ·  {}", i + 1, it.title).into() } else { it.title.as_str().into() }
 }
 
 /// 会话进行中合并刷新后的候选列表：保留既有存活卡片的相对顺序并原地同步最新属性，新窗口追加到末尾
@@ -472,7 +478,7 @@ impl App {
         crate::winkey::has_queued_up(sid)
     }
 
-    fn switcher_queue_dirty(&self, cards: &[usize], footer: bool) {
+    fn switcher_queue_dirty(&self, cards: &[usize], footer: bool, previous: Option<usize>) {
         let len = self.switcher.items.len();
         let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Switcher)) else {
             *self.switcher.dirty_rects.borrow_mut() = None;
@@ -486,6 +492,11 @@ impl App {
             (self.screen.right - self.screen.left) as f32 / self.scale,
             (self.screen.bottom - self.screen.top) as f32 / self.scale,
         );
+        if View::from_id(self.cfg.switcher_view) != View::Grid {
+            *self.switcher.dirty_rects.borrow_mut() = if p.go.has("#stage") { None }
+                else { self.view_dirty(sw, sh, cards, footer, previous) };
+            return;
+        }
         let lay = Layout::from_opts(&self.cfg.o, sw, sh);
         let grid = grid_metrics(len, sw, sh, &lay);
         let mut seen = Vec::with_capacity(cards.len());
@@ -515,6 +526,11 @@ impl App {
 
     fn switcher_select(&mut self, sel: usize) {
         let old = std::mem::replace(&mut self.switcher.sel, sel);
+        if old != sel && View::from_id(self.cfg.switcher_view) == View::Stage {
+            if let Some(p) = self.pop.as_ref().filter(|p| p.surf.direct() && !p.surf.heavy() && self.fx_ok()) {
+                p.go.put("#stage", 0.);
+            }
+        }
         let hc = self.switcher.hover_card.take();
         let hx = self.switcher.hover_close.take();
         self.switcher.mouse_active = false;
@@ -522,7 +538,7 @@ impl App {
             *self.switcher.dirty_rects.borrow_mut() = None;
         } else if sel != old || hc.is_some() || hx.is_some() {
             let changed = [old, sel, hc.unwrap_or(old), hx.unwrap_or(old)];
-            self.switcher_queue_dirty(&changed, sel != old);
+            self.switcher_queue_dirty(&changed, sel != old, (sel != old).then_some(old));
         } else if !self.pop.as_ref().is_some_and(|p| p.stale) {
             return;
         }
@@ -799,6 +815,11 @@ impl App {
             (self.screen.right - self.screen.left) as f32 / self.scale,
             (self.screen.bottom - self.screen.top) as f32 / self.scale,
         );
+        if View::from_id(self.cfg.switcher_view) != View::Grid {
+            // 其它视图由选中项直接确定可见页，不启动网格滚动动画。
+            self.switcher.cols = self.view_columns(sw, sh);
+            return false;
+        }
         let lay = Layout::from_opts(&self.cfg.o, sw, sh);
         let grid = grid_metrics(len, sw, sh, &lay);
         self.switcher.cols = grid.cols;
@@ -846,7 +867,7 @@ impl App {
             for idx in [old_hc, hover_card, old_hx, hover_close].into_iter().flatten() {
                 changed.push(idx);
             }
-            self.switcher_queue_dirty(&changed, false);
+            self.switcher_queue_dirty(&changed, false, None);
             self.draw_pop();
         }
     }
@@ -859,7 +880,7 @@ impl App {
             let mut changed = Vec::with_capacity(2);
             if let Some(i) = old_hc { changed.push(i); }
             if let Some(i) = old_hx { changed.push(i); }
-            self.switcher_queue_dirty(&changed, false);
+            self.switcher_queue_dirty(&changed, false, None);
             self.draw_pop();
         }
     }
@@ -920,7 +941,12 @@ impl App {
                     VK_HOME => NavDir::Home,
                     _ => NavDir::End,
                 };
-                self.switcher_select(nav_index(self.switcher.sel, len, cols, dir));
+                let next = if View::from_id(self.cfg.switcher_view) == View::Icons {
+                    views::icon_nav(&self.switcher.items, self.switcher.sel, dir)
+                } else {
+                    nav_index(self.switcher.sel, len, cols, dir)
+                };
+                self.switcher_select(next);
             }
             _ => {}
         }
@@ -950,6 +976,10 @@ impl App {
         let Some(p) = self.pop.as_mut().filter(|p| matches!(p.kind, Kind::Switcher)) else { return };
         let rows = p.go.wheel_notches(d);
         if rows == 0 { return; }
+        if View::from_id(self.cfg.switcher_view) != View::Grid {
+            self.switcher_step_in_open(-(rows as isize));
+            return;
+        }
         let (sw, sh) = (
             (self.screen.right - self.screen.left) as f32 / self.scale,
             (self.screen.bottom - self.screen.top) as f32 / self.scale,
@@ -1046,7 +1076,7 @@ impl App {
                 self.switcher.items[i].app = std::mem::take(&mut items[i].app);
             }
             let footer_dirty = title_changed.contains(&self.switcher.sel);
-            self.switcher_queue_dirty(&title_changed, footer_dirty);
+            self.switcher_queue_dirty(&title_changed, footer_dirty, None);
             if self.switcher.dirty_rects.borrow().is_some() {
                 self.draw_pop();
             }
@@ -1098,6 +1128,9 @@ impl App {
         let s = self.scale;
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / s, (self.screen.bottom - self.screen.top) as f32 / s);
         let items = &self.switcher.items;
+        if View::from_id(self.cfg.switcher_view) != View::Grid {
+            return self.draw_view(g, p, sw, sh, hits, thumbs);
+        }
         let lay = Layout::from_opts(&self.cfg.o, sw, sh);
         let grid = grid_metrics(items.len(), sw, sh, &lay);
         if g.dry.get() {
@@ -1148,18 +1181,14 @@ impl App {
                 show_close,
                 liquid,
             };
-            let numbered;
-            let card = if i < 9 {
-                numbered = Item { title: format!("{}  ·  {}",i + 1,it.title), ..it.clone() };
-                &numbered
-            } else { it };
             let parts = wincard::draw_card(
                 g,
-                card,
+                it,
+                &numbered_title(i, it),
                 r,
                 vis,
-                &self.switcher.cache,
-                || wincard::icon_for_card(self, it),
+                |hwnd| wincard::shot_bitmap(&self.switcher.cache.shot_bmps, g, hwnd),
+                || self.switcher.cache.icon(it.hwnd, || wincard::icon_for_card(self, it)),
                 paint_clip.is_none(),
                 thumbs,
             );

@@ -4,7 +4,7 @@
 //! 安全约束，修改时务必保持：
 //! - 任务只能指向 Program Files 里的副本。指向用户可写的目录，等于让任何程序都能替换它来提权
 //! - 任何程序都能给助手发消息，所以只接受下面几个固定的操作，不转发 WM_COMMAND 等任意消息
-//! - 替主程序接管 Win 键时只处理「单按 Win」，补发的键是写死的，不把按键内容交给任何人
+//! - 只接管单按 Win 和管理员窗口的 Alt+Tab。只返回固定切窗动作，不传递原始按键
 //! - 提权进程不写日志、不读配置、不信环境变量：这些都受普通权限的程序控制
 use crate::config::log;
 use crate::tasks::hw;
@@ -27,14 +27,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const CLASS: PCWSTR = w!("DeskGlazeAdmin1");
 /// 只是多了操作、或助手一侧的行为有变化时改这个（窗口标题）：旧助手照常用，不认识的操作它会忽略。
 /// 助手不会自己更新，改了这里，老用户升级后才会收到提醒
-const VER: PCWSTR = w!("3");
+const VER: PCWSTR = w!("4");
 const WM_DO: u32 = WM_APP + 1;
 const EXE: &str = "deskglaze-admin.exe";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Op { Quit = 0, Min = 1, Max = 2, Restore = 3, Close = 4, /** 单按 Win 键由助手接管 */ Keys = 5, NoKeys = 6, /** 关掉 / 恢复系统给这个窗口的过渡动画 */ Calm = 7, Uncalm = 8 }
+pub enum Op { Quit = 0, Min = 1, Max = 2, Restore = 3, Close = 4, Keys = 5, NoKeys = 6, Calm = 7, Uncalm = 8,
+    Switch = 9, SwitchExceptFull = 10, NoSwitch = 11, TakeSwitch = 12 }
 impl Op {
-    fn from(n: usize) -> Option<Op> { [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close, Op::Keys, Op::NoKeys, Op::Calm, Op::Uncalm].into_iter().find(|o| *o as usize == n) }
+    fn from(n: usize) -> Option<Op> { [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close, Op::Keys, Op::NoKeys, Op::Calm, Op::Uncalm,
+        Op::Switch, Op::SwitchExceptFull, Op::NoSwitch, Op::TakeSwitch].into_iter().find(|o| *o as usize == n) }
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -58,7 +60,7 @@ pub fn send(op: Op, h: isize) -> bool {
 
 /// 请助手关掉 / 恢复一个窗口的系统过渡动画，好播我们自己的。返回助手在不在、会不会
 pub fn calm(h: isize, on: bool) -> bool {
-    if !ON.load(SeqCst) || unsafe { FindWindowW(CLASS, VER) }.is_err() { return false; }
+    if !ON.load(SeqCst) || unsafe { FindWindowW(CLASS, VER).or_else(|_| FindWindowW(CLASS, w!("3"))) }.is_err() { return false; }
     send(if on { Op::Calm } else { Op::Uncalm }, h)
 }
 
@@ -66,6 +68,22 @@ pub fn calm(h: isize, on: bool) -> bool {
 pub fn keys(on: bool) { if KEYS.swap(on, SeqCst) || on { keys_again(); } }
 /// 助手刚启动，把要不要接管告诉它
 pub fn keys_again() { send(if KEYS.load(SeqCst) { Op::Keys } else { Op::NoKeys }, 0); }
+
+pub fn switcher(on: bool, skip_full: bool) {
+    send(if !on { Op::NoSwitch } else if skip_full { Op::SwitchExceptFull } else { Op::Switch }, 0);
+}
+
+/// 唤醒消息不携带操作。仅向当前版本的助手取一条实际排队的切窗动作。
+pub fn take_switch() -> usize {
+    if !ON.load(SeqCst) { return 0; }
+    unsafe {
+        let Ok(h) = FindWindowW(CLASS, VER) else { return 0 };
+        let mut result = 0;
+        let _ = SendMessageTimeoutW(h, WM_DO, WPARAM(Op::TakeSwitch as usize), LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, Some(&mut result));
+        result
+    }
+}
 pub fn ver() -> String { unsafe { VER.to_string() }.unwrap_or_default() }
 /// 正在运行的助手是旧版本，有些操作它不会
 pub fn stale() -> bool { find().is_some() && unsafe { FindWindowW(CLASS, VER) }.is_err() }
@@ -96,9 +114,23 @@ pub fn raised() -> bool { elevation() == Some(TokenElevationTypeFull) }
 /// 只有「管理员账户 + 未提权」才需要助手：已提权时用不上，标准账户提权后是另一个用户
 pub fn useful() -> bool { elevation() == Some(TokenElevationTypeLimited) }
 fn elevation() -> Option<TOKEN_ELEVATION_TYPE> {
+    token_type(unsafe { GetCurrentProcess() })
+}
+
+/// 只在助手首次看见 Alt+Tab 时查询前台进程。普通窗口和未知目标一律放行。
+pub fn elevated_window(h: HWND) -> bool {
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, crate::taskbar::pid_of(h)) else { return false };
+        let raised = token_type(p) == Some(TokenElevationTypeFull);
+        let _ = CloseHandle(p);
+        raised
+    }
+}
+
+fn token_type(p: HANDLE) -> Option<TOKEN_ELEVATION_TYPE> {
     unsafe {
         let mut t = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
+        OpenProcessToken(p, TOKEN_QUERY, &mut t).ok()?;
         let (mut k, mut n) = (TOKEN_ELEVATION_TYPE::default(), 0);
         let r = GetTokenInformation(t, TokenElevationType, Some(&mut k as *mut _ as _), size_of_val(&k) as u32, &mut n);
         let _ = CloseHandle(t);
@@ -298,7 +330,7 @@ unsafe fn act(op: Op, h: HWND) {
     // 只操作可见的顶层窗口
     if !IsWindowVisible(h).as_bool() || GetAncestor(h, GA_ROOT) != h { return; }
     let c = match op {
-        Op::Quit | Op::Keys | Op::NoKeys => return,
+        Op::Quit | Op::Keys | Op::NoKeys | Op::Switch | Op::SwitchExceptFull | Op::NoSwitch | Op::TakeSwitch => return,
         Op::Calm | Op::Uncalm => return transitions(h, op == Op::Calm),
         Op::Min => SC_MINIMIZE,
         Op::Max => SC_MAXIMIZE,
@@ -313,6 +345,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     match (m, Op::from(wp.0)) {
         (WM_DO, Some(Op::Quit)) => PostQuitMessage(0),
         (WM_DO, Some(k @ (Op::Keys | Op::NoKeys))) => crate::winkey::set(k == Op::Keys, true),
+        (WM_DO, Some(k @ (Op::Switch | Op::SwitchExceptFull | Op::NoSwitch))) =>
+            crate::winkey::helper_switch(k != Op::NoSwitch, k == Op::SwitchExceptFull),
+        (WM_DO, Some(Op::TakeSwitch)) => return LRESULT(crate::winkey::take_helper_switch() as isize),
         (WM_DO, Some(op)) => act(op, hw(lp.0)),
         (WM_DO, None) => {}
         _ => return DefWindowProcW(h, m, wp, lp),
@@ -323,6 +358,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
 /// 主程序退出时跟着退出
 unsafe fn serve() -> windows::core::Result<()> {
     let Some(main) = crate::find_ctl() else { return Ok(()) };
+    crate::winkey::helper_target(main);
     let p = OpenProcess(PROCESS_SYNCHRONIZE, false, crate::taskbar::pid_of(main))?.0 as isize;
     std::thread::spawn(move || {
         WaitForSingleObject(HANDLE(p as _), INFINITE);
@@ -355,9 +391,10 @@ mod tests {
     }
     #[test]
     fn ops() {
-        for o in [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close, Op::Keys, Op::NoKeys, Op::Calm, Op::Uncalm] { assert_eq!(Op::from(o as usize), Some(o)); }
+        for o in [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close, Op::Keys, Op::NoKeys, Op::Calm, Op::Uncalm,
+            Op::Switch, Op::SwitchExceptFull, Op::NoSwitch, Op::TakeSwitch] { assert_eq!(Op::from(o as usize), Some(o)); }
         // 加了操作就要改 VER，再改这里：不改的话老用户的助手一直是旧的，也没有提醒
-        assert_eq!((Op::from(9), ver().as_str()), (None, "3"));
+        assert_eq!((Op::from(13), ver().as_str()), (None, "4"));
         assert_eq!(Op::from(usize::MAX), None);
     }
     #[test]

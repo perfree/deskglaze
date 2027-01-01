@@ -5,6 +5,7 @@ use crate::dock::{flat, Item, K};
 use crate::gfx::*;
 use crate::popup::*;
 use crate::SURF_CLASS;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 /// 扇形最多几个
@@ -20,6 +21,58 @@ const OPEN: f32 = 240.0;
 pub struct Leaf { name: String, /** 图标缓存键、来源、窗口 */ key: String, from: String, win: isize, act: Act, busy: bool }
 #[derive(Clone, Debug)]
 pub struct Fan { leaves: Vec<Leaf>, grid: bool, born: Option<Instant> }
+
+/// 每次悬停有自己的结果。移走、切到另一个目录或单击后，旧线程不能再打开面板。
+#[derive(Clone, Debug)]
+pub struct Folder {
+    pub key: String,
+    rows: Arc<OnceLock<Vec<Entry>>>,
+    ready: bool,
+    pressed: Option<String>,
+}
+
+#[derive(Debug)]
+struct Entry { name: String, file: String, path: String }
+
+impl Folder {
+    pub fn load(it: &Item, ui: isize) -> Self {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        let folder = Self { key: it.key.clone(), rows: Arc::default(), ready: false, pressed: None };
+        let (pending, dir, name) = (Arc::downgrade(&folder.rows), it.target.clone(), it.name.clone());
+        std::thread::spawn(move || {
+            let (v, n) = crate::dock::listing(&dir, true);
+            if pending.strong_count() == 0 { return; }
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let rows = folder_leaves(&dir, &name, MOST, v, n).into_iter()
+                .take_while(|_| pending.strong_count() > 0)
+                .map(|l| {
+                    let file = l.from;
+                    // 只显示解析出的路径，启动仍用原快捷方式，保留它的参数和工作目录。
+                    let path = (com && file.to_ascii_lowercase().ends_with(".lnk"))
+                        .then(|| crate::tasks::resolve_link(&file)).flatten().map(|v| v.0)
+                        .filter(|s| !s.is_empty()).unwrap_or_else(|| file.clone());
+                    Entry { name: l.name, file, path }
+                }).collect();
+            if com { unsafe { CoUninitialize(); } }
+            if let Some(data) = pending.upgrade() {
+                let _ = data.set(rows);
+                unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_FOLDER), LPARAM(0)); }
+            }
+        });
+        folder
+    }
+
+    /// 只在界面线程收到通知时切换，确保一次测量和绘制用的是同一份内容。
+    pub fn loaded(&mut self) { self.ready = self.rows.get().is_some(); }
+    pub fn press(&mut self, hit: Option<Act>) {
+        self.pressed = match hit { Some(Act::Launch(file, _)) => Some(file), _ => None };
+    }
+    pub fn release(&mut self, hit: Option<&Act>) -> bool {
+        matches!((self.pressed.take(), hit), (Some(from), Some(Act::Launch(to, _))) if from == *to)
+    }
+}
 
 /// 按住了展开的分组里的一个。拖开一点才算拖，图标浮在鼠标上，拖进 Dock 才落进去
 pub struct Pull { pub key: String, from: (f32, f32), pub on: bool, ghost: Option<Surface> }
@@ -43,7 +96,7 @@ fn display_name(file: bool, mut name: String) -> String {
 
 /// 只有空目录和未完全列出的目录才需要额外入口。
 fn files(dir: &str, name: &str, room: usize) -> Vec<Leaf> {
-    let (v, n) = crate::dock::listing(dir);
+    let (v, n) = crate::dock::listing(dir, false);
     folder_leaves(dir, name, room, v, n)
 }
 
@@ -76,6 +129,43 @@ fn folder_labels_and_open_entry() {
 }
 
 impl App {
+    /// 悬停时逐行显示名称和路径，沿用弹出菜单的滚动条和命中裁剪。
+    pub fn dock_folder_preview(&self, g: &Gfx, p: &Popup, folder: &Folder, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+        const ROW: f32 = 46.;
+        let sw = (self.screen.right - self.screen.left) as f32 / self.scale;
+        let sh = (self.screen.bottom - self.screen.top) as f32 / self.scale;
+        let side = match p.at { At::Beside(_, d, _) => d, _ => 0. };
+        let offset = match p.at { At::Above(_, b) | At::Under(_, b) => b, _ => 0. };
+        let w = (sw - side - 2. * M).clamp(160., 388.);
+        let Some(rows) = folder.rows.get().filter(|_| folder.ready) else {
+            g.text(t!("panel.loading"), R::new(M, M, w, ROW), 12., false, Al::C, g.fg2());
+            return (w, ROW, 0.);
+        };
+        let total = rows.len() as f32 * ROW;
+        let room = ((sh - offset - 2. * M - 10.) / ROW).floor().clamp(1., 8.);
+        let h = total.min(room * ROW) + 10.;
+        let max = total + 10. - h;
+        if g.dry.get() { return (w, h, max); }
+        let rail = p.menu_rail();
+        let px = (32. * self.max_scale()).ceil() as i32;
+        g.clip(Some(R::new(M, M + 5., w, h - 10.)));
+        for (i, row) in rows.iter().enumerate() {
+            let y = M + 5. + i as f32 * ROW - p.scroll;
+            let r = R::new(M + 5., y, w - if rail.is_some() { 18. } else { 10. }, ROW);
+            let Some(hit) = menu_hit(r, M + h - 5.) else { continue };
+            p.hover(g, r, g.soft(7.), hit.has(p.mouse.0, p.mouse.1));
+            if let Some(pic) = self.icons.get(&format!("fan:{}", row.file), &row.file, 0, px) {
+                g.image(&pic, R::new(r.x + 8., y + 7., 32., 32.), 1.);
+            }
+            g.text(&row.name, R::new(r.x + 50., y + 3., r.w - 58., 21.), 13., false, Al::L, g.fg());
+            g.text(&row.path, R::new(r.x + 50., y + 23., r.w - 58., 18.), 11.5, false, Al::L, g.fg2());
+            hits.push((hit, Act::Launch(row.file.clone(), String::new())));
+        }
+        g.clip(None);
+        if let Some(rail) = rail { rail.draw(g, p, hits, g.fg2()); }
+        (w, h, max)
+    }
+
     pub fn open_fan(&mut self, it: &Item, at: At) {
         let side = !matches!(at, At::Above(..));
         let leaves: Vec<Leaf> = if it.k == K::Group {
@@ -198,6 +288,38 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_click_must_start_and_end_on_the_same_item() {
+        let mut f = Folder { key: "folder".into(), rows: Arc::default(), ready: false, pressed: None };
+        let item = |file: &str| Act::Launch(file.into(), String::new());
+        f.press(None);
+        assert!(!f.release(Some(&item("a"))));
+        f.press(Some(item("a")));
+        assert!(!f.release(Some(&item("b"))));
+        f.press(Some(item("b")));
+        assert!(f.release(Some(&item("b"))));
+        assert!(!f.release(Some(&item("b"))));
+        assert_eq!(Kind::Folder(f).hover_key(), Some("folder"));
+        assert!(Kind::Fan(Fan { leaves: vec![], grid: true, born: None }).hover_key().is_none());
+    }
+
+    #[test]
+    fn hover_keeps_shortcuts_ahead_of_the_display_limit() {
+        let d = std::env::temp_dir().join(format!("deskglaze-hover-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..35 { std::fs::create_dir_all(d.join(i.to_string())).unwrap(); }
+        std::fs::write(d.join("工具.LnK"), "").unwrap();
+        let dir = d.to_string_lossy();
+        let (v, n) = crate::dock::listing(&dir, true);
+        let rows = folder_leaves(&dir, "工具箱", MOST, v, n);
+        assert_eq!(rows.len(), MOST + 1);
+        assert_eq!(rows[0].name, "工具");
+        assert!(matches!(&rows[0].act, Act::Launch(target, _) if target.ends_with("工具.LnK")));
+        assert_eq!(rows[MOST].from, dir);
+        assert_ne!(files(&dir, "工具箱", MOST)[0].name, "工具");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn shapes() {
         assert_eq!([1, 2, 4, 5, 9, 10, 25, 36, 60].map(cols), [1, 2, 2, 3, 3, 4, 5, 6, 6]);

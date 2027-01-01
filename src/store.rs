@@ -142,12 +142,12 @@ struct Index { tag: String, time: u64, top: String, kinds: Vec<Kind>, list: Vec<
 fn parse(s: &str) -> Option<Index> { parse_in(crate::lang::code(), s) }
 fn parse_in(code: &str, s: &str) -> Option<Index> {
     let (mut tag, mut time, mut top, mut kinds, mut v) = (String::new(), 0, String::new(), Vec::<Kind>::new(), Vec::<Entry>::new());
-    // 跟踪当前条目是否已读到当前语言的多行 about/note/news，防止中英混拼
-    let mut loc_mask = 0u8;
+    // 旧版清单可按任意顺序给出各语言。每种文案独立选语言，多行简介要整组替换。
+    let mut ranks = [0; 6];
     for l in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if let Some(id) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if !plain(id) { return None; }
-            loc_mask = 0;
+            ranks.fill(0);
             v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), about: vec![], notes: vec![], news: vec![], by: String::new(), kind: OTHER.into(), run: false, version: String::new(), version_key: String::new(), api: 0, perms: vec![], files: vec![], icon: None, preview: None, have: Have::No, pick: None, old: false, best: None, installs: 0, touched: false });
             continue;
         }
@@ -157,29 +157,34 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
             if k == "tag" && kinds.len() < 32 { kinds.push(Kind { key: kind(x), names: vec![] }); }
             if let (Some(c), Some(k)) = (k.strip_prefix("tag."), kinds.last_mut()) { k.names.push((c.into(), x.trim().chars().take(24).collect())); }
         }
-        // name.en= 这样的行只在对应语言下使用；清单里排在原文后面，直接盖掉
-        let (k, is_loc) = match k.split_once('.') { Some((k, c)) if c == code => (k, true), Some(_) => continue, None => (k, false) };
-        let push_prose = |dst: &mut Vec<String>, bit: u8, max_lines: usize, max_chars: usize, mask: &mut u8| {
+        let (k, rank) = match k.split_once('.') {
+            Some((k, c)) if c == code => (k, 3),
+            Some((k, "en")) if crate::lang::fallback_en(code) && matches!(k, "name" | "desc" | "author" | "about" | "note" | "news") => (k, 2),
+            Some(_) => continue,
+            None => (k, 1),
+        };
+        let mut prefer = |i: usize| {
+            if rank < ranks[i] || x.trim().is_empty() { return false; }
+            ranks[i] = rank;
+            true
+        };
+        let push_prose = |dst: &mut Vec<String>, prev: &mut u8, max_lines: usize, max_chars: usize| {
             let line: String = x.chars().filter(|c| !c.is_control()).take(max_chars).collect();
             let line = line.trim();
-            if line.is_empty() { return; }
-            if is_loc {
-                if (*mask & bit) == 0 { dst.clear(); *mask |= bit; }
-            } else if (*mask & bit) != 0 {
-                return;
-            }
+            if line.is_empty() || rank < *prev { return; }
+            if rank > *prev { dst.clear(); *prev = rank; }
             if dst.len() < max_lines { dst.push(line.to_string()); }
         };
         match (k, v.last_mut()) {
             ("ref", None) => tag = x.into(),
             ("time", None) => time = x.parse().ok()?,
             ("top", None) => top = x.into(),
-            ("author", Some(e)) => e.by = x.chars().take(24).collect(),
-            ("name", Some(e)) => e.name = x.chars().take(24).collect(),
-            ("desc", Some(e)) => e.desc = x.chars().filter(|c| !c.is_control()).take(400).collect(),
-            ("about", Some(e)) => push_prose(&mut e.about, 1, 8, 400, &mut loc_mask),
-            ("note", Some(e)) => push_prose(&mut e.notes, 2, 6, 320, &mut loc_mask),
-            ("news", Some(e)) => push_prose(&mut e.news, 4, 6, 320, &mut loc_mask),
+            ("author", Some(e)) if prefer(0) => e.by = x.chars().take(24).collect(),
+            ("name", Some(e)) if prefer(1) => e.name = x.chars().take(24).collect(),
+            ("desc", Some(e)) if prefer(2) => e.desc = x.chars().filter(|c| !c.is_control()).take(400).collect(),
+            ("about", Some(e)) => push_prose(&mut e.about, &mut ranks[3], 8, 400),
+            ("note", Some(e)) => push_prose(&mut e.notes, &mut ranks[4], 6, 320),
+            ("news", Some(e)) => push_prose(&mut e.news, &mut ranks[5], 6, 320),
             ("tag", Some(e)) => e.kind = kind(x),
             ("run", Some(e)) => e.run = x == "1",
             ("version", Some(e)) => { e.version = crate::plugin::ver(x); e.version_key = crate::plugin::ver_key(x); }
@@ -641,12 +646,17 @@ pub fn refresh(ui: isize, force: bool, gap: u64, src: usize, own: &str) {
 
 /// 商店里的先后：hot 时按安装次数，否则精选在前；一样的照清单原来的顺序
 pub fn sort(v: &mut [&Entry], hot: bool) { if hot { v.sort_by_key(|e| std::cmp::Reverse(e.installs)); } else { v.sort_by_key(|e| e.best.unwrap_or(usize::MAX)); } }
-/// 安装次数怎么写：上万的写成 1.2 万 / 12K
-pub fn times(n: u64, zh: bool) -> String {
-    let (unit, name) = if zh { (10_000, " 万") } else { (1_000, "K") };
+pub fn times(n: u64) -> String { times_in(n, crate::lang::code()) }
+fn times_in(n: u64, lang: &str) -> String {
+    let (unit, name) = match lang {
+        "zh" => (10_000, " 万"), "zh-TW" => (10_000, " 萬"),
+        "ja" => (10_000, "万"), "ko" => (10_000, "만"),
+        _ => (1_000, "K"),
+    };
     if n < unit { return n.to_string(); }
-    let t = n * 10 / unit;
-    if t < 1000 && t % 10 > 0 { format!("{}.{}{name}", t / 10, t % 10) } else { format!("{}{name}", t / 10) }
+    let t = n / (unit / 10);
+    let sep = if matches!(lang, "fr" | "de" | "es") { ',' } else { '.' };
+    if t < 1000 && t % 10 > 0 { format!("{}{sep}{}{name}", t / 10, t % 10) } else { format!("{}{name}", t / 10) }
 }
 /// 第一次装好一个插件：把计数用的小文件下载一次，GitHub 会数下载了几次。不带任何别的内容。
 /// 与插件从哪里下载无关；同一台电脑上每个插件只算一次。没连上的先记着（前面加 ?），下次打开插件页再试。id 是刚装好的，空的只补记
@@ -803,7 +813,9 @@ mod tests {
         (l[1].installs, l[3].installs, l[3].best, l[2].best) = (5, 90, Some(0), Some(1));
         let ids = |hot| { let mut v: Vec<&Entry> = l.iter().collect(); sort(&mut v, hot); v.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(" ") };
         assert_eq!((ids(false).as_str(), ids(true).as_str()), ("dd cc aa bb", "dd bb aa cc"));
-        assert_eq!([(9999, true), (10_000, true), (12_345, true), (1_234_567, true), (999, false), (1500, false)].map(|(n, zh)| times(n, zh)), ["9999", "1 万", "1.2 万", "123 万", "999", "1.5K"]);
+        assert_eq!([9999, 10_000, 12_345, 1_234_567].map(|n| times_in(n, "zh")), ["9999", "1 万", "1.2 万", "123 万"]);
+        assert_eq!([999, 1500].map(|n| times_in(n, "en")), ["999", "1.5K"]);
+        assert_eq!(["zh-TW", "ja", "ko", "fr", "de", "es"].map(|c| times_in(12_345, c)), ["1.2 萬", "1.2万", "1.2만", "12,3K", "12,3K", "12,3K"]);
     }
     #[test]
     fn line_endings() {
@@ -988,6 +1000,9 @@ mod tests {
         let s = &format!("ref=v\n[a]\nauthor=示例团队\nauthor.en=Example Team\nname=待办\nname.en=To-do\nname.fr=x\ndesc=记事\nabout=详细第一段\nabout=详细第二段\nabout.en=Detail one\nnote=仅存本机\nnews=修复闪退\nnews.en=Fixed crash\ntag=效率\nfile=plugin.ini|{}|5\n", "0".repeat(64));
         let zh = parse_in("zh", s).unwrap().list.remove(0);
         let en = parse_in("en", s).unwrap().list.remove(0);
+        let fr = parse_in("fr", s).unwrap().list.remove(0);
+        assert_eq!((fr.name.as_str(), fr.by.as_str(), &fr.about), ("x", "Example Team", &en.about));
+        assert_eq!(parse_in("zh-TW", s).unwrap().list[0].name, zh.name);
         assert_eq!((zh.name.as_str(), zh.desc.as_str(), zh.kind.as_str()), ("待办", "记事", "效率"));
         assert_eq!((en.name.as_str(), en.desc.as_str(), en.kind.as_str()), ("To-do", "记事", "效率"));
         assert_eq!(zh.about, vec!["详细第一段", "详细第二段"]);

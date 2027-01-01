@@ -106,7 +106,9 @@ impl StoreDoc {
             let good = |r: &&Release| r.ok(&p.id) && self.bad(&p.id, &r.package.sha256).is_none();
             // 照发布时排的先后，第一个能用的；都不能用就列出最新的，说明要更新程序
             let r = p.releases.iter().filter(good).find(|r| r.fits()).or_else(|| p.releases.iter().find(good))?;
-            let say = |m: &BTreeMap<String, String>, n: usize| m.get(code).or(m.get("zh")).map(|s| s.chars().filter(|c| !c.is_control()).take(n).collect()).unwrap_or_else(|| p.id.clone());
+            let say = |m: &BTreeMap<String, String>, n: usize| crate::lang::plugin_languages(code)
+                .find_map(|lang| m.get(lang).filter(|s| !s.trim().is_empty()))
+                .map(|s| s.chars().filter(|c| !c.is_control()).take(n).collect()).unwrap_or_else(|| p.id.clone());
             let clean_vec = |v: &[String], max_lines: usize, max_chars: usize| -> Vec<String> {
                 v.iter()
                     .map(|s| s.chars().filter(|c| !c.is_control()).take(max_chars).collect::<String>())
@@ -116,11 +118,8 @@ impl StoreDoc {
                     .collect()
             };
             let say_list = |m: &BTreeMap<String, Vec<String>>, max_lines: usize, max_chars: usize| -> Vec<String> {
-                if let Some(v) = m.get(code) {
-                    let out = clean_vec(v, max_lines, max_chars);
-                    if !out.is_empty() { return out; }
-                }
-                m.get("zh").map(|v| clean_vec(v, max_lines, max_chars)).unwrap_or_default()
+                crate::lang::plugin_languages(code).filter_map(|lang| m.get(lang))
+                    .map(|v| clean_vec(v, max_lines, max_chars)).find(|v| !v.is_empty()).unwrap_or_default()
             };
             Some(Entry {
                 id: p.id.clone(), name: say(&p.name, 24), desc: say(&p.desc, 400), about: say_list(&p.about, 8, 400), notes: say_list(&p.notes, 6, 320), news: say_list(&r.news, 6, 320), by: p.author.chars().take(24).collect(), kind: store::kind(&p.category),
@@ -205,7 +204,9 @@ pub fn install(e: &Entry, src: usize, own: &str) -> Result<(), String> {
     if !g.doc.offers(e, p) { return Err(t!("store.err.stale").into()); }
     let files = fetch(e, p, src, own)?;
     if !honest(e, p, &files) { return Err(t!("store.err.sha").into()); }
-    place(&crate::config::dir(), Receipt::new(e, p, None), &files)
+    place(&crate::config::dir(), Receipt::new(e, p, None), &files)?;
+    olds::tidy();
+    Ok(())
 }
 type Files = Vec<(String, Vec<u8>)>;
 fn fetch(e: &Entry, p: &Pick, src: usize, own: &str) -> Result<Files, String> {
@@ -365,7 +366,9 @@ mod tests {
         let e = doc(|_| {}).list("en").remove(0);
         assert_eq!((e.id.as_str(), e.name.as_str(), e.kind.as_str(), e.version.as_str(), e.too_new(), e.run), ("js-clock", "Focus clock", "效率", "1.0.0", false, false));
         assert_eq!((e.files.len(), e.icon.is_some(), e.pick.as_ref().unwrap().repo()), (2, true, "perfree/deskglaze-plugins"));
-        assert_eq!(doc(|_| {}).list("fr")[0].name, "番茄时钟");
+        assert_eq!(doc(|_| {}).list("zh-TW")[0].name, "番茄时钟");
+        assert_eq!(doc(|_| {}).list("fr")[0].name, "Focus clock");
+        assert_eq!(doc(|v| v["plugins"][0]["name"]["fr"] = json!("Horloge")).list("fr")[0].name, "Horloge");
         // 精选和安装次数是后加的，没有也照常
         assert_eq!((e.best, e.installs), (None, 0));
         let e = doc(|v| { v["featured"] = json!(["x", "js-clock"]); v["installs"] = json!({ "js-clock": 42 }); }).list("zh").remove(0);
@@ -391,6 +394,8 @@ mod tests {
         assert_eq!(ee.about, vec!["Intro 1", "Intro 2"]);
         assert_eq!(ee.notes, vec!["作者备注"], "空白 en 列表应回退 zh");
         assert_eq!(ee.news, vec!["1.0 initial"]);
+        assert_eq!(rich.list("ja")[0].about, ee.about);
+        assert_eq!(rich.list("zh-TW")[0].news, ez.news);
     }
     #[test]
     fn choosing() {

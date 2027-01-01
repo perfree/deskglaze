@@ -1,6 +1,9 @@
 //! 顶栏
 mod adaptive;
+pub(crate) mod edge;
 mod floating;
+mod plugin_drag;
+mod tray_tip;
 use crate::app::App;
 use crate::dock::K;
 use crate::gfx::*;
@@ -13,20 +16,20 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, PluginOverflow, ImeSystem, ImeProvider, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
+pub enum Hit { Logo, User, App, Edit, Window, Native(usize), Tray(isize, u32), More, PluginOverflow(usize), ImeSystem, ImeProvider, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
 
 impl Hit {
     /// 告诉插件这一块是什么；空着的地方不说
     pub fn kind(&self) -> Option<&'static str> {
         Some(match self {
-            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More | Hit::PluginOverflow => "more", Hit::ImeSystem | Hit::ImeProvider => "ime",
+            Hit::Logo => "logo", Hit::User => "user", Hit::App => "title", Hit::Edit | Hit::Window | Hit::Native(_) => "menu", Hit::Tray(..) => "tray", Hit::More | Hit::PluginOverflow(_) => "more", Hit::ImeSystem | Hit::ImeProvider => "ime",
             Hit::Desk => "desktop", Hit::Control => "control", Hit::Clock => "clock", Hit::Bell => "bell", Hit::Plug(_) => "plugin", Hit::Start => "start", Hit::Task(_) | Hit::Win(_) => "app", Hit::Gap => return None,
         })
     }
 }
 
 /// 正按着的任务按钮、插件或托盘图标：松开才算点击，移动超过几像素算拖动
-pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool }
+pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool, tray_owner: Option<tray::MenuPress> }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TrayFrom { Bar, Pop }
@@ -89,8 +92,12 @@ pub struct Bar {
     pub slot: crate::slots::Slot,
     pub surf: Surface,
     pub sensor: Surface,
+    pub(crate) edge: Option<edge::Edge>,
     pub hits: Vec<(R, Hit)>,
-    overflow: Vec<usize>,
+    /// 各区按原顺序收起的插件。
+    overflow: [Vec<usize>; 3],
+    plugin_zones: [Vec<usize>; 3],
+    pub(crate) plugin_drag: Option<plugin_drag::PluginDrag>,
     pub hover: Option<Hit>,
     /// 音乐动画的位置
     pub eq: Option<R>,
@@ -113,10 +120,16 @@ pub struct Bar {
     /// 上次画的任务按钮有哪些；增减后正在让位
     tasks: Vec<String>, flow: bool,
     departures: std::cell::RefCell<crate::gfx::Departures>,
+    laid: Option<Laid>,
+    /// 离屏自检：上次只补画了哪一块
+    #[cfg(feature = "shot")]
+    pub patched: Option<R>,
     /// 鼠标正停在哪个托盘图标上
-    pub on_tray: Option<(isize, u32)>,
+    on_tray: Option<tray_tip::Hover>,
     /// 顶栏有自己的底色，不是只有文字浮在壁纸上
     pub plate: bool,
+    /// 已绘制的灵动岛留白宽度和相对屏幕中心的偏移。
+    pub isle_slot: (f32, f32),
     /// 自动隐藏时鼠标是否正在顶栏/边缘感应区上
     pub mouse: bool,
     /// 自动隐藏进度：0.0 完全显示，1.0 完全收起
@@ -139,8 +152,9 @@ impl Bar {
         let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, crate::drop::Accept::Hover); }
         Ok(Bar {
+            edge: None,
             slot: Default::default(),
-            surf, sensor, hits: vec![], overflow: vec![], hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), on_tray: None, plate: false, mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
+            surf, sensor, hits: vec![], overflow: Default::default(), plugin_zones: Default::default(), plugin_drag: None, hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, isle_slot: (0., 0.), mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -216,6 +230,29 @@ impl<'a> Sheer<'a> { fn on(g: &'a Gfx, r: R, k: f32) -> Sheer<'a> { if k < 1.0 {
 impl Drop for Sheer<'_> { fn drop(&mut self) { if let Some(g) = self.0 { g.unlayer(); } } }
 fn name(h: &Hit) -> String { format!("{h:?}") }
 
+/// 定时变化的内容：只有它变了时，不必重画整条顶栏
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Part { Clock, Plugins, Tray }
+impl Part {
+    fn has(self, h: &Hit) -> bool {
+        match self { Part::Clock => *h == Hit::Clock, Part::Plugins => matches!(h, Hit::Plug(_) | Hit::PluginOverflow(_)), Part::Tray => matches!(h, Hit::Tray(..) | Hit::More) }
+    }
+}
+/// 上次画完时顶栏的样子。除了各块的内容，别的都一样才能只补一部分
+#[derive(PartialEq)]
+struct Laid { at: (i32, i32, i32, i32), scale: f32, look: (u8, f32), full: f32, tone: u32, ink: u8, lit: bool, /** 每块：点击目标、位置、宽度、内容的指纹 */ row: Vec<(Hit, f32, f32, u64)> }
+impl Laid {
+    /// 要重画的水平范围：指定的那几块，加上位置、宽度、内容变了的。None 要整条画
+    fn touched(&self, now: &Laid, part: Part) -> Option<(f32, f32)> {
+        if (self.at, self.scale, self.look, self.full, self.tone, self.ink, self.lit) != (now.at, now.scale, now.look, now.full, now.tone, now.ink, now.lit) || self.row.len() != now.row.len() { return None; }
+        let mut span: Option<(f32, f32)> = None;
+        for (a, b) in self.row.iter().zip(&now.row).filter(|(a, b)| a != b || part.has(&b.0)) {
+            for (_, x, w, _) in [a, b] { span = Some(span.map_or((*x, x + w), |s| (s.0.min(*x), s.1.max(x + w)))); }
+        }
+        span
+    }
+}
+
 /// 顶栏上的一小块：宽度、点击目标、画法
 struct Piece { w: f32, hit: Hit, d: D }
 
@@ -258,32 +295,30 @@ fn slot(rs: &[R], from: usize, x: f32) -> usize {
     rs.iter().enumerate().filter(|(i, r)| *i != from && x > r.x + r.w / 2.0 - if *i > from { rs[from].w } else { 0.0 }).count()
 }
 
-/// 岛的两侧各有 half 宽：一侧放不下时，先把插件挪到另一侧，再收起应用菜单的末几项，最后压短插件的文字。
-/// 托盘、时钟等留在原位，不拆散
-fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32, legacy: impl Fn(usize) -> bool) {
+/// 顶栏可能比屏幕短，只保留与岛相交的部分。平衡、压缩、悬浮放大和绘制共用同一组宽度。
+fn island_space(width: f32, (gap, shift): (f32, f32)) -> Option<[f32; 3]> {
+    if gap <= 0. || width <= 0. { return None; }
+    let center = width * 0.5 + shift;
+    let left = (center - gap * 0.5).clamp(0., width);
+    let end = (center + gap * 0.5).clamp(0., width);
+    (end > left).then_some([left, end - left, width - end])
+}
+
+/// 灵动岛两侧独立布局。只在固定模块本身已经挤满时收起应用菜单，插件留在原区。
+fn balance(l: &mut Vec<Piece>, r: &mut [Piece], [left, _, right]: [f32; 3], legacy: impl Fn(usize) -> bool) {
     let sum = |v: &[Piece]| v.iter().map(|p| p.w).sum::<f32>();
-    let plug = |p: &Piece| matches!(p.hit, Hit::Plug(_));
-    let movable = |p: &Piece| plug(p) || matches!(p.d, D::Slot);
     let menu = |p: &Piece| matches!(p.hit, Hit::Native(_) | Hit::Edit | Hit::Window);
-    if sum(r) > half {
-        // 菜单可以让位，算空间时不计
-        let mut room = half - l.iter().filter(|p| !menu(p)).map(|p| p.w).sum::<f32>();
-        let mut i = 0;
-        while i < r.len() && sum(r) > half {
-            if movable(&r[i]) && r[i].w <= room { room -= r[i].w; l.push(r.remove(i)); } else { i += 1; }
-        }
-    } else {
-        for i in (0..l.len()).rev() {
-            if sum(l) <= half { break; }
-            if movable(&l[i]) && sum(r) + l[i].w <= half { r.insert(0, l.remove(i)); }
-        }
+    let mut fixed: f32 = l.iter().filter(|p| !matches!(p.hit, Hit::Plug(_))).map(|p| p.w).sum();
+    if l.iter().any(|p| matches!(p.hit, Hit::Plug(_))) { fixed += 28.; }
+    while fixed > left {
+        let Some(i) = l.iter().rposition(menu) else { break };
+        fixed -= l.remove(i).w;
     }
-    while sum(l) > half { let Some(i) = l.iter().rposition(menu) else { break }; l.remove(i); }
     // 只有未声明紧凑文字、也没有图标的旧插件才截短文字。其余由 adaptive 按优先级处理。
     let clip = |p: &Piece| matches!(p.hit, Hit::Plug(i) if legacy(i));
-    for v in [l, r] {
+    for (v, limit) in [(l.as_mut_slice(), left), (r, right)] {
         const MIN: f32 = 72.0;
-        let (over, slack) = (sum(v) - half, v.iter().filter(|p| clip(p)).map(|p| (p.w - MIN).max(0.0)).sum::<f32>());
+        let (over, slack) = (sum(v) - limit, v.iter().filter(|p| clip(p)).map(|p| (p.w - MIN).max(0.0)).sum::<f32>());
         if over <= 0.0 || slack <= 0.0 { continue; }
         // 多压半个像素，免得舍入后仍差一点
         let k = ((over + 0.5) / slack).min(1.0);
@@ -292,26 +327,91 @@ fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32, legacy: impl Fn(us
 }
 
 /// 三个区域各自的起点与放得下的块。右侧优先，中间其次，左侧用剩余空间；返回 [(起点, 起始下标, 结束下标); 3]
-/// isle：中间是给灵动岛留的空位，岛不会动，所以空位必须在正中，右侧不能越过它
-fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize); 3] {
+fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: Option<[f32; 3]>) -> [(f32, usize, usize); 3] {
     let total = x1 - x0;
     // 右侧放不下时从最左边的块开始舍弃
-    let most = if isle { (total - w[1].iter().sum::<f32>()).max(0.0) / 2.0 } else { total * 0.75 };
+    let most = isle.map_or(total * 0.75, |space| space[2]);
     let (mut rs, mut rw) = (w[2].len(), 0.0);
     while rs > 0 && rw + w[2][rs - 1] <= most { rs -= 1; rw += w[2][rs]; }
     let r0 = x1 - rw;
     let (mut ce, mut cw) = (0, 0.0);
     while ce < w[1].len() && cw + w[1][ce] <= r0 - x0 { cw += w[1][ce]; ce += 1; }
     // 中间区域尽量居中，被右侧挤到时左移
-    let c0 = (x0 + (total - cw) / 2.0).min(r0 - cw).max(x0);
+    let c0 = isle.map_or_else(|| (x0 + (total - cw) / 2.0).min(r0 - cw).max(x0), |space| x0 + space[0]);
+    if isle.is_some() { ce = w[1].len(); }
     let limit = if ce > 0 { c0 } else { r0 };
     let (mut le, mut lw) = (0, 0.0);
     while le < w[0].len() && x0 + lw + w[0][le] <= limit { lw += w[0][le]; le += 1; }
     [(x0, 0, le), (c0, 0, ce), (r0, rs, w[2].len())]
 }
 
+// 固定模块或托盘超宽时，省略号也留在原区，从本区优先保留的一端腾出位置。
+fn arrange_bar(zones: &mut [Vec<Piece>; 3], x0: f32, x1: f32, space: Option<[f32; 3]>) -> [(f32, usize, usize); 3] {
+    let pos = arrange_tray(zones, x0, x1, space);
+    let mut changed = false;
+    for (z, &(start, from, to)) in pos.iter().enumerate() {
+        let row = &mut zones[z];
+        let Some(i) = row.iter().position(|p| p.hit == Hit::PluginOverflow(z)) else { continue };
+        if (from..to).contains(&i) {
+            let x = start + row[from..i].iter().map(|p| p.w).sum::<f32>();
+            let mid = (x0 + x1) * 0.5;
+            if space.is_some() || z == 1 || (z == 0 && x + row[i].w <= mid) || (z == 2 && x >= mid) { continue; }
+        }
+        row.remove(i);
+        let button = Piece { w: 28., hit: Hit::PluginOverflow(z), d: D::Glyph(0xE712) };
+        if z == 2 { row.push(button); } else { row.insert(0, button); }
+        changed = true;
+    }
+    if changed { arrange_tray(zones, x0, x1, space) } else { pos }
+}
+
+// 常驻和系统提升的图标可超过自动上限。先按实际宽度布局，若托盘被截断，
+// 给「更多」留出位置。只收起本屏放不下的项，不改常驻偏好和排序。
+fn arrange_tray(zones: &mut [Vec<Piece>; 3], x0: f32, x1: f32, space: Option<[f32; 3]>) -> [(f32, usize, usize); 3] {
+    let layout = |rows: &[Vec<Piece>; 3]| {
+        let ws: [Vec<f32>; 3] = std::array::from_fn(|z| rows[z].iter().map(|p| p.w).collect());
+        arrange([&ws[0], &ws[1], &ws[2]], x0, x1, space)
+    };
+    let pos = layout(zones);
+    let tray = |p: &Piece| matches!(p.hit, Hit::Tray(..) | Hit::More);
+    for (z, &(_, from, to)) in pos.iter().enumerate() {
+        let row = &mut zones[z];
+        if !row[..from].iter().chain(&row[to..]).any(tray) { continue; }
+        let mut at = row.iter().position(tray).unwrap();
+        let mut room: f32 = row[from..to].iter().filter(|p| tray(p) || matches!(p.d, D::TraySpace)).map(|p| p.w).sum();
+        // 左侧和中间区域尾部的时钟等也需要预留空间。
+        if z != 2 {
+            room -= row[to..].iter().filter(|p| !tray(p) && !matches!(p.d, D::TraySpace)).map(|p| p.w).sum::<f32>();
+        }
+        // 极窄时该区没有完整的托盘格子，把入口挪到优先保留的一端。
+        if room < 24.0 {
+            row.retain(|p| !tray(p) && !matches!(p.d, D::TraySpace));
+            at = if z == 2 { row.len() } else { 0 };
+        } else {
+            room -= 24.0;
+            row.retain(|p| {
+                if matches!(p.hit, Hit::Tray(..)) {
+                    if room < p.w { return false; }
+                    room -= p.w;
+                    true
+                } else { p.hit != Hit::More && !matches!(p.d, D::TraySpace) }
+            });
+        }
+        row.insert(at.min(row.len()), Piece { w: 24.0, hit: Hit::More, d: D::Glyph(0xE70D) });
+        return layout(zones);
+    }
+    pos
+}
+
 /// 叠成两行时的字号：两行都要放进顶栏
-fn small(f: f32, bh: f32) -> f32 { (f - 3.0).min(bh / 2.0 - 3.5).max(8.0) }
+// 测量和绘制必须用相同字号，双行给上下两行各留出行距。
+fn plugin_font(size: Option<f32>, bar: f32, height: f32, stacked: bool) -> f32 {
+    if stacked {
+        size.unwrap_or(bar - 3.0).min(height / 2.0 - 3.5).max(8.0)
+    } else {
+        size.unwrap_or(bar).min(height - 4.0)
+    }
+}
 /// 上方右角留给最大化窗口的标题栏按钮。所有坐标都用虚拟桌面的物理像素。
 fn bar_sensor_at(a: RECT, screen: RECT, low: bool, scale: f32) -> (i32, i32, i32, i32) {
     let end = if low { a.right } else { a.right.min(screen.right - (150.0 * scale).round() as i32) };
@@ -441,11 +541,11 @@ impl App {
         if p.bar.box_w > 0.0 {
             return Some(Piece { w: (p.bar.box_w + 8.0).min(328.0), hit: Hit::Plug(i), d: D::Plug(i) });
         }
-        let f = c.bar_font;
+        let f = plugin_font(p.bar_font, c.bar_font, c.bar_h, false);
         let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
         // 叠成两行的按较长的一行算
         let wide = |t: &str| p.rows(t).map_or_else(|| g.width(t, f, c.bar_bold), |(a, b)| {
-            let s = small(f, c.bar_h);
+            let s = plugin_font(p.bar_font, c.bar_font, c.bar_h, true);
             g.width(a, s, c.bar_bold).max(g.width(b, s, c.bar_bold))
         });
         // 留好了宽度的正好用那么宽；没有留的取整到 8，内容变化时相邻的不跟着抖
@@ -484,21 +584,36 @@ impl App {
         }
     }
 
-    /// 仅在顶栏完全收起且启用自动隐藏时显示边缘感应条（按缩放适配厚度）
+    /// 有延迟时不放置挡住点击的窗口。0 ms 保留原来的即时感应条和拖放行为。
     pub fn sync_bar_sensor(&mut self) {
         if !self.full && self.cfg.bar_on() && self.cfg.bar_autohide && self.bar.hidden() {
             let a = self.bar_area();
             self.bar.span = (a.left, a.right);
             let q = bar_sensor_at(a, self.screen, self.cfg.low(), self.scale);
+            if self.cfg.bar_reveal_ms.round() > 0.0 {
+                if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
+                edge::track(&mut self.bar.edge, self.bar.sensor.hwnd, q);
+                return;
+            }
+            self.bar.edge = None;
             if self.bar.sensor.show_sensor(&self.g, q) { self.sensor_shown(&self.bar.sensor); }
-        } else if self.bar.sensor.shown.get() {
-            self.bar.sensor.show(false);
+        } else {
+            self.bar.edge = None;
+            if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
         }
     }
 
-    pub fn draw_bar(&mut self) {
+    pub fn draw_bar(&mut self) { self.draw_bar_in(None) }
+    /// 只有 part 那几块的内容变了；别处也有变化、正在动时自动整条重画
+    pub fn draw_bar_in(&mut self, part: Option<Part>) {
+        if crate::display_power::off() { return; }
+        if self.full || !self.cfg.bar_on() || !self.bar.hidden() { self.bar.edge = None; }
         // 不显示时没有东西可滑，留着会一直以为还在动
-        if self.full || !self.cfg.bar_on() || self.bar.hidden() { self.bar.carry = None; self.bar.sweep.set(vec![], (0, 0), 1.0); }
+        if self.full || !self.cfg.bar_on() || self.bar.hidden() {
+            self.tray_hover(TrayFrom::Bar, None);
+            self.bar.carry = None;
+            self.bar.sweep.set(vec![], (0, 0), 1.0);
+        }
         if self.full {
             if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
             self.place_slot(None);
@@ -573,36 +688,52 @@ impl App {
         }
         let mut zones: [Vec<Piece>; 3] = std::array::from_fn(|z| self.cfg.zones[z].iter().flat_map(|m| { let m = crate::config::mod_id(*m); self.stand_in(m).map(|p| vec![p]).unwrap_or_else(|| self.pieces(m, &tray)) }).collect());
         let pad = 8.0 + rad * 0.3;
-        // 灵动岛占据正中，原本居中的模块移到右侧最前面
-        let gap = self.island_gap();
-        if gap > 0.0 {
+        self.bar.isle_slot = self.island_slot();
+        let available = plate.w - 2.0 * pad;
+        let space = island_space(available, self.bar.isle_slot);
+        if let Some([_, gap, _]) = space {
             let mid = std::mem::replace(&mut zones[1], vec![Piece { w: gap, hit: Hit::Gap, d: D::Gap }]);
             zones[2].splice(0..0, mid);
+        }
+        if let Some(limits) = space {
             let [l, _, r] = &mut zones;
-            balance(l, r, (plate.w - 2.0 * pad - gap) / 2.0, |i| {
+            balance(l, r, limits, |i| {
                 let l = &self.plugins.list[i].bar;
                 l.compact.is_empty() && l.icon == 0 && l.priority.is_none() && l.box_w == 0.0
             });
         }
-        if c.float_islands { self.expand_module(&mut zones, plate.w - 2.0 * pad, gap); }
-        let (compact, overflow) = adaptive::fit(&mut zones, plate.w - 2.0 * pad, gap, |i| {
+        if c.float_islands { self.expand_module(&mut zones, available, space); }
+        for (ids, row) in self.bar.plugin_zones.iter_mut().zip(&zones) {
+            ids.clear();
+            ids.extend(row.iter().filter_map(|p| if let Hit::Plug(i) = p.hit { Some(i) } else { None }));
+        }
+        let (compact, mut overflow) = adaptive::fit(&mut zones, available, space, |i| self.cfg.bar_more.contains(&self.plugins.list[i].id), |i| {
             let p = &self.plugins.list[i];
             let line = &p.bar;
             let icon = if line.icon != 0 { c.bar_icon + 14.0 } else { 0.0 };
             let short = if line.compact.is_empty() || line.box_w > 0.0 { 0.0 } else {
                 self.g.width(&line.compact, c.bar_font, c.bar_bold).ceil() + if icon == 0.0 { 14.0 } else { icon + 5.0 }
             };
-            let priority = if self.cfg.bar_keep.contains(&p.id) { 101 } else { line.priority.unwrap_or(50) };
+            let priority = if self.cfg.bar_keep.last() == Some(&p.id) { 102 }
+                else if self.cfg.bar_keep.contains(&p.id) { 101 } else { line.priority.unwrap_or(50) };
             adaptive::Options { priority, short, icon }
+        }, |z| {
+            let label = t!("bar.plugin.more");
+            Piece { w: self.g.width(label, c.bar_font, c.bar_bold).ceil() + 28.0,
+                hit: Hit::PluginOverflow(z), d: D::Text(label.into(), c.bar_bold, Al::C) }
         });
+        if !self.cfg.bar_more_order.is_empty() {
+            for ids in &mut overflow {
+                ids.sort_by_key(|&i| self.cfg.bar_more_order.iter().position(|id| id == &self.plugins.list[i].id).unwrap_or(usize::MAX));
+            }
+        }
         self.bar.overflow = overflow;
         let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
         let tk = tray::TASKS.lock().unwrap().clone();
         let mut eq = None;
         let mut slot_right: Option<i32> = None;
         let away = self.away();
-        let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
-        let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad, gap > 0.0);
+        let pos = arrange_bar(&mut zones, plate.x + pad, plate.x + plate.w - pad, space);
         let cards = if c.float_islands {
             let cards = floating::plates(&zones, &pos, plate);
             self.bar.surf.glass_cards(if blur { &cards } else { &[] }, c.blur);
@@ -612,7 +743,6 @@ impl App {
 
         let mut hits: Vec<(R, Hit)> = vec![];
         // 单独放的不参加拖动排序
-        let alone: Vec<usize> = (0..self.plugins.list.len()).filter(|i| self.stands(&self.plugins.list[*i])).collect();
         // 任务按钮增减：别的滑过去让位。其他时候位置变了（时间、网速变宽）照旧直接就位
         let now: Vec<String> = zones.iter().flatten().filter(|p| matches!(p.hit, Hit::Task(_) | Hit::Win(_))).map(|p| name(&p.hit)).collect();
         self.bar.go.still.set(!self.fx_ok());
@@ -639,7 +769,37 @@ impl App {
         let mid = y + bh / 2.0;
         g.ink.set(b.ink);
         let (apart, mut runs) = (self.busy && b.carry.is_none() && b.hide == 0.0 && (full == 0.0 || full == 1.0) && (firm == 0.0 || firm == 1.0), vec![]);
-        b.surf.draw(g, |g| {
+        // 电量、音量、窗口标题这些变了不一定单独通知，每次都比一下，变了就一起补画
+        let mark_of = |p: &Piece| {
+            use std::hash::{Hash, Hasher};
+            let mut m = std::hash::DefaultHasher::new();
+            let win = |h: &isize| (*h, *h == self.fg, self.flash.contains(h), tk.get(h).map(|t| (t.progress, t.state)));
+            match &p.d {
+                D::Clock(a, z) => (a, z).hash(&mut m),
+                D::Text(t, bold, _) => (t, bold).hash(&mut m),
+                D::Status => (st.battery, c.st_percent, st.net as u8, vol_glyph(st.vol)).hash(&mut m),
+                D::Desks => st.desks.hash(&mut m),
+                D::Bell(n) => (*n > 0, c.dnd).hash(&mut m),
+                D::Ime => self.ime_key().map(|k| k.0).hash(&mut m),
+                D::Glyph(k) => k.hash(&mut m),
+                D::Tray(i) => (tray[*i].rev, self.tray_blink.opacity(&tray[*i]).to_bits()).hash(&mut m),
+                D::Task(i) => self.dock.items[*i].wins.iter().map(win).collect::<Vec<_>>().hash(&mut m),
+                D::Win(_, h) => (win(h), self.wins.iter().find(|w| w.hwnd == *h).map(|w| &w.title)).hash(&mut m),
+                D::Plug(i) => { let l = &plugins[*i].bar; (&l.text, &l.compact, l.icon, l.color, l.box_w.to_bits(), plugins[*i].anim).hash(&mut m) }
+                D::Logo | D::User | D::Start | D::Line | D::TraySpace | D::Gap | D::Slot => {}
+            }
+            m.finish()
+        };
+        let laid = Laid {
+            at: (b.surf.x, b.surf.y, b.surf.w, b.surf.h), scale: s, look, full, tone, ink: b.ink, lit: g.lit(),
+            row: pos.iter().enumerate().flat_map(|(z, &(x, from, to))| zones[z][from..to].iter().scan(x, |x, p| { let at = *x; *x += p.w; Some((p.hit.clone(), at, p.w, mark_of(p))) })).collect(),
+        };
+        let rest = !appearing && !b.dirty && !b.flow && b.carry.is_none() && b.hide == 0.0 && !b.go.moving() && b.departures.borrow().is_empty()
+            && drag.is_none() && b.plugin_drag.is_none() && !c.float_islands && !b.surf.lifted();
+        let span = part.filter(|_| rest).and_then(|p| b.laid.as_ref()?.touched(&laid, p));
+        // 正好切在两块之间：多留一点会切到旁边胶囊的圆角，边上的抗锯齿就和整条画的不一样
+        let part = span.map(|(l, r)| R::new(l, 0.0, r - l, b.surf.h as f32 / s));
+        let drawn = b.surf.try_draw_in(g, 255, part, |g| {
             if c.float_islands {
                 for &(r, radius) in &cards {
                     if full < 1.0 { g.plate(r, radius, look); }
@@ -666,7 +826,7 @@ impl App {
             if let Some(k) = &b.carry {
                 let kind = |i: usize| std::mem::discriminant(&row[i].0.hit);
                 held = row.iter().position(|p| name(&p.0.hit) == k.key);
-                let same: Vec<usize> = (0..row.len()).filter(|i| held.is_some_and(|h| kind(*i) == kind(h)) && !matches!(row[*i].0.hit, Hit::Plug(p) if alone.contains(&p))).collect();
+                let same: Vec<usize> = (0..row.len()).filter(|i| held.is_some_and(|h| kind(*i) == kind(h))).collect();
                 for &i in &same {
                     let (p, x, _) = row[i];
                     row[i].2 = if held == Some(i) {
@@ -713,6 +873,7 @@ impl App {
             for last in [false, true] {
                 for (at, &(p, _, x)) in row.iter().enumerate().filter(|r| (Some(r.0) == held) == last) {
                     let r = R::new(x, y, p.w, bh);
+                    if matches!(p.d, D::Status) && g.out(r, 4.0) { continue; }
                     if let D::Line = p.d { g.fill(R::new(x + 5.0, y + bh * 0.24, 1.0, bh * 0.52), 0.0, g.line()); continue; }
                     let hot = b.go.lit(&format!("h{}", name(&p.hit)), b.hover.as_ref() == Some(&p.hit));
                     if hot > 0.0 {
@@ -771,7 +932,7 @@ impl App {
                                 None => g.fill(ir.inset(1.0), n * 0.22, g.track()),
                             } }
                             if list { continue; }
-                            let state = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
+                            let state = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.has_progress());
                             if let Some(t) = state { gauge(g, q, t, apart.then_some(&mut runs)); }
                             else if !it.wins.is_empty() { mark(g, &c, if c.dot_style == 0 { 2 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, on, false, true, it.wins.len()); }
                         }
@@ -788,12 +949,16 @@ impl App {
                                 None => g.fill(ir.inset(1.0), n * 0.22, g.track()),
                             }
                             if wide { g.text(self.wins.iter().find(|w| w.hwnd == *hw).map(|w| w.title.as_str()).unwrap_or(&it.name), R::new(ir.x + n + 7.0, y, p.w - n - 25.0, bh), f - 0.5, false, Al::L, fg); }
-                            if let Some(t) = tk.get(hw).filter(|t| t.state != 0) { gauge(g, q, t, apart.then_some(&mut runs)); }
+                            if let Some(t) = tk.get(hw).filter(|t| t.has_progress()) { gauge(g, q, t, apart.then_some(&mut runs)); }
                             else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true, 1); }
                         }
                         D::Ime => {
                             let n = c.bar_icon + 1.0;
                             if let Some(b) = self.ime_icon() { g.image(&b, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), 1.0); }
+                        }
+                        D::Text(s, bold, _) if matches!(p.hit, Hit::PluginOverflow(_)) => {
+                            g.text(s, R::new(x + 7., y, p.w - 26., bh), f, *bold, Al::C, fg);
+                            g.glyph(0xE70D, R::new(x + p.w - 17., y, 11., bh), 9., fg);
                         }
                         D::Text(s, bold, Al::C) => g.text(s, r, f, *bold, Al::C, fg),
                         D::Text(s, bold, _) => g.text(s, R::new(x + 10.0, y, p.w - 19.0, bh), f, *bold, Al::L, fg),
@@ -851,11 +1016,14 @@ impl App {
                             if l.icon != 0 { g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col); x += c.bar_icon + 5.0; }
                             let tw = r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 };
                             if let Some((a, b)) = plugins[*i].rows(&l.text) {
-                                let s = small(f, bh);
+                                let s = plugin_font(plugins[*i].bar_font, f, bh, true);
                                 let h = s + 2.5;
                                 g.text(a, R::new(x, mid - h, tw, h), s, c.bar_bold, Al::L, col);
                                 g.text(b, R::new(x, mid, tw, h), s, c.bar_bold, Al::L, col);
-                            } else { g.text(&l.text, R::new(x, y, tw, bh), f, c.bar_bold, Al::L, col); }
+                            } else {
+                                let size = plugin_font(plugins[*i].bar_font, f, bh, false);
+                                g.text(&l.text, R::new(x, y, tw, bh), size, c.bar_bold, Al::L, col);
+                            }
                             if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, c.bar_gap, 20.0, bh)); }
                         }
                         D::Bell(n) => {
@@ -864,22 +1032,31 @@ impl App {
                         }
                         D::Status => {
                             let mut k = x + 3.0;
-                            if let Some((p, ac)) = st.battery.filter(|_| c.st_battery) {
-                                battery(g, k + BATTERY_SLOT / 2.0, mid, s, (p, ac), c.st_percent, fg);
+                            if let Some(state) = st.battery.filter(|_| c.st_battery) {
+                                battery(g, k + BATTERY_SLOT / 2.0, mid, s, state, c.st_percent, fg);
                                 k += BATTERY_SLOT;
                             }
                             if c.st_net {
                                 network(g, k + (c.bar_icon + 11.0) * 0.5, mid, c.bar_icon, st.net, fg);
                                 k += c.bar_icon + 11.0;
                             }
-                            for (on, gl) in [(c.st_volume, vol_glyph(st.vol)), (c.st_control, 0xE9E9)] {
-                                if !on { continue; }
-                                if let (0xE9E9, Some(b)) = (gl, &pics[2]) { g.image(b, R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), 1.0); } else { g.glyph(gl, R::new(k, y, c.bar_icon + 11.0, bh), c.bar_icon, fg); }
+                            if c.st_volume {
+                                g.glyph(vol_glyph(st.vol), R::new(k, y, c.bar_icon + 11.0, bh), c.bar_icon, fg);
                                 k += c.bar_icon + 11.0;
+                            }
+                            if c.st_control {
+                                if let Some(b) = &pics[2] {
+                                    g.image(b, R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), 1.0);
+                                } else {
+                                    control_icon(g, k + (c.bar_icon + 11.0) / 2.0, mid, c.bar_icon, fg);
+                                }
                             }
                         }
                     }
                 }
+            }
+            if let Some(lx) = b.plugin_drag.as_ref().and_then(|d| d.bar_line()) {
+                g.fill(R::new(lx - 1.5, y + 4., 3., bh - 8.), 1.5, g.accent);
             }
             if let Some(d) = drag {
                 if let TrayDrop::Bar(idx, lx) = d.drop {
@@ -890,6 +1067,8 @@ impl App {
             }
         });
         g.ink.set(0);
+        self.bar.laid = drawn.then_some(laid);
+        #[cfg(feature = "shot")] { self.bar.patched = part; }
         if !away {
             tray::set_rects(&tray);
             // 收起来的图标，应用问位置时答这个按钮
@@ -910,6 +1089,7 @@ impl App {
         // 完全收起时 surf 不可见。首次绘制的 show(true) 会提顶，随后再恢复插件和各屏弹层。
         if appearing && self.bar.surf.shown.get() { self.raise_view_chrome(&self.bar.surf); }
         self.bar.hits = hits;
+        self.sync_tray_tip(TrayFrom::Bar);
         if self.bar.carry.as_ref().is_some_and(|c| c.drawn()) { self.bar.carry = None; }
         if self.bar.flow && !self.bar.go.sliding() { self.bar.flow = false; }
         if !away && was != (self.bar.plate, self.bar.ink) && self.island.is_some() { self.island_draw(); }
@@ -935,6 +1115,8 @@ impl App {
     }
 
     pub fn bar_down(&mut self, b: u8, x: i32, y: i32, dbl: bool) {
+        self.tray_hover(TrayFrom::Bar, None);
+        self.home(|a| a.close_win_v_clips());
         let hit = self.bar_hit(x, y);
         if b == 0 && !dbl && self.cfg.tray_drag && !self.away() {
             if let Some(Hit::Tray(hw, u)) = hit {
@@ -944,24 +1126,31 @@ impl App {
             }
         }
         // 插件只有左键能拖，右键照旧按下就出菜单
-        if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..) | Hit::Plug(_))) = hit.filter(|h| b == 0 || !matches!(h, Hit::Plug(_))) {
+        if b == 0 {
+            if let Some(Hit::Plug(i)) = hit {
+                return self.start_plugin_drag(i, false, x, y);
+            }
+        }
+        if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..))) = hit {
             if matches!(h, Hit::Task(_) | Hit::Win(_)) {
                 if self.pop.is_some() { self.take_front(); }
                 self.untimer(crate::app::T_HOVER);
                 self.dock.armed = false;
                 self.dock.hover_mute = self.bar_item(&h).map(|i| (self.dock.items[i].key.clone(), crate::dock::cursor_pt()));
             }
-            self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false });
+            self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false, tray_owner: None });
             unsafe { SetCapture(self.bar.surf.hwnd); }
             if let Hit::Tray(hw, u) = h {
+                let pt = self.bar.surf.screen_point(x, y);
                 self.close_pop();
-                self.tray_send(hw, u, b, if dbl { tray::Phase::Dbl } else { tray::Phase::Down });
+                self.tray_send((hw, u), b, if dbl { tray::Phase::Dbl } else { tray::Phase::Down }, pt, None);
             }
             return;
         }
         self.bar_click(if dbl { 3 } else { b }, x, y);
     }
     pub fn bar_up(&mut self, b: u8, x: i32, y: i32) {
+        if self.plugin_drag_up(self.bar.surf.hwnd.0 as isize, b, x, y) { return; }
         let Some(d) = self.bar.hold.take() else { return };
         if !self.bar.cursor_over() { self.bar.mouse = false; }
         self.bar.dirty = true;
@@ -969,24 +1158,31 @@ impl App {
         if d.on {
             if let Some(c) = &mut self.bar.carry { c.release(); }
             if matches!(d.hit, Hit::Task(_)) { self.save_pins(); self.cfg.save(); self.sync_dock(); }
-            if matches!(d.hit, Hit::Plug(_)) { self.cfg.save(); self.home(|a| a.draw_prefs()); }
             self.bar.hover = self.bar_hit(x, y);
             return self.draw_bar();
         }
-        // 移到别处再松开：取消
-        if d.b != b || self.bar_hit(x, y).as_ref() != Some(&d.hit) { return; }
-        if let Hit::Tray(hw, u) = d.hit { self.tray_send(hw, u, b, tray::Phase::Up); } else { self.bar_click(b, x, y); }
+        if d.b != b { return; }
+        let hit = self.bar_hit(x, y);
+        // 右键按住期间可能重新登记，交给 tray_send 核实收到按下的是哪个图标。
+        if d.tray_owner.is_none() && hit.as_ref() != Some(&d.hit) { return; }
+        if let Some(Hit::Tray(hw, u)) = hit {
+            self.tray_send((hw, u), b, tray::Phase::Up, self.bar.surf.screen_point(x, y), d.tray_owner);
+        } else if d.tray_owner.is_none() {
+            self.bar_click(b, x, y);
+        }
     }
     /// 拖到一半鼠标被抢走（弹出了系统对话框、锁屏）：就地放下，不会一直粘在鼠标上
-    pub fn bar_lost(&mut self) { if self.bar.hold.as_ref().is_some_and(|d| d.on) { self.bar_up(0, -1, -1); } }
-    /// 按住任务按钮或插件拖动：越过哪个就排到哪里。返回是否正在按住
+    pub fn bar_lost(&mut self) {
+        if self.bar.hold.as_ref().is_some_and(|d| d.on) { self.bar_up(0, -1, -1); }
+        // 按下就弹出的菜单可能接管鼠标，松开会交给菜单，不再交给顶栏。
+        else if self.bar.hold.as_ref().is_some_and(|d| d.tray_owner.is_some()) { self.bar.hold = None; }
+    }
+    /// 按住任务按钮拖动：越过哪个就排到哪里。返回是否正在按住
     pub fn bar_drag(&mut self, x: i32, y: i32) -> bool {
         let lx = self.bar.surf.to_logical(x, y).0;
-        // 单独放的插件在设置里换位置，这里只能点
-        let fixed = matches!(self.bar.hold.as_ref().map(|d| &d.hit), Some(Hit::Plug(i)) if self.plugins.list.get(*i).is_some_and(|p| self.stands(p)));
         let Some(d) = &mut self.bar.hold else { return false };
         // 顶栏的合并任务按钮和 Dock 共用固定顺序。
-        if fixed || d.b != 0 || matches!(d.hit, Hit::Tray(..)) || self.cfg.dock_lock && matches!(d.hit, Hit::Task(_)) { return true; }
+        if d.b != 0 || matches!(d.hit, Hit::Tray(..)) || self.cfg.dock_lock && matches!(d.hit, Hit::Task(_)) { return true; }
         if !d.on {
             if (lx - d.x).abs() <= 8.0 { return true; }
             d.on = true;
@@ -998,11 +1194,10 @@ impl App {
             // 先按原来的先后画一次，记下各自从哪里出发
             self.draw_bar();
         }
-        let alone: Vec<usize> = (0..self.plugins.list.len()).filter(|i| self.stands(&self.plugins.list[*i])).collect();
         let (Some(hit), Some(c)) = (self.bar.hold.as_ref().map(|d| d.hit.clone()), &mut self.bar.carry) else { return true };
         c.nudge((lx, 0.0));
         // 只在同类之间排
-        let (rs, hs): (Vec<R>, Vec<Hit>) = self.bar.hits.iter().filter(|h| std::mem::discriminant(&h.1) == std::mem::discriminant(&hit) && !matches!(h.1, Hit::Plug(i) if alone.contains(&i))).cloned().unzip();
+        let (rs, hs): (Vec<R>, Vec<Hit>) = self.bar.hits.iter().filter(|h| std::mem::discriminant(&h.1) == std::mem::discriminant(&hit)).cloned().unzip();
         let Some(from) = hs.iter().position(|h| *h == hit) else { return true };
         let to = slot(&rs, from, c.want(rs[from]).0);
         if to == from { return true; }
@@ -1015,11 +1210,6 @@ impl App {
             (Hit::Win(a), Hit::Win(b)) => {
                 let at = |h: &isize| self.win_order.iter().position(|x| x == h);
                 if let (Some(i), Some(j)) = (at(a), at(b)) { let h = self.win_order.remove(i); self.win_order.insert(j, h); self.draw_bars(); }
-            }
-            (Hit::Plug(a), Hit::Plug(b)) => {
-                // 拖动途中插件可能被重新载入，序号不一定还有效
-                let id = |k: &usize| self.plugins.list.get(*k).map(|p| p.id.clone());
-                if let (Some(a), Some(b)) = (id(a), id(b)) { self.plug_move(&a, &b); self.draw_bars(); }
             }
             _ => {}
         }
@@ -1034,6 +1224,7 @@ impl App {
     }
     /// btn：0 左 1 右 2 中 3 双击
     pub fn bar_click(&mut self, btn: u8, x: i32, y: i32) {
+        self.home(|a| a.close_win_v_clips());
         let Some(h) = self.bar_hit(x, y) else {
             self.close_pop();
             if btn == 3 {
@@ -1088,18 +1279,8 @@ impl App {
             Hit::Edit => self.toggle(Kind::Menu(edit_menu()), At::Below(r.x)),
             Hit::Window => self.toggle(Kind::Menu(self.window_menu()), At::Below(r.x)),
             Hit::Native(i) => { let m = self.native_popup(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
-            Hit::PluginOverflow => {
-                let menu = self.bar.overflow.iter().filter_map(|&i| {
-                    let p = self.plugins.list.get(i)?;
-                    let label = if p.bar.text.is_empty() { p.name.clone() } else { format!("{}   {}", p.name, p.bar.text) };
-                    let mut menu = self.plugin_menu(i);
-                    let action = if matches!(p.panel.as_str(), "custom" | "monitor") { Some(Act::PlugOpen(p.id.clone())) }
-                        else if !p.bar.act.is_empty() { Some(Act::PlugAct(p.id.clone(), p.bar.act.clone())) }
-                        else if !p.bar.open.is_empty() { Some(Act::Launch(p.bar.open.clone(), p.bar.args.clone())) }
-                        else { None };
-                    if let Some(a) = action { menu.insert(1, mi(t!("menu.open"), a)); }
-                    Some(mi(&label, Act::PlugSub(menu)).hint("›"))
-                }).collect();
+            Hit::PluginOverflow(z) => {
+                let menu = self.plugin_overflow_menu(z, r);
                 self.toggle(Kind::Menu(menu),At::Mid(r.x+r.w/2.));
             }
             Hit::More => self.toggle(Kind::Tray, At::BelowRight(r.x + r.w + 60.0)),
@@ -1116,21 +1297,34 @@ impl App {
             Hit::Control => self.open_control(At::BelowRight(r.x + r.w)),
             Hit::Clock => self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)),
             Hit::Bell => self.open_notes(),
-            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "monitor") => self.open_monitor(At::BelowRight(r.x + r.w)),
-            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "custom") => {
-                let (id, at) = (self.plugins.list[i].id.clone(), if self.plugins.list[i].panel_float { At::Spot } else { At::Mid(r.x + r.w / 2.0) });
-                self.open_panel(&id, at)
+            Hit::Plug(i) => {
+                if btn == 1 || !self.activate_bar_plugin(i, r) {
+                    let m = self.plugin_menu(i);
+                    self.toggle(Kind::Menu(m), At::Below(r.x));
+                }
             }
-            // 新写法里点一下可以直接做事；以前的插件照旧出菜单
-            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| (!p.js.is_empty() || !p.replaces.is_empty()) && !(p.bar.act.is_empty() && p.bar.open.is_empty())) => {
-                let p = &self.plugins.list[i];
+            Hit::Tray(..) | Hit::Gap | Hit::Task(_) | Hit::Win(_) => {}
+        }
+    }
+
+    /// 顶栏和“更多”共用左键动作。没有主动作时，由调用处在对应位置打开菜单。
+    pub(crate) fn activate_bar_plugin(&mut self, i: usize, r: R) -> bool {
+        let Some(p) = self.plugins.list.get(i) else { return false };
+        match p.panel.as_str() {
+            "monitor" => self.open_monitor(At::BelowRight(r.x + r.w)),
+            "custom" => {
+                let at = if p.panel_float { At::Spot } else { At::Mid(r.x + r.w / 2.) };
+                let id = p.id.clone();
+                self.open_panel(&id, at);
+            }
+            _ if (!p.js.is_empty() || !p.replaces.is_empty()) && !(p.bar.act.is_empty() && p.bar.open.is_empty()) => {
                 let (id, l) = (p.id.clone(), p.bar.clone());
                 self.close_pop();
                 if l.act.is_empty() { self.command(&l.open, &l.args) } else { self.plugins.act(self.ctl, &id, &l.act, "") }
             }
-            Hit::Plug(i) => { let m = self.plugin_menu(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
-            Hit::Tray(..) | Hit::Gap | Hit::Task(_) | Hit::Win(_) => {}
+            _ => return false,
         }
+        true
     }
 
     /// 从开始按钮打开应用面板的位置：按钮靠左时贴着它，否则在屏幕中间
@@ -1140,35 +1334,24 @@ impl App {
         if r.x < w * 0.22 { At::Below(r.x.max(8.0)) } else { At::Mid(w / 2.0) }
     }
 
-    /// 从托盘面板里点：鼠标已经松开，按下和松开一起补上
+    /// 左键唤醒（包括拖动判定结束后的点击）：按下和松开一起补上。
     pub fn tray_click(&mut self, hw: isize, uid: u32, btn: u8) {
-        self.tray_send(hw, uid, btn, tray::Phase::Down);
-        self.tray_send(hw, uid, btn, tray::Phase::Up);
+        let pt = crate::dock::cursor_pt();
+        self.tray_send((hw, uid), btn, tray::Phase::Down, pt, None);
+        self.tray_send((hw, uid), btn, tray::Phase::Up, pt, None);
     }
-    /// 鼠标在顶栏上移动或离开（None）：把悬停转告托盘应用
-    pub fn tray_hover(&mut self, h: Option<&Hit>) {
-        let now = match h { Some(Hit::Tray(a, b)) => Some((*a, *b)), _ => None };
-        let was = std::mem::replace(&mut self.bar.on_tray, now);
-        if now.is_none() && was.is_none() { return; }
-        if now != was {
-            self.untimer(crate::app::T_TIP);
-            if let Some(k) = was { self.tray_tell(k, tray::Hover::Leave); }
-            if now.is_some() { self.timer(crate::app::T_TIP, 400); }
-        }
-        if let Some(k) = now { self.tray_tell(k, tray::Hover::Move); }
-    }
-    pub fn tray_tell(&self, k: (isize, u32), what: tray::Hover) {
-        let i = tray::ICONS.lock().unwrap().iter().find(|i| (i.hwnd, i.uid) == k).cloned();
-        let mut p = POINT::default();
-        unsafe { let _ = GetCursorPos(&mut p); }
-        if let Some(i) = i { tray::hover(&i, what, p.x, p.y); }
-    }
-    fn tray_send(&mut self, hw: isize, uid: u32, btn: u8, ph: tray::Phase) {
-        if btn == 1 { self.tray_at = Some(std::time::Instant::now()); crate::fx::hush(); }
+    /// 坐标来自本次鼠标消息。等队列处理到点击时，光标可能已经移开。
+    pub(crate) fn tray_send(&mut self, (hw, uid): (isize, u32), btn: u8, ph: tray::Phase, pt: (i32, i32), owner: Option<tray::MenuPress>) {
         let i = tray::ICONS.lock().unwrap().iter().find(|i| i.hwnd == hw && i.uid == uid).cloned();
-        let mut p = POINT::default();
-        unsafe { let _ = GetCursorPos(&mut p); }
         let Some(i) = i else { return };
+        if owner.is_some_and(|pressed| !pressed.matches(&i)) { return; }
+        if btn == 1 { self.tray_at = Some(std::time::Instant::now()); crate::fx::hush(); }
+        if btn == 1 && matches!(ph, tray::Phase::Down) {
+            let pressed = Some(tray::MenuPress::new(&i));
+            if let Some(m) = &mut self.tray_menu { m.press = pressed; }
+            else if let Some(hold) = &mut self.bar.hold { hold.tray_owner = pressed; }
+            tray::request_callback(&i);
+        }
         if i.cbmsg != 0 && btn == 0 && !matches!(ph, tray::Phase::Up) && self.genie_ok() && !crate::fx::prep_hwnd(hw) && self.cfg.genie_tray {
             if let Some(w) = crate::fx::visible_main(hw) {
                 let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
@@ -1199,6 +1382,7 @@ impl App {
             } else if btn == 0 && !i.exe.is_empty() {
                 match self.wins.iter().find(|w| w.exe.eq_ignore_ascii_case(&i.exe)).map(|w| w.hwnd) {
                     Some(h) => self.win_show(h),
+                    None if i.shadow_lock() => {} // 无回调时不能再启动一个锁屏进程
                     None if i.aumid.contains('!') => tasks::launch(&format!("shell:AppsFolder\\{}", i.aumid), ""),
                     // 有的托盘程序只管图标，界面是另一个程序，再启动它没有用，还可能被它的自我保护拒绝（火绒就是）
                     None => tasks::open_tray_app(i.exe.clone()),
@@ -1206,7 +1390,9 @@ impl App {
             }
             return;
         }
-        tray::click(&i, btn, ph, p.x, p.y);
+        // 按下时还没有回调，松手前补登记成功了。只给核实过的同一图标补发按下。
+        if owner.is_some_and(|press| press.waiting) { tray::click(&i, btn, tray::Phase::Down, pt.0, pt.1); }
+        tray::click(&i, btn, ph, pt.0, pt.1);
     }
 
     pub fn tray_drag_start(&mut self, hwnd: isize, uid: u32, from: TrayFrom, cap: HWND, sx: i32, sy: i32) {
@@ -1219,18 +1405,30 @@ impl App {
         unsafe { SetCapture(cap); }
     }
 
-    fn tray_drag_screen(&self, h: isize, x: i32, y: i32) -> Option<(i32, i32)> {
+    fn drag_screen(&self, h: isize, x: i32, y: i32) -> Option<(i32, i32)> {
         if h == self.bar.surf.hwnd.0 as isize { Some((self.bar.surf.x + x, self.bar.surf.y + y)) }
         else { self.pop.as_ref().filter(|p| p.surf.hwnd.0 as isize == h).map(|p| (p.surf.x + x, p.surf.y + y)) }
     }
 
+    /// 使用上次真正画出的图标来分配面板和拖动位置。图标数组在刷新时可能重排。
+    pub(crate) fn visible_tray(&self, icons: &[tray::Icon]) -> (Vec<usize>, Vec<usize>) {
+        let (mut show, mut rest) = self.cfg.tray_view(icons);
+        if !self.dock_fill() && self.bar.hits.iter().any(|(_, h)| *h == Hit::More) {
+            show.retain(|&i| {
+                let icon = &icons[i];
+                if self.bar.hits.iter().any(|(_, h)| *h == Hit::Tray(icon.hwnd, icon.uid)) { true }
+                else { rest.push(i); false }
+            });
+        }
+        (show, rest)
+    }
     fn tray_drop_at(&self, d: &TrayDrag, sx: i32, sy: i32) -> (TrayDrop, bool) {
         let s = self.scale;
         if let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Tray) && p.tab == 0) {
             let (px, py) = ((sx - p.surf.x) as f32 / s, (sy - p.surf.y) as f32 / s);
             let (pw, ph) = (p.surf.w as f32 / s - 2.0 * M, p.surf.h as f32 / s - 2.0 * M);
             let ic = tray::snap(|_| true);
-            let (_, rest) = self.cfg.tray_view(&ic);
+            let (_, rest) = self.visible_tray(&ic);
             let peers = rest.iter().filter(|&&i| (ic[i].hwnd, ic[i].uid) != (d.hwnd, d.uid)).count();
             if let Some(idx) = tray_drop_pop(px, py, pw, ph, peers, d.from == TrayFrom::Bar) {
                 return (TrayDrop::Pop(idx), false);
@@ -1290,7 +1488,7 @@ impl App {
 
     pub fn tray_drag_move(&mut self, h: isize, x: i32, y: i32) -> bool {
         if self.tray_drag.as_ref().is_none_or(|d| d.cap.0 as isize != h) { return false; }
-        let Some((sx, sy)) = self.tray_drag_screen(h, x, y) else { return true };
+        let Some((sx, sy)) = self.drag_screen(h, x, y) else { return true };
         let mut started = false;
         if let Some(d) = &mut self.tray_drag {
             if !d.on {
@@ -1301,8 +1499,6 @@ impl App {
         }
         if started {
             self.bar.hover = None;
-            self.tray_hover(None);
-            self.untimer(crate::app::T_TIP);
             self.untimer(crate::app::T_HOVER);
         }
         let (drop, over_more) = {
@@ -1344,7 +1540,7 @@ impl App {
     pub fn tray_drag_up(&mut self, h: isize, b: u8, x: i32, y: i32) -> bool {
         if self.tray_drag.as_ref().is_none_or(|d| d.cap.0 as isize != h) { return false; }
         if b != 0 { return true; }
-        let pt = self.tray_drag_screen(h, x, y);
+        let pt = self.drag_screen(h, x, y);
         let Some(d) = self.tray_drag.take() else { return false };
         if !self.bar.cursor_over() { self.bar.mouse = false; }
         self.bar.dirty = true;
@@ -1366,7 +1562,7 @@ impl App {
         let ic = tray::snap(|_| true);
         if let Some(live) = ic.iter().find(|i| (i.hwnd, i.uid) == (d.hwnd, d.uid)) {
             let key = self.cfg.tray_key(live, &ic);
-            let (bar_vis, pop_vis) = self.cfg.tray_view(&ic);
+            let (bar_vis, pop_vis) = self.visible_tray(&ic);
             let peers = |v: &[usize]| -> Vec<String> {
                 v.iter().filter(|&&i| (ic[i].hwnd, ic[i].uid) != (d.hwnd, d.uid)).map(|&i| self.cfg.tray_key(&ic[i], &ic)).collect()
             };
@@ -1392,7 +1588,7 @@ impl App {
                 _ => {}
             }
         }
-        let (_, rest_after) = self.cfg.tray_view(&ic);
+        let (_, rest_after) = self.visible_tray(&ic);
         if d.opened || (rest_after.is_empty() && matches!(self.pop, Some(Popup { kind: Kind::Tray, tab: 0, .. }))) {
             self.close_pop();
         }
@@ -1566,6 +1762,22 @@ pub fn logo(g: &Gfx, kind: u8, cx: f32, cy: f32, c: C, k: f32) {
     }
 }
 
+pub(crate) fn control_icon(g: &Gfx, cx: f32, cy: f32, size: f32, fg: C) {
+    let scale = size / 16.0;
+    let width = 16.0 * scale;
+    let height = 5.8 * scale;
+    let radius = height / 2.0;
+    let left = cx - width / 2.0;
+    let offset = 3.85 * scale;
+    let top = R::new(left, cy - offset - radius, width, height);
+    let bottom = R::new(left, cy + offset - radius, width, height);
+    g.stroke(top, radius, fg, 1.25 * scale);
+    g.fill(bottom, radius, opacity(fg, 0.22));
+    g.stroke(bottom, radius, fg, 1.25 * scale);
+    g.circle(left + 3.4 * scale, cy - offset, 1.45 * scale, fg);
+    g.circle(left + width - 3.4 * scale, cy + offset, 1.45 * scale, fg);
+}
+
 const BATTERY_SLOT: f32 = 40.0;
 
 // 150% 下为 36 × 19 像素。低 DPI 留足 12 像素字号，凸头也算在固定槽位内。
@@ -1575,7 +1787,7 @@ fn battery_frame(cx: f32, cy: f32, s: f32) -> R {
     R::new((cx * s - w * 0.55).round() / s, (cy * s - h * 0.5).round() / s, w / s, h / s)
 }
 
-pub(crate) fn battery(g: &Gfx, x: f32, y: f32, s: f32, (p, ac): (u8, bool), percent: bool, fg: C) {
+fn battery(g: &Gfx, x: f32, y: f32, s: f32, (p, ac): (u8, bool), percent: bool, fg: C) {
     let frame = battery_frame(x, y, s);
     let u = frame.w / 36.0;
     let (cx, cy) = (frame.x + frame.w * 0.5, frame.y + frame.h * 0.5);
@@ -1584,14 +1796,14 @@ pub(crate) fn battery(g: &Gfx, x: f32, y: f32, s: f32, (p, ac): (u8, bool), perc
     let empty = rgba(if light { 0xADADB1 } else { 0x68686D }, 1.0);
     let text = rgba(if light { 0x151517 } else { 0xFFFFFF }, 1.0);
     let charge = if !ac && p <= 20 { rgba(if light { 0xFF6056 } else { 0xBC292B }, 1.0) } else { fg };
-    g.fill(R::new(cx + 19.5*u, cy - 3.5*u, 2.5*u, 7.0*u), 1.25*u, opacity(fg, 0.55));
+    g.fill(R::new(cx + 19.5 * u, cy - 3.5 * u, 2.5 * u, 7.0 * u), 1.25 * u, opacity(fg, 0.55));
 
     // 无数字时在闪电边缘镂空，保留透明顶栏下的壁纸。
-    let bolt = if ac && !percent { g.charge_bolt(cx, cy, 1.83*u) } else { None };
-    let bounds = frame.inset(-3.0*u);
-    let mask = bolt.as_ref().and_then(|b| g.mask_around(bounds, b, 1.5*u).ok());
-    if let Some(mask) = &mask { g.layer(bounds, mask, 1.0); }
-    // 分界对齐物理像素；两个互补裁剪共用圆角轮廓，避免重叠的半透明边缘。
+    let mask_bounds = R::new(-13.75, -7.75, 27.5, 15.5);
+    let charging = if ac && !percent { g.scaled_charge(cx, cy, 1.83 * u, mask_bounds) } else { None };
+    if let Some((_, mask)) = &charging { g.layer(frame.inset(-3.0 * u), mask, 1.0); }
+
+    // 分界对齐物理像素，两个互补裁剪共用同一圆角轮廓。
     let pixels = (frame.w * s).round();
     let split = match p {
         0 => 0.0,
@@ -1601,14 +1813,13 @@ pub(crate) fn battery(g: &Gfx, x: f32, y: f32, s: f32, (p, ac): (u8, bool), perc
     for (left, width, color) in [(frame.x, split, charge), (frame.x + split, frame.w - split, empty)] {
         if width <= 0.0 { continue; }
         g.clip(Some(R::new(left, frame.y, width, frame.h)));
-        g.fill(frame, 6.0*u, color);
+        g.fill(frame, 6.0 * u, color);
         g.clip(None);
     }
-    if mask.is_some() { g.unlayer(); }
-    if let Some(bolt) = &bolt { g.path(bolt, if mask.is_some() { fg } else { text }); }
+    if let Some((bolt, _)) = &charging { g.unlayer(); g.path(bolt, fg); }
     if !percent { return; }
 
-    // 数字与小闪电整体居中。每位用固定步长，100 略收紧，首位 1 修正视觉重心。
+    // 数字与小闪电整体居中。100 略收紧，首位 1 修正视觉重心。
     let digits = p.to_string();
     let n = digits.len();
     let step = if n == 3 { 8.25 } else { 8.8 };
@@ -1617,11 +1828,11 @@ pub(crate) fn battery(g: &Gfx, x: f32, y: f32, s: f32, (p, ac): (u8, bool), perc
     for i in 0..n {
         let dx = i as f32 * step - start;
         // DirectWrite 的行框在数字上方多留了一点空间。
-        g.digit(&digits[i..i+1], R::new(cx + (dx - 7.5)*u, cy - 11.3*u, 15.0*u, 21.0*u), 15.0*u, text);
+        g.battery_digit(&digits[i..i + 1], R::new(cx + (dx - 7.5) * u, cy - 11.3 * u, 15.0 * u, 21.0 * u), 15.0 * u, text);
     }
     if ac {
-        let dx = [4.8, 8.8, 12.6][n-1];
-        if let Some(b) = g.charge_bolt(cx + dx*u, cy, 0.82*u) { g.path(&b, text); }
+        let dx = [4.8, 8.8, 12.6][n - 1];
+        if let Some((bolt, _)) = g.scaled_charge(cx + dx * u, cy, 0.82 * u, mask_bounds) { g.path(&bolt, text); }
     }
 }
 
@@ -1650,18 +1861,14 @@ fn network(g: &Gfx, x: f32, y: f32, size: f32, net: sys::Net, fg: C) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn battery_aligns_to_pixels_and_stays_inside_slot() {
-        for s in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
-            let r = super::battery_frame(20.0, 12.0, s);
-            for v in [r.x, r.y, r.w, r.h] {
-                assert!((v * s - (v * s).round()).abs() < 0.001);
-            }
-            assert!(r.x > 0.0 && r.x + r.w * 40.0 / 36.0 < super::BATTERY_SLOT);
-            assert!(r.h * s >= 15.0);
-            if s == 1.5 { assert_eq!((r.w*s, r.h*s), (36.0, 19.0)); }
-        }
+    fn plugin_font_respects_bar_and_row_height() {
+        use super::plugin_font;
+        assert_eq!(plugin_font(None, 13., 30., false), 13.);
+        assert_eq!(plugin_font(None, 13., 30., true), 10.);
+        assert_eq!(plugin_font(Some(16.), 13., 40., true), 16.);
+        assert_eq!(plugin_font(Some(16.), 13., 30., true), 11.5);
+        assert_eq!(plugin_font(Some(22.), 13., 24., false), 20.);
     }
-
     #[test]
     fn ime_separate_targets() {
         let pieces = |mode, name, icon| super::ime_pieces(mode, name, icon, false, |_| 14.0);
@@ -1674,6 +1881,27 @@ mod tests {
         assert_eq!(keyboard[0].hit, Hit::ImeSystem);
     }
     #[test]
+    fn repaints_only_what_changed() {
+        use super::{Hit, Laid, Part};
+        let laid = |row: &[(Hit, f32, f32, u64)], ink| Laid { at: (0, 0, 100, 30), scale: 1.0, look: (0, 0.5), full: 0.0, tone: 0, ink, lit: true, row: row.to_vec() };
+        let old = laid(&[(Hit::Logo, 0.0, 30.0, 0), (Hit::Tray(1, 1), 50.0, 20.0, 0), (Hit::Clock, 70.0, 30.0, 0)], 1);
+        assert_eq!(old.touched(&old, Part::Clock), Some((70.0, 100.0)));
+        assert_eq!(old.touched(&old, Part::Tray), Some((50.0, 70.0)));
+        // 没有这一块、底色变了、多了少了都整条画
+        assert_eq!(old.touched(&old, Part::Plugins), None);
+        assert_eq!(old.touched(&laid(&old.row, 2), Part::Clock), None);
+        assert_eq!(old.touched(&laid(&old.row[..2], 1), Part::Clock), None);
+        // 时间变宽，把旁边的挤过去：新旧位置都要重画
+        let wide = laid(&[(Hit::Logo, 0.0, 30.0, 0), (Hit::Tray(1, 1), 45.0, 20.0, 0), (Hit::Clock, 65.0, 35.0, 0)], 1);
+        assert_eq!(old.touched(&wide, Part::Clock), Some((45.0, 100.0)));
+        // 别的块内容悄悄变了，也要一起画
+        let other = laid(&[(Hit::Logo, 0.0, 30.0, 7), (Hit::Tray(1, 1), 50.0, 20.0, 0), (Hit::Clock, 70.0, 30.0, 0)], 1);
+        assert_eq!(old.touched(&other, Part::Tray), Some((0.0, 70.0)));
+        // 闪烁的托盘图标只留空位
+        let gone = laid(&[(Hit::Logo, 0.0, 30.0, 0), (Hit::Gap, 50.0, 20.0, 0), (Hit::Clock, 70.0, 30.0, 0)], 1);
+        assert_eq!(old.touched(&gone, Part::Tray), Some((50.0, 70.0)));
+    }
+    #[test]
     fn one_dot_per_window() {
         use super::spread;
         assert_eq!((spread(1, 0, true), spread(1, 1, true), spread(1, 2, true)), (vec![0.0], vec![0.0], vec![-3.5, 3.5]));
@@ -1681,7 +1909,7 @@ mod tests {
         assert_eq!((spread(4, 3, true), spread(1, 9, true)), (vec![-7.0, 0.0, 7.0], vec![-7.0, 0.0, 7.0]));
         assert_eq!((spread(2, 5, true), spread(3, 5, true), spread(1, 5, false)), (vec![0.0], vec![0.0], vec![0.0]));
     }
-    use super::{arrange, balance, slot, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
+    use super::{arrange, arrange_tray, balance, island_space, slot, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
     use crate::gfx::R;
     #[test]
     fn sensor_reserves_only_the_top_right_corner() {
@@ -1721,45 +1949,72 @@ mod tests {
     #[test]
     fn zones() {
         // 正常：左贴左、中居中、右贴右
-        let p = arrange([&[50.0, 50.0], &[100.0], &[30.0, 70.0]], 0.0, 1000.0, false);
+        let p = arrange([&[50.0, 50.0], &[100.0], &[30.0, 70.0]], 0.0, 1000.0, None);
         assert_eq!(p, [(0.0, 0, 2), (450.0, 0, 1), (900.0, 0, 2)]);
         // 左侧太长：截断，不与中间重叠
-        assert_eq!(arrange([&[200.0; 9], &[100.0], &[]], 0.0, 1000.0, false)[0].2, 2);
+        assert_eq!(arrange([&[200.0; 9], &[100.0], &[]], 0.0, 1000.0, None)[0].2, 2);
         // 右侧太长：舍弃最左边的块
-        assert_eq!(arrange([&[], &[], &[400.0, 400.0, 300.0]], 0.0, 1000.0, false)[2], (300.0, 1, 3));
+        assert_eq!(arrange([&[], &[], &[400.0, 400.0, 300.0]], 0.0, 1000.0, None)[2], (300.0, 1, 3));
         // 有灵动岛：空位始终在正中，右侧放不下的舍弃，左侧也不越过
-        assert_eq!(arrange([&[200.0; 9], &[200.0], &[100.0; 6]], 0.0, 1000.0, true), [(0.0, 0, 2), (400.0, 0, 1), (600.0, 2, 6)]);
+        assert_eq!(arrange([&[200.0; 9], &[200.0], &[100.0; 6]], 0.0, 1000.0, Some([400., 200., 400.])), [(0.0, 0, 2), (400.0, 0, 1), (600.0, 2, 6)]);
+    }
+    #[test]
+    fn tray_reserves_more_before_clipping_pinned_icons() {
+        for z in [0, 1, 2] {
+            for already_more in [true, false] {
+                let mut zones: [Vec<Piece>; 3] = Default::default();
+                let row = &mut zones[z];
+                if already_more { row.push(Piece { w: 24., hit: Hit::More, d: D::Glyph(0xE70D) }); }
+                for i in 0..24 { row.push(Piece { w: 27., hit: Hit::Tray(1, i), d: D::Tray(i as usize) }); }
+                row.push(Piece { w: 80., hit: Hit::Clock, d: D::Gap });
+                let (_, a, b) = arrange_tray(&mut zones, 0., 440., None)[z];
+                let visible = &zones[z][a..b];
+                assert_eq!(visible.iter().filter(|p| p.hit == Hit::More).count(), 1);
+                assert!(visible.iter().any(|p| matches!(p.hit, Hit::Tray(..))));
+                assert!(visible.iter().any(|p| p.hit == Hit::Clock));
+            }
+        }
+    }
+    #[test]
+    fn shifted_island_reserves_only_the_intersection() {
+        let space = island_space(1000., (200., 150.));
+        assert_eq!(space, Some([550., 200., 250.]));
+        assert_eq!(arrange([&[100.; 7], &[200.], &[100.; 6]], 12., 1012., space),
+            [(12., 0, 5), (562., 0, 1), (812., 4, 6)]);
+        assert_eq!(island_space(300., (200., -200.)), Some([0., 50., 250.]));
+        assert_eq!(island_space(300., (200., 300.)), None);
+        assert_eq!(island_space(300., (400., 0.)), Some([0., 300., 0.]));
     }
     #[test]
     fn beside_island() {
         let p = |w: f32, hit: Hit| Piece { w, hit, d: D::Gap };
         let run = |mut l: Vec<Piece>, mut r: Vec<Piece>| {
-            balance(&mut l, &mut r, 400.0, |_| true);
+            balance(&mut l, &mut r, [400., 200., 400.], |_| true);
             [l, r].map(|v| v.into_iter().map(|p| (p.w.round() as i32, p.hit)).collect::<Vec<_>>())
         };
         // 放得下：原样
         assert!(run(vec![p(50.0, Hit::Logo)], vec![p(100.0, Hit::Plug(0)), p(80.0, Hit::Clock)]) == [vec![(50, Hit::Logo)], vec![(100, Hit::Plug(0)), (80, Hit::Clock)]]);
-        // 右侧放不下：只挪插件，够了就停；托盘和时钟不动
-        assert!(run(vec![p(50.0, Hit::Logo)], vec![p(200.0, Hit::More), p(80.0, Hit::Clock), p(100.0, Hit::Plug(0)), p(100.0, Hit::Plug(1))])
-            == [vec![(50, Hit::Logo), (100, Hit::Plug(0))], vec![(200, Hit::More), (80, Hit::Clock), (100, Hit::Plug(1))]]);
-        // 左侧菜单太长：给挪过来的插件让位
-        assert!(run(vec![p(50.0, Hit::Logo), p(150.0, Hit::Native(0)), p(150.0, Hit::Native(1))], vec![p(100.0, Hit::Plug(0)), p(350.0, Hit::Clock)])
-            == [vec![(50, Hit::Logo), (150, Hit::Native(0)), (100, Hit::Plug(0))], vec![(350, Hit::Clock)]]);
-        // 插件放在左侧时反过来挪
-        assert!(run(vec![p(350.0, Hit::App), p(100.0, Hit::Plug(0))], vec![p(100.0, Hit::Clock)]) == [vec![(350, Hit::App)], vec![(100, Hit::Plug(0)), (100, Hit::Clock)]]);
+        // 即使对面有空位，插件也留在原区；左侧菜单不为右侧插件让位。
+        let v = run(vec![p(50., Hit::Logo), p(150., Hit::Native(0)), p(150., Hit::Native(1))],
+            vec![p(100., Hit::Plug(0)), p(350., Hit::Clock)]);
+        assert_eq!(v[0], [(50, Hit::Logo), (150, Hit::Native(0)), (150, Hit::Native(1))]);
+        assert_eq!(v[1], [(72, Hit::Plug(0)), (350, Hit::Clock)]);
+        assert_eq!(run(vec![p(350., Hit::App), p(100., Hit::Plug(0))], vec![p(100., Hit::Clock)]),
+            [vec![(350, Hit::App), (72, Hit::Plug(0))], vec![(100, Hit::Clock)]]);
         // 两边都满：压短文字，一个也不少
         let v = run(vec![p(350.0, Hit::App)], vec![p(200.0, Hit::Clock), p(200.0, Hit::Plug(0)), p(100.0, Hit::Plug(1))]);
         assert_eq!((v[0].len(), v[1].len()), (1, 3));
         assert!(v[1].iter().map(|p| p.0).sum::<i32>() <= 400);
-        // 声明式插槽：右侧放不下时可挪到左侧，但不被文字压缩逻辑压窄
+        // 声明式插槽也不跨区、不压缩
         let mut l = vec![p(80.0, Hit::Logo)];
         let mut r = vec![Piece { w: 260.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
-        balance(&mut l, &mut r, 400.0, |_| true);
-        assert_eq!(l.iter().map(|p| (p.w.round() as i32, matches!(p.d, D::Slot))).collect::<Vec<_>>(), vec![(80, false), (260, true)]);
-        assert_eq!(r.iter().map(|p| p.w.round() as i32).collect::<Vec<_>>(), vec![220]);
+        balance(&mut l, &mut r, [400., 200., 400.], |_| true);
+        assert_eq!(l.len(), 1);
+        assert!(matches!(r[0].d, D::Slot));
+        assert_eq!(r.iter().map(|p| p.w.round() as i32).collect::<Vec<_>>(), vec![260, 220]);
         let mut l = vec![p(250.0, Hit::App)];
         let mut r = vec![Piece { w: 240.0, hit: Hit::Gap, d: D::Slot }, p(220.0, Hit::Clock)];
-        balance(&mut l, &mut r, 400.0, |_| true);
+        balance(&mut l, &mut r, [400., 200., 400.], |_| true);
         assert_eq!(r[0].w.round() as i32, 240);
     }
     #[test]

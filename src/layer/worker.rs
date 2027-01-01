@@ -9,6 +9,7 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 pub(crate) enum Output {
     Input(String),
     Notice(Notice),
+    Pixels(crate::raster::Frame),
 }
 pub(super) struct Bridge(Box<dyn Fn(Output) + Send>);
 impl Bridge {
@@ -22,6 +23,13 @@ impl Bridge {
 
 pub(super) fn interactive(active: bool) {
     use windows::Win32::System::Threading::*;
+    if crate::live::render::serving() {
+        // 提升正在拖动的那一个窗口线程，不能改变整个绘制服务的优先级。
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), if active { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL });
+        }
+        return;
+    }
     let class = if active {
         NORMAL_PRIORITY_CLASS
     } else {
@@ -46,6 +54,7 @@ struct Pending {
     patches: Vec<Put>,
     canvases: Vec<crate::raster::Request>,
     commands: Vec<(String, String)>,
+    cover_cmd: Option<String>,
     stop: bool,
 }
 struct Mail {
@@ -104,16 +113,19 @@ impl Renderer {
     fn ensure(&mut self) {
         if let Some(init) = self.start.take() {
             let mail = self.mail.clone();
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name("plugin-render".into())
                 .spawn(move || {
                     if let Err(e) = unsafe { run(init, mail) } {
                         crate::config::log(&format!("插件窗口初始化失败: {e}"));
-                        // 只结束当前插件，主程序按该实例的重启次数处理。
-                        std::process::exit(1);
+                        // 共享模式下退出线程即关闭本实例的回复管道，不能终止其他绘制线程。
+                        if !crate::live::render::serving() { std::process::exit(1); }
                     }
-                })
-                .expect("plugin render thread");
+                });
+            if let Err(e) = thread {
+                crate::config::log(&format!("无法启动插件绘制线程: {e}"));
+                if !crate::live::render::serving() { std::process::exit(1); }
+            }
         }
         self.mail.wake();
     }
@@ -165,6 +177,9 @@ impl Renderer {
             let mut q = self.mail.pending.lock().unwrap();
             if name == "@layout" {
                 q.layout = serde_json::from_str(data).ok();
+            } else if name == "@cover" {
+                // 封面可在渲染线程懒启动前到达，单独保留最新一份以免丢失
+                q.cover_cmd = Some(data.into());
             } else if self.start.is_none() && q.commands.len() < 64 {
                 q.commands.push((name.into(), data.into()));
             }
@@ -184,6 +199,7 @@ impl Scene {
         }
         let before = self.cfg.render;
         self.cfg.o = layout.opts;
+        self.cfg.custom_font.clone_from(&layout.custom_font);
         self.cfg.tones = layout.tones;
         self.tall = layout.tall;
         self.displays = layout
@@ -212,6 +228,7 @@ impl Scene {
             .collect();
         if before != self.cfg.render && self.g.revive(self.cfg.render).is_ok() {
             self.icons.clear();
+            self.cover_bmp = None;
             self.layer_reset_device();
         }
         crate::app::look(&mut self.g, &self.cfg, &mut self.layers);
@@ -241,6 +258,28 @@ impl Scene {
             "@redraw" => {
                 self.wall(ctl);
                 self.layer_redraw();
+            }
+            "@cover" => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                    let rev = v["rev"].as_u64().unwrap_or(0);
+                    let sz = v["size"].as_u64().unwrap_or(0) as u32;
+                    let b64 = v["b64"].as_str().unwrap_or_default();
+                    let next = if rev == 0 || sz == 0 || sz > 256 || b64.is_empty() {
+                        None
+                    } else {
+                        let expect = (sz as usize) * (sz as usize) * 4;
+                        crate::jshost::b64_decode(b64, expect).ok().filter(|px| px.len() == expect).map(|px| (rev, sz, px))
+                    };
+                    if self.cover_px.as_ref().map(|c| c.0) != next.as_ref().map(|c| c.0) {
+                        self.cover_px = next;
+                        self.cover_bmp = None;
+                        let mut any = false;
+                        for l in &mut self.layers {
+                            if canvas::uses_cover(&l.draw) { l.dirty = true; any = true; }
+                        }
+                        if any { self.layer_draw(); }
+                    }
+                }
             }
             "@pick" => {
                 if let Ok((name, active)) = serde_json::from_str::<(String, bool)>(data) {
@@ -354,10 +393,8 @@ impl Scene {
             _ => {}
         }
     }
-    // 分层位图在插件自己的设备上离屏绘制。帧头和像素共用一次 stdout 锁，
-    // 不会与 JS 的 JSON 行交错；主进程的管道线程负责完整读出后再通知 UI。
+    // 帧写入本插件专属的回复管道，慢接收端不会占用别的窗口线程。
     fn paint(&self, surface: &mut Option<Surface>, req: &crate::raster::Request) -> bool {
-        use std::io::Write;
         let Some((w, h, scale)) = req.extent() else {
             return true;
         };
@@ -365,6 +402,7 @@ impl Scene {
             *surface = Surface::bare(crate::SURF_CLASS, false, scale).ok();
         }
         let Some(buf) = surface else { return true };
+        drew();
         let mut files = std::collections::HashMap::new();
         for (f, n) in canvas::pics(&req.ops, req.zoom, req.scale) {
             let image = files.entry((f, n)).or_insert_with(|| {
@@ -394,16 +432,14 @@ impl Scene {
             g.ink.set(0);
         });
         if !ok {
-            return true;
+            // 设备丢失时在下一轮重建设备后重试，避免首张面板一直空白。
+            return !self.g.lost.get();
         }
         if let Some(px) = buf
             .pixels()
             .filter(|b| Some(b.len()) == crate::raster::bytes(w, h))
         {
-            let mut o = std::io::stdout().lock();
-            let _ = writeln!(o, "DGPIX {} {w} {h}", req.ticket)
-                .and_then(|_| o.write_all(&px))
-                .and_then(|_| o.flush());
+            (self.bridge.0)(Output::Pixels(crate::raster::Frame { ticket: req.ticket, w, h, pixels: px }));
         }
         true
     }
@@ -431,6 +467,29 @@ impl Scene {
 }
 
 const TRIM_AFTER: Duration = Duration::from_secs(5);
+/// 整个绘制进程这么久没画过东西，才把驱动和堆攒着的内存还给系统
+const QUIET: Duration = Duration::from_secs(15);
+/// 进程里所有插件共用：最后一次画是什么时候，画完以后还过没有
+static DRAWN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+/// 要画东西了
+pub(super) fn drew() { *DRAWN.lock().unwrap() = Some((Instant::now(), false)); }
+/// 安静够久、而且还没还过
+fn quiet(v: Option<(Instant, bool)>, now: Instant) -> bool { v.is_some_and(|(at, done)| !done && now.saturating_duration_since(at) >= QUIET) }
+/// 都不画了就还一次内存；返回是不是不用再惦记
+fn give_back(g: &Gfx) -> bool {
+    {
+        let mut v = DRAWN.lock().unwrap();
+        if !quiet(*v, Instant::now()) { return v.is_none_or(|v| v.1); }
+        if let Some(v) = v.as_mut() { v.1 = true; }
+    }
+    g.relax();
+    use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
+    unsafe {
+        if let Ok(h) = GetProcessHeap() { let _ = HeapCompact(h, HEAP_FLAGS(0)); }
+        let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(windows::Win32::System::Threading::GetCurrentProcess());
+    }
+    true
+}
 
 // 只使用嵌入画布的插件不需要检查鼠标和桌面窗口。资源清理完毕后可一直等消息。
 fn wait_ms(now: Instant, deadlines: [Option<Instant>; 3], more: bool, painting: bool) -> u32 {
@@ -459,6 +518,13 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         lpszClassName: crate::CTL_CLASS,
         ..Default::default()
     });
+    // 图层的毛玻璃垫在单独的窗口上，少了这个类就只能退回纯色
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(crate::plain_proc),
+        hInstance: hi,
+        lpszClassName: crate::GLASS_CLASS,
+        ..Default::default()
+    });
     let ctl = crate::ctl_window(w!("plugin-render"))?;
     let initial = mail.pending.lock().unwrap().layout.take().unwrap();
     let mut scene = Scene {
@@ -475,11 +541,14 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         icons: Icons::new(ctl),
         g: Gfx::new(initial.opts.render)?,
         cfg: crate::config::Config {
-            o: initial.opts,
+            o: initial.opts, custom_font: initial.custom_font.clone(),
             ..Default::default()
         },
         layer_due: false,
         layer_schedule: Default::default(),
+        cover_px: None,
+        cover_bmp: None,
+        paths: Default::default(),
     };
     scene.layout(initial, ctl);
     let mut windows = vec![];
@@ -510,6 +579,9 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         }
         if let Some(layout) = pending.layout {
             scene.layout(layout, ctl);
+        }
+        if let Some(cover) = pending.cover_cmd {
+            scene.control("@cover", &cover, ctl);
         }
         for (id, items) in pending.peers {
             if items.is_empty() {
@@ -548,6 +620,7 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
         if scene.g.lost.get() {
             scene.g.revive(scene.cfg.render)?;
             scene.icons.clear();
+            scene.cover_bmp = None;
             scene.layer_reset_device();
             scene.layer_redraw();
         }
@@ -562,12 +635,13 @@ unsafe fn run(init: Start, mail: Arc<Mail>) -> windows::core::Result<()> {
             let idle = scene.layers.is_empty() && canvases.is_empty() && last_canvas.is_none();
             if idle {
                 scene.icons.clear();
+                scene.cover_bmp = None;
             } else {
                 scene.icons.pics_trim(&[], false);
             }
             let again = scene.g.slim();
-            if idle && !again {
-                scene.g.relax();
+            // 桌宠睡着、小组件不变时图层还在，也算安静
+            if give_back(&scene.g) && idle && !again {
                 trim = None;
             } else {
                 trim = Some(now + TRIM_AFTER);
@@ -638,6 +712,12 @@ mod tests {
         assert_eq!(frame_rate(old.game_first, 360), 240);
     }
 
+    #[test]
+    fn memory_goes_back_once_after_the_whole_process_is_quiet() {
+        let at = Instant::now();
+        assert!(!quiet(None, at) && !quiet(Some((at, false)), at + QUIET - Duration::from_millis(1)));
+        assert!(quiet(Some((at, false)), at + QUIET) && !quiet(Some((at, true)), at + QUIET * 9));
+    }
     #[test]
     fn idle_canvas_waits_for_messages_without_polling() {
         let now = Instant::now();

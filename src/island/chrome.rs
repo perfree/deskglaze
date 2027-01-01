@@ -51,6 +51,7 @@ impl App {
                 v["musicDisplay"] = json!(self.isle_option("music"));
                 v["title"] = json!(n.title.chars().take(120).collect::<String>());
                 v["artist"] = json!(n.artist.chars().take(120).collect::<String>());
+                if n.tone != 0 { v["tone"] = json!(format!("#{:06X}", n.tone)); }
                 v["lyric"] = json!(n
                     .lyric()
                     .0
@@ -110,12 +111,15 @@ impl App {
         } else {
             let side = self.isle_side();
             let h = self.isle_h();
+            let lyrics = self.isle_option("music") == "{lyric}" && owner.may("media");
+            let slot = |a, w| {
+                let k = slot_scale(a, h, lyrics);
+                self.slot(owner, a, w / k, h / k)
+            };
             let parts = if side.is_empty() {
-                vec![self.slot(owner, a, self.isle_item_w(a), h)]
+                vec![slot(a, self.isle_item_w(a))]
             } else {
-                side.iter()
-                    .map(|&(a, w)| self.slot(owner, a, w, h))
-                    .collect()
+                side.iter().map(|&(a, w)| slot(a, w)).collect()
             };
             v["parts"] = Value::Array(parts);
             v["dots"] = Value::Array(
@@ -152,7 +156,9 @@ impl App {
         self.island_popup(m);
     }
     pub(super) fn island_popup(&mut self, m: Vec<popup::Mi>) {
-        let x = (self.screen.right - self.screen.left) as f32 / self.scale / 2. - 100.;
+        // 灵动岛自身的导航/右键菜单先结束剪贴板接管，但保留展开态以继续切页
+        self.end_clips_session_keep_open();
+        let x = (self.screen.right - self.screen.left) as f32 / self.scale / 2. + self.island_offset() - 100.;
         let at = if self.cfg.low() {
             popup::At::Point(x, 44.)
         } else {
@@ -414,10 +420,107 @@ fn only_available_pages_and_panels() {
     assert_eq!(nav_action("file.0", &pages, None), None);
 }
 
+fn lyric_offset(width: f32, available: f32, sung: f32, compact: bool) -> f32 {
+    if width > available {
+        // 先停在句首，高亮到六成时跟随，句尾露全后停止移动。
+        -(sung - available * 0.6).clamp(0., width - available)
+    } else if compact {
+        0.
+    } else {
+        (available - width) / 2.
+    }
+}
+
+#[test]
+fn lyrics_scroll_only_on_overflow_and_stop_at_both_ends() {
+    assert_eq!(lyric_offset(80., 100., 75., true), 0.);
+    assert_eq!(lyric_offset(80., 100., 75., false), 10.);
+    assert_eq!(lyric_offset(100., 100., 100., true), 0.);
+    for (sung, offset) in [(10., 0.), (120., -60.), (190., -100.), (200., -100.)] {
+        assert!((lyric_offset(200., 100., sung, true) - offset).abs() < 0.001);
+    }
+}
+
+fn paint_lyric(
+    g: &Gfx, q: R, (text, from, to, ratio): (&str, usize, usize, f32),
+    size: f32, color: C, compact: bool,
+) {
+    let width = |s: &str| g.width(s, size, true);
+    let w = width(text);
+    let start = width(&text[..from]);
+    let end = width(&text[..to]);
+    let sung = start + (end - start) * ratio;
+    let x = lyric_offset(w, q.w, sung, compact);
+    let line = R::new(q.x + x, q.y, w + 2., q.h);
+    g.clip(Some(q));
+    let dim = if compact { g.fg2() } else { rgba(0xFFFFFF, 0.52) };
+    g.text(text, line, size, true, Al::L, dim);
+    if sung > 0. {
+        g.clip(Some(R::new(line.x, line.y, if sung >= w { line.w } else { sung }, q.h)));
+        g.text(text, line, size, true, Al::L, color);
+        g.clip(None);
+    }
+    g.clip(None);
+}
+
+// 现有双行插件把歌词作为左对齐的粗体主标题返回。只替换与当前行匹配的文字，
+// 避免把上一帧的歌词、前奏时的歌名或自定义文案当作正在演唱的内容。
+fn lyric_label(ops: &[canvas::Op]) -> Option<(usize, [f32; 5], &str)> {
+    use canvas::{Ink, Op, Side};
+    let i = ops.iter().position(|op| matches!(op, Op::Text(..)))?;
+    let Op::Text(rect, Side::L, Ink::Fg, label, true) = &ops[i] else { return None };
+    Some((i, *rect, label))
+}
+
+fn lyric_text<'a>(label: &'a str, lyric: &str) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    if lyric == label { return Some(Cow::Borrowed(label)); }
+    // 插件会转义分隔符，画布文本也有长度上限。只在这两种情况下复制原文，保留逐字字节边界。
+    if lyric.len() > 4096 { return None; }
+    let clean = lyric.trim_matches(|c: char| c.is_whitespace() || c == ';')
+        .chars().map(|c| match c { ';' | '\t' | '\r' | '\n' => ' ', _ => c })
+        .filter(|c| !c.is_control()).take(canvas::TEXT_LIMIT);
+    clean.eq(label.chars()).then(|| Cow::Owned(lyric.to_owned()))
+}
+
+#[test]
+fn only_the_current_primary_lyric_is_replaced() {
+    let ops = canvas::parse("icon 4 4 12 E8D6 fg; bold 33 2 141 15 12 l fg A B; text 33 17 141 12 10 l fg2 歌手");
+    let (i, rect, label) = lyric_label(&ops).unwrap();
+    assert_eq!((i, rect), (1, [33., 2., 141., 15., 12.]));
+    assert_eq!(lyric_text(label, "A;B").as_deref(), Some("A;B"));
+    assert!(lyric_text(label, "歌手").is_none());
+    assert!(lyric_text(label, "A BC").is_none());
+    assert!(lyric_label(&ops[2..]).is_none());
+    let long = "测试".repeat(64);
+    let ops = canvas::parse(&format!("bold 33 0 141 32 12.5 l fg {long}"));
+    assert_eq!(lyric_text(lyric_label(&ops).unwrap().2, &long).as_deref(), Some(long.as_str()));
+}
+
+pub(super) fn compact_lyric(
+    g: &Gfx, r: R, k: f32, scale: f32, slot: &plugin::Part, accent: C,
+    mut pic: impl FnMut(&str, i32) -> Option<ID2D1Bitmap>,
+) -> Option<bool> {
+    let (i, [x, y, w, h, size], label) = lyric_label(&slot.draw)?;
+    if x < 0. || y < 0. || !(4.0..=120.0).contains(&size) { return None; }
+    let q = region(r, [x, y, w, h], k)?;
+    let (text, from, to, ratio, playing) = media::get(|n| {
+        let (text, from, to, ratio) = n.lyric_progress(true)?;
+        Some((lyric_text(label, text)?, from, to, ratio, n.playing))
+    })??;
+    let color = slot.layers.iter().find(|v| v.source == plugin::Resource::Meter)
+        .and_then(|v| v.color).filter(|_| g.lit()).map_or(accent, |rgb| rgba(rgb, 1.));
+    canvas::draw(g, r, k, scale, &slot.draw[..i], &mut pic);
+    paint_lyric(g, q, (&text, from, to, ratio), size * k, color, true);
+    canvas::draw(g, r, k, scale, &slot.draw[i + 1..], pic);
+    Some(playing && (to < text.len() || ratio < 1.))
+}
+
 /// Native resources stay on the host. The same checks apply to static and shared layers.
 #[derive(Default)]
 pub(super) struct Resources {
     bitmap: Option<(u64, Option<ID2D1Bitmap>)>,
+    clips: Vec<(u64, ID2D1Bitmap)>,
 }
 
 impl Resources {
@@ -426,6 +529,7 @@ impl Resources {
         g: &Gfx,
         owner: Option<&plugin::Plugin>,
         frame: Option<&plugin::Frame>,
+        clip_page: &[Option<&ClipImage>],
     ) {
         let allow = owner.is_some_and(|p| p.may("media"))
             && frame.is_some_and(|f| {
@@ -452,8 +556,28 @@ impl Resources {
         {
             self.bitmap = None;
         }
+        let allow_clips = owner.is_some_and(|p| p.may("clipboard"))
+            && frame.is_some_and(|f| {
+                f.layers
+                    .iter()
+                    .any(|v| matches!(v.source, plugin::Resource::Clipboard(_)))
+            });
+        if !allow_clips {
+            self.clips.clear();
+        } else {
+            let mut next = Vec::with_capacity(clip_page.len());
+            for img in clip_page.iter().flatten() {
+                if let Some(pos) = self.clips.iter().position(|(id, _)| *id == img.id) {
+                    next.push(self.clips.swap_remove(pos));
+                } else if let Some(b) = g.bitmap_wh(img.thumb_w, img.thumb_h, &img.thumb_px) {
+                    next.push((img.id, b));
+                }
+            }
+            self.clips = next;
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &self,
         g: &Gfx,
@@ -464,6 +588,7 @@ impl Resources {
         radius: f32,
         scale: f32,
         logos: &[Logo],
+        clip_page: &[Option<&ClipImage>],
         beats: impl Fn(&Gfx, R),
         pic: impl FnMut(&str, i32) -> Option<ID2D1Bitmap>,
     ) {
@@ -478,25 +603,9 @@ impl Resources {
             }
             Words if matches!(a, A::Music(_)) && owner.may("media") => {
                 media::get(|n| {
-                    let Some((text, from, to, ratio)) = n.word_progress() else { return };
-                    let width = |s: &str| g.width(s, 14., true);
-                    let w = width(text);
-                    let start = width(&text[..from]);
-                    let end = width(&text[..to]);
-                    let sung = start + (end - start) * ratio;
-                    // 长句自动平移，让当前字保留在可见区内。
-                    let x = if w <= q.w { (q.w - w) / 2. }
-                        else { -(sung - q.w * 0.6).clamp(0., w - q.w) };
-                    let line = R::new(q.x + x, q.y, w + 2., q.h);
-                    g.clip(Some(q));
+                    let Some(progress) = n.word_progress() else { return };
                     let sung_color = visual.color.map_or_else(|| island_accent(g.accent), |rgb| rgba(rgb, 1.));
-                    g.text(text, line, 14., true, Al::L, rgba(0xFFFFFF, 0.52));
-                    if sung > 0. {
-                        g.clip(Some(R::new(line.x, line.y, sung + if sung >= w { 2. } else { 0. }, q.h)));
-                        g.text(text, line, 14., true, Al::L, sung_color);
-                        g.clip(None);
-                    }
-                    g.clip(None);
+                    paint_lyric(g, q, progress, 14., sung_color, false);
                 });
                 return;
             }
@@ -504,6 +613,14 @@ impl Resources {
             Notification(n) if a == A::Notes && owner.may("notifications") => {
                 if let Some(logo) = logos.get(n) {
                     return logo.draw(g, q);
+                }
+            }
+            Clipboard(n) if a == A::Clips && owner.may("clipboard") => {
+                if let Some(img) = clip_page.get(n).copied().flatten() {
+                    if let Some((_, b)) = self.clips.iter().find(|(id, _)| *id == img.id) {
+                        g.image_cover(b, q, radius);
+                        return;
+                    }
                 }
             }
             Canvas => (),

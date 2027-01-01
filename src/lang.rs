@@ -1,13 +1,49 @@
 //! 界面文字：lang\<语言>.ini 编译进程序，一行一条「标识=文字」。
 //! 用户目录里的 lang\<语言>.ini 可以覆盖个别条目；缺的条目先用英文、再用中文补上。
 //! 文字里的 {0}、{1} 依次换成参数；{0|file|files} 按第 0 个参数是不是 1 选词。
-//! 加一种语言：放一个 ini，在 LANGS 里加一行，config.rs 里 lang 的选项个数加一。
+//! 加一种语言：放一个 ini，在 LANGS 末尾追加一行，并在 system_code 里匹配系统语言。
 use std::fmt::Display;
 use std::sync::atomic::{AtomicPtr, Ordering::*};
 use std::sync::Mutex;
 
-/// (代码, 名称, 内容)；第一个是源语言
-pub const LANGS: [(&str, &str, &str); 2] = [("zh", "简体中文", include_str!("../lang/zh.ini")), ("en", "English", include_str!("../lang/en.ini"))];
+/// (代码, 本地名称, 内容)。顺序写入了配置，不要重排。前两项也是源语言和回退语言。
+const LANGS: &[(&str, &str, &str)] = &[
+    ("zh", "简体中文", include_str!("../lang/zh.ini")),
+    ("en", "English", include_str!("../lang/en.ini")),
+    ("zh-TW", "繁體中文", include_str!("../lang/zh-TW.ini")),
+    ("ja", "日本語", include_str!("../lang/ja.ini")),
+    ("ko", "한국어", include_str!("../lang/ko.ini")),
+    ("fr", "Français", include_str!("../lang/fr.ini")),
+    ("de", "Deutsch", include_str!("../lang/de.ini")),
+    ("es", "Español", include_str!("../lang/es.ini")),
+];
+
+/// 跟随系统的标签由当前语言决定，其余选项始终用各自的语言显示。
+pub const OPTIONS: [&str; LANGS.len() + 1] = {
+    let mut labels = ["set.mode.auto"; LANGS.len() + 1];
+    let mut i = 0;
+    while i < LANGS.len() {
+        labels[i + 1] = LANGS[i].1;
+        i += 1;
+    }
+    labels
+};
+
+fn system_code(id: u16) -> &'static str {
+    // Windows LANGID 的低 10 位是主语言。台湾、香港、澳门及中性繁体需要保留子语言。
+    match id {
+        0x0404 | 0x0c04 | 0x1404 | 0x7c04 => "zh-TW",
+        _ => match id & 0x3ff {
+            0x04 => "zh",
+            0x11 => "ja",
+            0x12 => "ko",
+            0x0c => "fr",
+            0x07 => "de",
+            0x0a => "es",
+            _ => "en",
+        },
+    }
+}
 
 struct Table { at: usize, own: &'static str, v: Vec<(&'static str, &'static str)> }
 static CUR: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
@@ -54,8 +90,11 @@ pub fn terms(mut text: String) {
 /// 选语言：0 跟随系统，之后依次是 LANGS
 pub fn set(pick: u8) {
     let at = match pick as usize {
-        0 => if unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3FF == 4 { 0 } else { 1 },
-        n => (n - 1).min(LANGS.len() - 1),
+        n if (1..=LANGS.len()).contains(&n) => n - 1,
+        _ => {
+            let code = system_code(unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() });
+            LANGS.iter().position(|l| l.0 == code).unwrap_or(1)
+        }
     };
     let local = std::fs::read_to_string(crate::config::dir().join("lang").join(format!("{}.ini", LANGS[at].0))).unwrap_or_default();
     *LOCAL.lock().unwrap() = local.clone();
@@ -65,7 +104,14 @@ pub fn set(pick: u8) {
 fn at() -> usize { cur().map_or(0, |t| t.at) }
 /// 当前语言的代码
 pub fn code() -> &'static str { LANGS[at()].0 }
-pub fn zh() -> bool { at() == 0 }
+pub fn zh() -> bool { matches!(code(), "zh" | "zh-TW") }
+
+/// 插件的默认文案通常是中文。其他语言缺少译文时先找英文。
+pub fn fallback_en(code: &str) -> bool { !matches!(code, "zh" | "zh-TW" | "en") }
+
+pub fn plugin_languages(code: &str) -> impl Iterator<Item = &str> {
+    [Some(code), fallback_en(code).then_some("en"), (code != "zh").then_some("zh")].into_iter().flatten()
+}
 
 /// 标识 → 文字；不是标识的（如 Windows 11 这样的名称）原样返回
 pub fn tr(k: &'static str) -> &'static str {
@@ -114,6 +160,30 @@ mod tests {
     /// 这些条目在不同语言里用到的参数本来就不同
     const FREE: [&str; 1] = ["date.month"];
     fn args(s: &str) -> BTreeSet<&str> { s.split('{').skip(1).filter_map(|x| x.split(['}', '|']).next()).collect() }
+
+    #[test]
+    fn windows_ui_languages() {
+        for (ids, code) in [
+            (&[0x0804, 0x1004][..], "zh"), (&[0x0404, 0x0c04, 0x1404, 0x7c04], "zh-TW"),
+            (&[0x0411], "ja"), (&[0x0412], "ko"), (&[0x040c, 0x0c0c], "fr"),
+            (&[0x0407, 0x0807], "de"), (&[0x040a, 0x080a, 0x0c0a], "es"),
+            (&[0x0409, 0x0809, 0x0416, 0], "en"),
+        ] {
+            assert!(LANGS.iter().any(|l| l.0 == code));
+            for &id in ids { assert_eq!(system_code(id), code, "{id:04x}"); }
+        }
+    }
+
+    #[test]
+    fn language_choices() {
+        assert_eq!(&OPTIONS[..3], &["set.mode.auto", "简体中文", "English"]);
+        assert_eq!(LANGS.iter().map(|l| l.0).collect::<BTreeSet<_>>().len(), LANGS.len());
+        for (i, &(_, name, _)) in LANGS.iter().enumerate() {
+            assert_eq!(OPTIONS[i + 1], name);
+            let t = build(i, "");
+            assert!(t.v.iter().any(|&(k, v)| k == "set.mode.auto" && !v.is_empty()));
+        }
+    }
 
     #[test]
     fn complete() {

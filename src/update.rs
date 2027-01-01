@@ -300,7 +300,7 @@ fn install(ui: isize, src: usize, own: String) {
         })();
         match r {
             // 正常退出：主进程会自己恢复任务栏，剩下的交给看护
-            Ok(()) => { log(&format!("更新到 {}，正在重新启动", show(ver))); unsafe { let _ = PostMessageW(Some(HWND(ui as _)), WM_CLOSE, WPARAM(0), LPARAM(0)); } }
+            Ok(()) => { log(&format!("更新到 {}，正在重新启动", show(ver))); unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_UPDATE_RESTART, WPARAM(0), LPARAM(0)); } }
             Err(e) => {
                 log(&format!("安装更新失败: {e}"));
                 let mut u = UP.lock().unwrap();

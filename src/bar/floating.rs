@@ -2,7 +2,7 @@
 use super::{App, Hit, Kind, Piece, D, R};
 
 impl App {
-    pub(super) fn expand_module(&self, zones: &mut [Vec<Piece>; 3], width: f32, gap: f32) {
+    pub(super) fn expand_module(&self, zones: &mut [Vec<Piece>; 3], width: f32, space: Option<[f32; 3]>) {
         let active = self.pop.as_ref().and_then(|p| match &p.kind {
             Kind::Clock => Some(Hit::Clock),
             Kind::Tray => Some(Hit::More),
@@ -38,8 +38,8 @@ impl App {
                 if k <= 0. {
                     continue;
                 }
-                let room = if gap > 0. {
-                    (width - gap) * 0.5 - widths[z]
+                let room = if let Some(limits) = space {
+                    limits[z] - widths[z]
                 } else {
                     let free = width - widths.iter().sum::<f32>();
                     match z {

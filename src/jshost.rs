@@ -45,6 +45,11 @@ const MEMORY: usize = 32 << 20;
 const STACK: usize = 256 << 10;
 /// 一次回调连同它引出的 Promise 最多跑这么久
 const TURN: Duration = Duration::from_secs(2);
+/// 时间到了，但插件进程优先级低，电脑忙时可能一直没轮到它。按线程真正用掉的 CPU 时间
+/// （100 纳秒一格）还剩多久；None 是真的跑满了
+fn turn_left(used: u64) -> Option<Duration> {
+    TURN.checked_sub(Duration::from_nanos(used.saturating_mul(100))).filter(|d| !d.is_zero()).map(|d| d.max(Duration::from_millis(20)))
+}
 /// 连着超时几次就停掉，避免持续占用 CPU
 const STRIKES: u8 = 3;
 /// 一次发给主程序的单项内容、存的数据、联网发送和收到的内容各自的上限
@@ -127,7 +132,7 @@ type Answer = Result<(u16, String), String>;
 // ---------- base64 与通用 WM_COPYDATA ----------
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-fn b64_encode(b: &[u8]) -> String {
+pub(crate) fn b64_encode(b: &[u8]) -> String {
     let mut o = String::with_capacity(b.len().div_ceil(3) * 4);
     for c in b.chunks(3) {
         let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
@@ -148,7 +153,7 @@ fn b64_val(b: u8) -> Option<u8> {
         _ => None,
     }
 }
-fn b64_decode(s: &str, max: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn b64_decode(s: &str, max: usize) -> Result<Vec<u8>, String> {
     if s.len() > max.saturating_mul(4) / 3 + 1024 {
         return Err(tr("IPC 请求超过 256 KB", "IPC request exceeds 256 KB"));
     }
@@ -627,7 +632,7 @@ type Share = Rc<RefCell<Shared>>;
 fn digest(s: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::hash::DefaultHasher::new(); s.hash(&mut h); h.finish() }
 
 /// 先放函数再放运行时：字段按顺序释放，运行时必须最后走
-struct Plug { event: Persistent<Function<'static>>, fire: Persistent<Function<'static>>, done: Persistent<Function<'static>>, ctx: Context, rt: Runtime, s: Share, end: Rc<Cell<Instant>>, hit: Rc<Cell<bool>>, /** 内存用满过 */ full: Rc<Cell<bool>>, strikes: u8, /** 上一轮没跑完的 Promise */ again: bool, gen: u32 }
+struct Plug { event: Persistent<Function<'static>>, fire: Persistent<Function<'static>>, done: Persistent<Function<'static>>, ctx: Context, rt: Runtime, s: Share, end: Rc<Cell<Instant>>, /** 这一轮开始时线程用掉的 CPU 时间 */ cpu: Rc<Cell<u64>>, hit: Rc<Cell<bool>>, /** 内存用满过 */ full: Rc<Cell<bool>>, strikes: u8, /** 上一轮没跑完的 Promise */ again: bool, gen: u32 }
 
 /// 停用、重新载入、超时停掉、子进程退出都会走到这里：没写完的数据写下去
 impl Drop for Plug { fn drop(&mut self) { if let Ok(mut s) = self.s.try_borrow_mut() { s.close_web(); s.save(true); } } }
@@ -657,8 +662,15 @@ impl Plug {
         let rt = Runtime::new_with_alloc(Capped { used: 0, full: full.clone() }).map_err(bad)?;
         rt.set_max_stack_size(STACK);
         let (end, hit) = (Rc::new(Cell::new(Instant::now() + TURN)), Rc::new(Cell::new(false)));
-        let (e, h) = (end.clone(), hit.clone());
-        rt.set_interrupt_handler(Some(Box::new(move || { let late = Instant::now() > e.get(); if late { h.set(true); } late })));
+        let cpu = Rc::new(Cell::new(platform::cpu_time()));
+        let (e, h, from) = (end.clone(), hit.clone(), cpu.clone());
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            let now = Instant::now();
+            if now <= e.get() { return false; }
+            if let Some(more) = turn_left(platform::cpu_time().saturating_sub(from.get())) { e.set(now + more); return false; }
+            h.set(true);
+            true
+        })));
         let s: Share = Rc::new(RefCell::new(s));
         let q = s.clone();
         // 先报没人处理、随后又接上了的，去掉
@@ -679,7 +691,7 @@ impl Plug {
             };
             make().catch(&c).map_err(|e| e.to_string())
         })?;
-        let mut p = Plug { event, fire, done, ctx, rt, s, end, hit, full, strikes: 0, again: false, gen };
+        let mut p = Plug { event, fire, done, ctx, rt, s, end, cpu, hit, full, strikes: 0, again: false, gen };
         let name = file.to_string();
         // 顶层可以直接写 await；出错时变成没人处理的 Promise，和别的错误一样报出来
         p.turn(move |c, _| c.eval_with_options::<Value, _>(src, named(&name, true)).map(|_| ()));
@@ -690,6 +702,7 @@ impl Plug {
         let start=Instant::now();
         let cpu=self.s.borrow().metrics.sampling().then(platform::cpu_time);
         self.end.set(start + TURN);
+        self.cpu.set(platform::cpu_time());
         self.hit.set(false);
         self.full.set(false);
         let mut errs: Vec<String> = vec![];
@@ -1269,7 +1282,9 @@ impl Host {
                     if obj.get::<_, String>("type").ok()? != "move" { return None; }
                     Some((obj.get::<_, f64>("x").ok()? as f32, obj.get::<_, f64>("y").ok()? as f32))
                 });
-                let data = if v.is_object() || v.is_bool() || v.is_number() { c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default() } else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
+                let data = if v.is_null() && s("name")? == "media.progress" { "null".into() }
+                    else if v.is_object() || v.is_bool() || v.is_number() { c.json_stringify(v)?.map(|t| t.to_string()).transpose()?.unwrap_or_default() }
+                    else { v.get::<Option<String>>()?.unwrap_or_else(|| "{}".into()) };
                 Ok((s("t")?, s("id")?, s("name")?, data, s("dir")?, s("file")?, o.get::<_, Option<Vec<String>>>("perms")?.unwrap_or_default(), o.get::<_, Option<u32>>("rev")?.unwrap_or_default(),o.get::<_,Option<u32>>("level")?.unwrap_or_default(),o.get::<_,Option<bool>>("quiet")?.unwrap_or_default(), o.get::<_, Option<bool>>("bridge")?.unwrap_or_default(), motion))
             })();
             if r.is_err() { c.catch(); }
@@ -1287,7 +1302,13 @@ impl Host {
                     let (tx,gen) = (self.tx.clone(), self.gen);
                     crate::layer::Renderer::new(id.clone(), dir.clone().into(), level >= 8,
                         level >= 11 && perms.iter().any(|p| p == "files"), layout,
-                        move |out| { let _ = tx.send(Msg::Render(gen, out)); })
+                        move |out| {
+                            if let crate::layer::Output::Pixels(frame) = out {
+                                let _ = crate::live::render::write_frame(&mut std::io::stdout().lock(), frame);
+                            } else {
+                                let _ = tx.send(Msg::Render(gen, out));
+                            }
+                        })
                 });
                 if let Some(r) = renderer.as_mut() {
                     for (from, list) in self.peer_layers.borrow().iter() { r.peer(from, list); }
@@ -1334,6 +1355,7 @@ impl Host {
             Msg::Line => if let Some(l) = self.feed.next() { self.line(&l) },
             Msg::Render(gen, output) => if let Some(p) = self.list.iter_mut().find(|p| p.gen == gen) {
                 match output {
+                    crate::layer::Output::Pixels(_) => unreachable!("frames bypass the JS queue"),
                     crate::layer::Output::Input(data) => {
                         let point = serde_json::from_str::<serde_json::Value>(&data).ok().and_then(|v| {
                             if v["type"] != "move" { return None; }
@@ -1581,6 +1603,62 @@ mod tests {
         assert!(v.contains("quiet:0"),"{v}");
     }
     #[test]
+    fn api12_progress_visibility_and_legacy_spectrum() {
+        let mut t = T::new("api12-watch");
+        let v = t.v11(r#"
+            desk.media.onSpectrum(b => desk.sub(b.join(',')));
+            try { desk.media.onSpectrum({}, () => {}); } catch(e) { desk.sub(e.message); }
+        "#, &["spectrum"]);
+        assert!(v.contains("requires API 12") && !v.contains("spectrum.detail"), "{v}");
+        assert!(t.send(r#"{"t":"event","id":"v11","name":"spectrum","data":[0,1,2,3,4]}"#).contains("0,1,2,3,4"));
+        let v = t.v12(r#"
+            const a=desk.layer.onVisibility(l=>desk.sub(l.name+':'+l.reason));
+            const b=desk.media.onProgress(m=>desk.sub(m ? String(m.position) : 'closed'));
+            desk.on('act',()=>{a();a();b();});
+        "#, &["media","layer"]);
+        assert!(v.contains("layer.visibility") && v.contains("media.progress"), "{v}");
+        assert!(t.send(r#"{"t":"event","id":"v12","name":"layer.visibility","data":{"name":"clock","reason":"covered"}}"#).contains("clock:covered"));
+        assert!(t.send(r#"{"t":"event","id":"v12","name":"media.progress","data":{"position":12.5}}"#).contains("12.5"));
+        assert!(t.send(r#"{"t":"event","id":"v12","name":"media.progress","data":null}"#).contains("closed"));
+        let v = t.act("v12","stop");
+        assert_eq!(v.matches("false").count(), 2, "{v}");
+        assert!(t.send(r#"{"t":"event","id":"v12","name":"media.progress","data":null}"#).is_empty());
+    }
+    #[test]
+    fn api12_retries_unsubscribe_when_rpc_queue_drains() {
+        let mut t = T::new("api12-retry");
+        let v = t.v12(r#"
+            const stop=desk.media.onSpectrum({wave:true},()=>{});
+            for(let i=0;i<31;i++)desk.system.stats();
+            stop();
+        "#, &["spectrum"]);
+        let first: serde_json::Value = serde_json::from_str(v.lines().next().unwrap()).unwrap();
+        let req: serde_json::Value = serde_json::from_str(first["body"].as_str().unwrap()).unwrap();
+        assert_eq!(req["arg"]["wave"], false);
+        assert_eq!(req["arg"]["enabled"], true);
+        assert_eq!(v.matches("spectrum.detail").count(), 1, "{v}");
+        t.send(&serde_json::json!({"t":"event","id":"v12","name":"response","data":{"seq":req["seq"],"value":null}}).to_string());
+        let sent = t.until("spectrum.detail");
+        let last: serde_json::Value = serde_json::from_str(sent.lines().next().unwrap()).unwrap();
+        let req: serde_json::Value = serde_json::from_str(last["body"].as_str().unwrap()).unwrap();
+        assert_eq!(req["arg"]["enabled"], false);
+    }
+    #[test]
+    fn api12_spectrum_callbacks_are_independent() {
+        let mut t = T::new("api12-spectrum");
+        let v = t.v12(r#"
+            desk.media.onSpectrum({bands:8,wave:true},f=>{
+                f.bands[0]=99; f.wave[0]=99; throw Error('first callback');
+            });
+            desk.on('spectrum',{bands:8,wave:true},f=>desk.sub([f.bands[0],f.wave[0],f.silent].join(',')));
+        "#,&["spectrum","waveform"]);
+        assert!(v.contains("spectrum.detail"), "{v}");
+        let v=t.send(r#"{"t":"event","id":"v12","name":"spectrum.detail","data":{"bands":[200,0,0,0,0,0,0,0],"wave":[-500],"silent":false}}"#);
+        assert!(v.contains("first callback") && v.contains("0.2,-0.5,false"),"{v}");
+        let v=t.send(r#"{"t":"event","id":"v12","name":"spectrum.detail","data":{"bands":[0,0,0,0,0,0,0,0],"wave":[0],"silent":true}}"#);
+        assert!(v.contains("0,0,true"),"{v}");
+    }
+    #[test]
     fn api11_storage_animation_and_schedule() {
         let mut t=T::new("api11-clock");
         let result=t.v11(r#"
@@ -1640,6 +1718,10 @@ mod tests {
         t.until("0,255,65:test123");
     }
     impl T {
+        fn v12(&mut self,src:&str,perms:&[&str])->String{
+            std::fs::write(self.dir.join("v12.js"),src).unwrap();
+            self.send(&serde_json::json!({"t":"load","id":"v12","dir":self.dir,"file":"v12.js","data":self.dir.join("data"),"lang":"zh","perms":perms,"level":12,"api":12}).to_string())
+        }
         fn v11(&mut self,src:&str,perms:&[&str])->String{
             std::fs::write(self.dir.join("v11.js"),src).unwrap();
             self.send(&serde_json::json!({"t":"load","id":"v11","dir":self.dir,"file":"v11.js","data":self.dir.join("data"),"lang":"zh","perms":perms,"level":11,"api":11}).to_string())
@@ -1716,6 +1798,14 @@ mod tests {
         assert!(t.send(&go("b")).contains("permissions=layer"));
     }
     #[test]
+    fn waiting_for_cpu_is_not_a_timeout() {
+        let sec = 10_000_000;
+        // 一直没轮到、只跑了一半：接着跑；真的用满才停
+        assert_eq!((turn_left(0), turn_left(sec)), (Some(TURN), Some(Duration::from_secs(1))));
+        assert_eq!(turn_left(2 * sec - 1), Some(Duration::from_millis(20)));
+        assert_eq!((turn_left(2 * sec), turn_left(u64::MAX)), (None, None));
+    }
+    #[test]
     fn pokes() {
         let mut t = T::new("pokes");
         let src = "desk.on('space', s => { const i = s.dock.items[0]; desk.dock.poke(i.id, { x: 6 }); desk.dock.poke(i.id); desk.dock.poke('x'); desk.dock.poke(i.id, { screen: 'ab' }); });";
@@ -1740,11 +1830,31 @@ mod tests {
         assert!(t.load("c", "const v = await Promise.resolve(5); desk.sub(v); await Promise.reject(new Error('乙'));", "").contains("乙"));
         assert!(t.send(r#"{"t":"load","id":"d","dir":"C:\\","file":"..\\x.js","data":"C:\\x"}"#).contains(r#""t":"error","id":"d""#));
     }
+    // 每一环留住一块缓冲区，用较短的 Promise 链触发内存上限。
+    // 避免慢机器在长链收尾时又撞上 2 秒超时，干扰下一次事件的恢复检查。
+    const MEMORY_CHAIN: &str = r#"
+        function chain(extra = 0) {
+            const next = () => {
+                const keep = new ArrayBuffer((64 << 10) + extra);
+                return Promise.resolve().then(next).then(() => keep.byteLength);
+            };
+            next();
+        }
+    "#;
+
     #[test]
     fn runaway() {
         let mut t = T::new("runaway");
-        let src = "desk.on('act', e => { if (e.act === 'loop') while (true) try { while (true) {} } catch {} ; if (e.act === 'jobs') { const f = () => { Promise.resolve().then(f); }; f(); return; } if (e.act === 'chain') { const f = () => Promise.resolve().then(f); f(); return; } if (e.act === 'deep') { const f = () => f() + 1; f(); } desk.sub(e.act); });";
-        t.load("a", src, "");
+        let src = [MEMORY_CHAIN, r#"
+            desk.on('act', e => {
+                if (e.act === 'loop') while (true) try { while (true) {} } catch {}
+                if (e.act === 'jobs') { const f = () => { Promise.resolve().then(f); }; f(); return; }
+                if (e.act === 'chain') return chain();
+                if (e.act === 'deep') { const f = () => f() + 1; f(); }
+                desk.sub(e.act);
+            });
+        "#].concat();
+        t.load("a", &src, "");
         let s = Instant::now();
         assert!(t.act("a", "loop").contains("\"error\""));
         assert!((1900..4000).contains(&s.elapsed().as_millis()));
@@ -1752,7 +1862,9 @@ mod tests {
         assert!(t.act("a", "deep").contains("\"error\""));
         // 越接越长的 Promise 先用满内存，说得出原因，之后还能用
         let o = t.act("a", "chain");
-        assert!(o.contains("32 MB") && t.act("a", "又好了").contains("又好了"), "{o}");
+        assert!(o.contains("32 MB") && t.h.at("a").is_some_and(|p| p.strikes == 0), "{o}");
+        let recovered = t.act("a", "又好了");
+        assert!(recovered.contains("又好了"), "{o}\n{recovered}");
         // 没完没了的 Promise 也会被中断
         assert!(t.act("a", "jobs").contains("\"error\""));
         // 断在哪一步不一定：整条链断了就恢复正常；下一环已经接上的还会接着跑，那就要在三次之内停掉
@@ -1762,7 +1874,7 @@ mod tests {
         println!("链还活着={} 停掉={stopped}", more > 0 || stopped);
         t.out();
         assert!(stopped || t.act("a", "行").contains("行"));
-        t.load("a", src, "");
+        t.load("a", &src, "");
         // 连着超时三次就停掉，中间正常过就重新数
         for n in 1..=3 { t.act("a", "loop"); assert_eq!(t.h.list.is_empty(), n == 3); }
     }
@@ -1772,10 +1884,11 @@ mod tests {
         t.load("a", "desk.on('act', e => { if (e.act === 'eat') { const a = []; while (true) a.push(new Array(1000).fill(1)); } desk.sub(e.act); });", "");
         assert!(t.act("a", "eat").contains("\"error\""));
         assert_eq!(t.act("a", "ok"), r#"{"t":"out","id":"a","sub":"ok"}"#);
-        // 断在哪一步都说得出原因：先占住不同的大小，让用满的时刻落在不同的地方
+        // 改变每一环保留的大小，让用满的时刻落在不同的地方。
         for n in 0..24 {
-            t.load("b", &format!("const keep = 'x'.repeat({}); desk.on('act', e => {{ if (e.act === 'chain') {{ const f = () => Promise.resolve().then(f); f(); return; }} desk.sub(e.act); }});", 1000 + n * 37), "");
-            assert!(t.act("b", "chain").contains("32 MB"), "{n}");
+            t.load("b", &format!("{MEMORY_CHAIN} desk.on('act', e => {{ if (e.act === 'chain') return chain({}); desk.sub(e.act); }});", n * 37), "");
+            let o = t.act("b", "chain");
+            assert!(o.contains("32 MB") && t.h.at("b").is_some_and(|p| p.strikes == 0), "{n}: {o}");
             assert!(t.act("b", "好").contains("好"), "{n}");
         }
     }
