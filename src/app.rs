@@ -3493,6 +3493,17 @@ impl App {
                 self.isle_output();
             }
             NOTE_CHAT_PREVIEW => self.chat_previews(),
+            NOTE_OPEN_READY => {
+                for open in notify::take_tray_opens() {
+                    let view = self.view_on(open.mon);
+                    self.at_view(view, |a| a.finish_open_note(open.id, open.aumid, open.pid, open.exe, open.action));
+                }
+            }
+            NOTE_NOTIFY_ICON => {
+                if self.toast.is_some() { self.draw_toast(); }
+                if self.isle_pic_due() { self.island_draw(); }
+                self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Notes, .. })) { a.pop_soon(); });
+            }
             NOTE_NOTIF => {
                 self.plugins.tell("notifications",Some("notifications"),"{}");
                 self.wraps.borrow_mut().clear();

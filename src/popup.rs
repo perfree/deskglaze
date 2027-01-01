@@ -1344,19 +1344,27 @@ impl App {
     /// 否则优先切到该应用已运行的窗口或唤醒托盘图标，避免后台单实例应用冷启动二次拉起失败触发任务栏闪烁
     fn open_note(&mut self, id: u32, m: String, pid: u32) {
         self.leave = self.sub.is_some();
+        if tasks::is_notify_icon_aumid(&m) {
+            if notify::prepare_tray_open(id, &m, pid, self.mon) { return; }
+            // 监听线程不可用时仍可切到现有窗口，但不能从过期缓存启动程序。
+            return self.finish_open_note(id, m, pid, None, None);
+        }
+        let exe = tasks::aumid_exe(&m);
+        self.finish_open_note(id, m, pid, exe, notify::open_action_now(id));
+    }
+
+    pub(crate) fn finish_open_note(&mut self, id: u32, m: String, pid: u32, resolved: Option<String>, go: Option<notify::Open>) {
         let note_info = notify::LIST.lock().unwrap().iter().find(|n| n.id == id).map(|n| (n.app.clone(), n.title.clone(), n.body.clone()));
-        let go = notify::open_action_now(id);
         let pwa = is_pwa_aumid(&m);
-        let exe = if tasks::is_notify_icon_aumid(&m) {
-            tasks::notify_icon_aumid_exe_fresh(&m).or_else(|| self.note_exe_from_live(&m))
-        } else {
-            self.note_exe(&m)
-        };
+        let synthetic = tasks::is_notify_icon_aumid(&m);
+        let exe = resolved.clone().or_else(|| self.note_exe_from_live(&m));
         let who = Who { exe: exe.clone().unwrap_or_default(), pid };
         let hint = note_info.as_ref().map(|(a, t, b)| (a.as_str(), t.as_str(), b.as_str()));
         // 先选窗再清 flash，多窗口应用可以优先切到正在闪烁或标题最匹配的那一扇
         let pick = |v: &[tasks::Win]| pick_note_window(v, &self.flash, &self.mru, &m, exe.as_deref(), hint);
         let Some((win_hit, tray_hit)) = note_targets(&self.wins, &who, &m, pick) else { return };
+        if synthetic && resolved.is_none() && win_hit.is_none() && tray_hit.is_none()
+            && !matches!(go, Some(notify::Open::Protocol(_) | notify::Open::Launch(_))) { return; }
         let exe_cmp = (!pwa).then_some(exe.as_deref()).flatten().map(str::to_string);
         let m_cmp = m.clone();
         let same_app = |n: &Note| {
@@ -1365,7 +1373,8 @@ impl App {
             if n.is_local() && !who.same(&n.aumid, n.pid) { return false; }
             if !m_cmp.is_empty() && n.aumid.eq_ignore_ascii_case(&m_cmp) { return true; }
             if is_pwa_aumid(&n.aumid) { return false; }
-            exe_cmp.as_deref().is_some_and(|e| n.aumid.eq_ignore_ascii_case(e) || tasks::aumid_exe(&n.aumid).is_some_and(|ne| ne.eq_ignore_ascii_case(e)))
+            let resolve = if synthetic { tasks::cached_aumid_exe } else { tasks::aumid_exe };
+            exe_cmp.as_deref().is_some_and(|e| n.aumid.eq_ignore_ascii_case(e) || resolve(&n.aumid).is_some_and(|ne| ne.eq_ignore_ascii_case(e)))
         };
         // 人已经过去了：这个应用（含系统通知与闪烁代记）排着队的、正显示着的横幅和红点一起收掉
         notify::opened_match(same_app);
@@ -1401,12 +1410,17 @@ impl App {
             }
             _ => {}
         }
+        // 冷启动只用本次查到的路径，等后台确认文件存在且 Shell 接受了请求后再移除通知。
+        if synthetic && win_hit.is_none() && tray_hit.is_none() {
+            if let Some(path) = resolved { tasks::launch_tray_exe(&path, id); }
+            return;
+        }
         notify::send(notify::Cmd::Remove(id));
         if m.is_empty() { return; }
         if let Some(h) = win_hit { return self.win_show(h); }
         match tray_hit {
             Some((h, u)) => self.tray_click(h, u, 0),
-            None => if let Some(t) = notify::launch_target(&m) { tasks::launch(&t, ""); },
+            None => tasks::launch(&notify::target(&m), ""),
         }
     }
     /// 应用用闪烁提醒有新消息：短暂合并去抖后落定，给同刻到达的系统通知或应用自绘弹窗留出时间

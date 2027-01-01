@@ -1237,13 +1237,23 @@ struct NotifyIconCache {
     seq: u64,
     floor: u64,
     entries: HashMap<String, (Option<String>, std::time::Instant, u64)>,
+    pending: std::collections::HashSet<String>,
 }
 
 impl NotifyIconCache {
-    fn new() -> Self { Self { seq: 0, floor: 0, entries: HashMap::new() } }
+    fn new() -> Self { Self { seq: 0, floor: 0, entries: HashMap::new(), pending: Default::default() } }
     fn expired(val: &Option<String>, at: std::time::Instant, now: std::time::Instant) -> bool {
         let ttl = if val.is_some() { NOTIFY_ICON_HIT_TTL } else { NOTIFY_ICON_MISS_TTL };
         now.saturating_duration_since(at) >= ttl
+    }
+    // 绘制只读缓存。刷新期间沿用上一次的图标，同一编号最多排队一次。
+    fn cached(&mut self, id: &str, now: std::time::Instant, request: impl FnOnce() -> bool) -> Option<String> {
+        let entry = self.entries.get(id);
+        if entry.is_none_or(|(v, at, _)| Self::expired(v, *at, now))
+            && self.pending.len() < NOTIFY_ICON_CACHE_CAP && !self.pending.contains(id) && request() {
+            self.pending.insert(id.to_owned());
+        }
+        entry.and_then(|(v, _, _)| v.clone())
     }
     /// 开始一次查询：未过期且非强制刷新时返回命中值；否则分配递增查询序号，释放锁后再查注册表。
     fn begin(&mut self, id: &str, fresh: bool, now: std::time::Instant) -> Result<Option<String>, u64> {
@@ -1310,20 +1320,38 @@ fn resolve_notify_icon_with(
     found
 }
 
-fn notify_icon_aumid_exe(aumid: &str, fresh: bool) -> Option<String> {
-    let id = notify_icon_aumid_id(aumid)?;
-    resolve_notify_icon_with(notify_icon_cache(), id, fresh, std::time::Instant::now, notify_icon_exe)
+fn refresh_notify_icon_with(
+    cache: &std::sync::Mutex<NotifyIconCache>, id: &str,
+    now: impl Fn() -> std::time::Instant, lookup: impl FnOnce(&str) -> Option<String>,
+) -> bool {
+    let old = cache.lock().unwrap().entries.get(id).and_then(|(v, _, _)| v.clone());
+    let found = resolve_notify_icon_with(cache, id, false, now, lookup);
+    cache.lock().unwrap().pending.remove(id);
+    old != found
 }
 
-/// 点击通知前绕过短缓存重读注册表并刷新缓存，确保拿到最新程序路径。
+/// 仅在通知线程执行。新通知先预热，界面请求的刷新完成后只在图标来源变化时重绘。
+pub(crate) fn refresh_notify_icon(aumid: &str) -> bool {
+    let Some(id) = notify_icon_aumid_id(aumid) else { return false };
+    refresh_notify_icon_with(notify_icon_cache(), id, std::time::Instant::now, notify_icon_exe)
+}
+
+/// 仅供后台线程点击通知时绕过短缓存重读注册表。
 pub(crate) fn notify_icon_aumid_exe_fresh(aumid: &str) -> Option<String> {
-    notify_icon_aumid_exe(aumid, true)
+    let id = notify_icon_aumid_id(aumid)?;
+    resolve_notify_icon_with(notify_icon_cache(), id, true, std::time::Instant::now, notify_icon_exe)
 }
 
 /// 从通知或开始菜单的应用标识反查桌面程序路径（UWP/商店应用含 `!`，不按路径匹配）。
-pub fn aumid_exe(aumid: &str) -> Option<String> {
+pub fn aumid_exe(aumid: &str) -> Option<String> { resolve_aumid(aumid, true) }
+pub(crate) fn cached_aumid_exe(aumid: &str) -> Option<String> { resolve_aumid(aumid, false) }
+
+fn resolve_aumid(aumid: &str, allow_shell: bool) -> Option<String> {
     if aumid.is_empty() { return None; }
-    if is_notify_icon_aumid(aumid) { return notify_icon_aumid_exe(aumid, false); }
+    if is_notify_icon_aumid(aumid) {
+        let id = notify_icon_aumid_id(aumid)?;
+        return notify_icon_cache().lock().unwrap().cached(id, std::time::Instant::now(), || crate::notify::request_icon(aumid));
+    }
     if aumid.contains('!') { return None; }
     let norm = aumid.replace('/', "\\");
     if norm.contains(":\\") { return Some(norm); }
@@ -1331,6 +1359,7 @@ pub fn aumid_exe(aumid: &str) -> Option<String> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().unwrap().get(&key) { return hit.clone(); }
+    if !allow_shell { return None; }
     let found = appsfolder_exe(&format!("shell:AppsFolder\\{norm}"));
     let mut g = cache.lock().unwrap();
     if g.len() >= 128 { g.clear(); }
@@ -3532,26 +3561,39 @@ fn pin_command(target: &str, extra: &str, cwd: &str) -> Option<(String, String, 
     Some((env_path(&exe), args, dir, admin))
 }
 
-pub fn launch(target: &str, args: &str) { launch_with(target, args, None); }
+pub fn launch(target: &str, args: &str) { launch_with(target, args, None, None); }
 
 pub fn launch_pin(target: &str, args: &str, cwd: &str) {
-    launch_with(target, args, (!args.is_empty() || !cwd.is_empty()).then_some(cwd));
+    launch_with(target, args, (!args.is_empty() || !cwd.is_empty()).then_some(cwd), None);
 }
 
-fn launch_with(target: &str, args: &str, cwd: Option<&str>) {
+pub(crate) fn is_local_exe_file(path: &str) -> bool {
+    crate::config::local_exe_path(path) && std::path::Path::new(path).is_file()
+}
+
+/// 只在不能切窗或唤醒托盘时检查文件，断开的映射盘也不能阻塞界面或通知监听。
+pub(crate) fn launch_tray_exe(path: &str, id: u32) { launch_with(path, "", None, Some(id)); }
+
+fn launch_with(target: &str, args: &str, cwd: Option<&str>, tray_note: Option<u32>) {
     // Dock/面板多为 WS_EX_NOACTIVATE，趁刚收到点击输入先放行前台权限，避免冷启动的应用被压在后面
     unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
-    // runas: 前缀表示以管理员身份运行，由系统弹出确认
-    let (target, admin) = match target.strip_prefix("runas:") { Some(t) => (t, true), None => (target, false) };
-    let (t, a, cwd) = (env_path(target), args.to_string(), cwd.map(str::to_owned));
+    // 通知路径已经展开，只当文件名用，不解释为 runas: 等启动指令。
+    let (t, admin) = if tray_note.is_some() { (target.to_owned(), false) }
+        else if let Some(t) = target.strip_prefix("runas:") { (env_path(t), true) }
+        else { (env_path(target), false) };
+    let (a, cwd) = (args.to_string(), cwd.map(str::to_owned));
     // 独立线程：某些 Shell 扩展会卡很久
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
+        if tray_note.is_some() && !is_local_exe_file(&t) { return; }
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let (t, a, dir, elevated) = cwd.as_deref().and_then(|d| pin_command(&t, &a, d))
             .unwrap_or((t, a, String::new(), false));
         let verb = if admin || elevated { "runas" } else { "" };
         let dir = if dir.is_empty() { launch_dir(&t, &a) } else { dir };
-        if let Err(e) = shell_execute(&t, &a, &dir, verb) { crate::config::log(&format!("启动失败 {t}: {e}")); }
+        match shell_execute(&t, &a, &dir, verb) {
+            Ok(()) => if let Some(id) = tray_note { crate::notify::send(crate::notify::Cmd::Remove(id)); },
+            Err(e) => crate::config::log(&format!("启动失败 {t}: {e}")),
+        }
         if com.is_ok() { CoUninitialize(); }
     });
 }
@@ -4934,6 +4976,51 @@ mod prog_tests {
             expand_known_folder("{00000000-0000-0000-0000-000000000000}\\App\\demo.exe", lookup),
             "{00000000-0000-0000-0000-000000000000}\\App\\demo.exe"
         );
+    }
+
+    #[test]
+    fn notify_icon_ui_does_not_wait_for_a_slow_lookup() {
+        let cache = std::sync::Mutex::new(NotifyIconCache::new());
+        let t = std::time::Instant::now();
+        let old = r"C:\Tools\old.exe";
+        let new = r"C:\Tools\new.exe";
+        assert!(refresh_notify_icon_with(&cache, "7", || t, |_| Some(old.into())));
+        let later = t + NOTIFY_ICON_HIT_TTL;
+        assert_eq!(cache.lock().unwrap().cached("7", later, || true).as_deref(), Some(old));
+        std::thread::scope(|scope| {
+            let (started, wait) = std::sync::mpsc::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let shared = &cache;
+            let worker = scope.spawn(move || refresh_notify_icon_with(shared, "7", || later, |_| {
+                started.send(()).unwrap();
+                paused.recv().unwrap();
+                Some(new.into())
+            }));
+            wait.recv().unwrap();
+            // 后台还在等系统返回，重画仍能立刻读到旧值，也不会反复入队。
+            let shown = cache.try_lock().unwrap().cached("7", later, || panic!("duplicate refresh"));
+            assert_eq!(shown.as_deref(), Some(old));
+            resume.send(()).unwrap();
+            assert!(worker.join().unwrap());
+        });
+        let mut c = cache.lock().unwrap();
+        assert!(c.pending.is_empty());
+        assert_eq!(c.cached("7", later, || panic!("fresh")).as_deref(), Some(new));
+    }
+
+    #[test]
+    fn notify_icon_refresh_retries_after_queue_failure_and_negative_ttl() {
+        let cache = std::sync::Mutex::new(NotifyIconCache::new());
+        let t = std::time::Instant::now();
+        assert_eq!(cache.lock().unwrap().cached("9", t, || false), None);
+        assert!(cache.lock().unwrap().pending.is_empty());
+        assert_eq!(cache.lock().unwrap().cached("9", t, || true), None);
+        assert!(cache.lock().unwrap().pending.contains("9"));
+        assert!(!refresh_notify_icon_with(&cache, "9", || t, |_| None));
+        let mut c = cache.lock().unwrap();
+        assert_eq!(c.cached("9", t, || panic!("negative cache")), None);
+        assert_eq!(c.cached("9", t + NOTIFY_ICON_MISS_TTL, || true), None);
+        assert!(c.pending.contains("9"));
     }
 
     #[test]
