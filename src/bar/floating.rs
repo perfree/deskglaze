@@ -100,7 +100,7 @@ mod tests {
         let z = [
             vec![p(40., D::Logo)],
             vec![p(180., D::Gap)],
-            vec![p(24., D::Tray(0)), p(24., D::Tray(1)), p(42., D::Status)],
+            vec![p(24., D::Tray(0)), p(24., D::Tray(1)), p(42., D::Status { outside: None })],
         ];
         let v = plates(
             &z,

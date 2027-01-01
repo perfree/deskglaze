@@ -268,7 +268,7 @@ pub fn run() {
             }
             "statusicons" => {
                 with(|a| {
-                    let old = (a.st.net, a.st.battery, a.cfg.st_percent);
+                    let old = (a.st.net, a.st.battery, a.cfg.st_percent, a.cfg.st_percent_pos);
                     for (name, net, battery) in [
                         ("wifi", sys::Net::Wifi, (82, false)),
                         ("wired", sys::Net::Wired, (46, true)),
@@ -281,11 +281,13 @@ pub fn run() {
                     ] {
                         a.st.net = net;
                         a.st.battery = Some(battery);
-                        a.cfg.st_percent = true;
-                        a.draw_bar();
-                        a.bar.surf.save(&out.join(format!("{name}-bar.bmp")));
+                        for (suffix, show, pos) in [("", true, 0), ("-outside", true, 1), ("-icon", false, 0)] {
+                            (a.cfg.st_percent, a.cfg.st_percent_pos) = (show, pos);
+                            a.draw_bar();
+                            a.bar.surf.save(&out.join(format!("{name}{suffix}-bar.bmp")));
+                        }
                     }
-                    (a.st.net, a.st.battery, a.cfg.st_percent) = old;
+                    (a.st.net, a.st.battery, a.cfg.st_percent, a.cfg.st_percent_pos) = old;
                 });
             }
             // Exercise real popup routing without sending any keys to the desktop.

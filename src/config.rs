@@ -172,6 +172,7 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4; notes_pos = 0, 3;
+        st_percent_pos = 0, 2;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2;
         switcher_style = 0, 5; switcher_view = 0, 7; switcher_side = 0, 2;
         bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 6;
@@ -466,6 +467,7 @@ impl Config {
     pub fn parse(s: &str) -> Self {
         let mut c = Config { first_run: false, ..Default::default() };
         let (mut secs, mut solid, mut styled, mut clock, mut bar_hide_when) = (false, false, false, false, false);
+        let mut percent_pos = false;
         for l in s.trim_start_matches('\u{feff}').lines() {
             let Some((k, raw_v)) = l.split_once('=') else { continue };
             let (k, v) = (k.trim(), raw_v.trim());
@@ -477,6 +479,7 @@ impl Config {
             if let Some((x, n)) = c.pick(k) {
                 styled |= k == "style";
                 bar_hide_when |= k == "bar_hide_when";
+                percent_pos |= k == "st_percent_pos";
                 if let Some(i) = v.parse::<u8>().ok().filter(|i| *i < n) { *x = i; }
                 continue;
             }
@@ -558,6 +561,8 @@ impl Config {
         if secs && !clock { c.set_secs(true); }
         // 旧版本的自动隐藏顶栏只在窗口最大化时收起，升级后保持原行为
         if c.bar_autohide && !bar_hide_when { c.bar_hide_when = 1; }
+        // 原来已显示百分比的用户保留外置数字，首次开启时默认在图标内。
+        if c.st_percent && !percent_pos { c.st_percent_pos = 1; }
         c.localize();
         if solid && !styled { c.style = SOLID; c.alpha = 0.96; }
         // 同一模块只留第一次出现
@@ -930,6 +935,20 @@ pub fn fmt_time(f: &str, t: &windows::Win32::Foundation::SYSTEMTIME) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn battery_percent_position_survives_upgrade_and_toggle() {
+        assert_eq!(Config::parse("st_percent=0").st_percent_pos, 0);
+        let mut c = Config::parse("st_percent=1");
+        assert_eq!(c.st_percent_pos, 1);
+        c.st_percent = false;
+        let mut c = Config::parse(&c.text());
+        assert!(!c.st_percent && c.st_percent_pos == 1);
+        c.st_percent_pos = 0;
+        c.st_percent = true;
+        let c = Config::parse(&c.text());
+        assert!(c.st_percent && c.st_percent_pos == 0);
+    }
     #[test]
     fn language_setting_round_trips() {
         for i in 0..crate::lang::OPTIONS.len() as u8 {

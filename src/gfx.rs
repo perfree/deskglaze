@@ -936,10 +936,6 @@ impl Gfx {
         let put = |p: &ID2D1Geometry| unsafe { self.rt.GetFactory().ok()?.CreateTransformedGeometry(p, &at).ok()?.cast().ok() };
         Some((put(bolt)?, put(mask)?))
     }
-    #[cfg(test)]
-    fn charge(&self, cx: f32, cy: f32, bounds: R) -> Option<(ID2D1Geometry, ID2D1Geometry)> {
-        self.scaled_charge(cx, cy, 1.0, bounds)
-    }
     /// 用同一块遮罩裁剪前景轮廓周围的留白，保留背景的透明度。
     fn mask_around(&self, bounds: R, front: &ID2D1Geometry, gap: f32) -> Result<ID2D1Geometry> {
         unsafe {
@@ -1140,20 +1136,14 @@ impl Gfx {
         if self.dry.get() || s.is_empty() { return; }
         #[cfg(feature = "shot")]
         { let n = self.width(s, size, bold); if n > r.w + 0.5 { CUT.lock().unwrap().insert(format!("{s} ({n:.0} > {:.0})", r.w)); } }
-        self.draw_text(s, r, size, if bold { 600 } else { 400 }, al, c);
-    }
-    pub fn battery_digit(&self, digit: &str, r: R, size: f32, c: C) {
-        if !self.dry.get() { self.draw_text(digit, r, size, 650, Al::C, c); }
-    }
-    fn draw_text(&self, s: &str, r: R, size: f32, weight: u32, al: Al, c: C) {
         if self.out(r, 1.0) { return; }
         use std::hash::{Hash, Hasher};
         let mut k = std::hash::DefaultHasher::new();
-        (s, size.to_bits(), weight, al, r.w.to_bits(), r.h.to_bits()).hash(&mut k);
+        (s, size.to_bits(), bold, al, r.w.to_bits(), r.h.to_bits()).hash(&mut k);
         let k = k.finish();
         let old = self.lines.borrow().get(&k).cloned();
         let l = old.or_else(|| {
-            let f = self.fmt(size, weight, false, al)?;
+            let f = self.fmt(size, if bold { 600 } else { 400 }, false, al)?;
             let u: Vec<u16> = s.encode_utf16().collect();
             let l = unsafe { self.dw.CreateTextLayout(&u, &f, r.w.max(0.0), r.h.max(0.0)) }.ok()?;
             let mut m = self.lines.borrow_mut();
@@ -1163,7 +1153,7 @@ impl Gfx {
             Some(l)
         });
         let Some(l) = l else { return };
-        self.set_rmode(if size > CRISP_MAX { 0 } else if weight >= 600 { 2 } else { 1 });
+        self.set_rmode(if size > CRISP_MAX { 0 } else if bold { 2 } else { 1 });
         unsafe { self.rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
     }
     /// Segoe Fluent Icons（Win10 为 Segoe MDL2 Assets）字形，居中于 r
@@ -3141,7 +3131,7 @@ mod tests {
             let at = R::new(cx - 13.75, cy - 7.75, 27.5, 15.5);
             let shot = |cached: bool| {
                 assert!(s.draw_hidden(&g, 255, |g| {
-                    let (bolt, mask) = if cached { g.charge(cx, cy, R::new(-13.75, -7.75, 27.5, 15.5)).unwrap() } else {
+                    let (bolt, mask) = if cached { g.scaled_charge(cx, cy, 1.0, R::new(-13.75, -7.75, 27.5, 15.5)).unwrap() } else {
                         let bolt = g.charge_bolt(cx, cy).unwrap();
                         let mask = g.mask_around(at, &bolt, 1.0).unwrap();
                         (bolt, mask)

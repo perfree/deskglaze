@@ -266,7 +266,7 @@ fn ime_pieces(mode: &str, name: &str, icon: Option<f32>, bold: bool, width: impl
     };
     vec![brand, label(mode, Hit::ImeSystem, 10.0)]
 }
-enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), TraySpace, Glyph(u32), Plug(usize), Bell(usize), Ime, Gap, Slot }
+enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status { outside: Option<(String, f32)> }, Desks, Tray(usize), TraySpace, Glyph(u32), Plug(usize), Bell(usize), Ime, Gap, Slot }
 
 #[derive(Clone, Copy)]
 struct TraySlot { id: (isize, u32), until: Option<std::time::Instant> }
@@ -494,8 +494,16 @@ impl App {
             }
             "status" => {
                 let n = c.st_net as u8 as f32 + c.st_volume as u8 as f32 + c.st_control as u8 as f32;
-                let bat = if c.st_battery && st.battery.is_some() { BATTERY_SLOT } else { 0.0 };
-                if n + bat == 0.0 { vec![] } else { vec![Piece { w: n * (c.bar_icon + 11.0) + bat + 6.0, hit: Hit::Control, d: D::Status }] }
+                let state = st.battery.filter(|_| c.st_battery);
+                if n == 0.0 && state.is_none() { return vec![]; }
+                let outside = state.filter(|_| c.st_percent && c.st_percent_pos == 1).map(|(p, _)| {
+                    let label = format!("{p}%");
+                    // 以满电宽度预留空间，切换位数时相邻图标不动。
+                    let w = g.width("100%", f - 1.0, false).max(g.width(&label, f - 1.0, false));
+                    (label, w + 6.0)
+                });
+                let bat = if state.is_some() { BATTERY_SLOT + outside.as_ref().map_or(0.0, |v| v.1) } else { 0.0 };
+                vec![Piece { w: n * (c.bar_icon + 11.0) + bat + 6.0, hit: Hit::Control, d: D::Status { outside } }]
             }
             "notif" => vec![Piece { w: c.bar_icon + 13.0, hit: Hit::Bell, d: D::Bell(notify::LIST.lock().unwrap().len()) }],
             "start" => vec![Piece { w: c.bar_h + 2.0, hit: Hit::Start, d: D::Start }],
@@ -777,7 +785,7 @@ impl App {
             match &p.d {
                 D::Clock(a, z) => (a, z).hash(&mut m),
                 D::Text(t, bold, _) => (t, bold).hash(&mut m),
-                D::Status => (st.battery, c.st_percent, st.net as u8, vol_glyph(st.vol)).hash(&mut m),
+                D::Status { .. } => (st.battery, c.st_percent, c.st_percent_pos, st.net as u8, vol_glyph(st.vol)).hash(&mut m),
                 D::Desks => st.desks.hash(&mut m),
                 D::Bell(n) => (*n > 0, c.dnd).hash(&mut m),
                 D::Ime => self.ime_key().map(|k| k.0).hash(&mut m),
@@ -873,7 +881,7 @@ impl App {
             for last in [false, true] {
                 for (at, &(p, _, x)) in row.iter().enumerate().filter(|r| (Some(r.0) == held) == last) {
                     let r = R::new(x, y, p.w, bh);
-                    if matches!(p.d, D::Status) && g.out(r, 4.0) { continue; }
+                    if matches!(p.d, D::Status { .. }) && g.out(r, 4.0) { continue; }
                     if let D::Line = p.d { g.fill(R::new(x + 5.0, y + bh * 0.24, 1.0, bh * 0.52), 0.0, g.line()); continue; }
                     let hot = b.go.lit(&format!("h{}", name(&p.hit)), b.hover.as_ref() == Some(&p.hit));
                     if hot > 0.0 {
@@ -1030,10 +1038,15 @@ impl App {
                             match &pics[3] { Some(b) => g.image(b, R::new(x + (p.w - c.bar_icon) / 2.0, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), if c.dnd { 0.45 } else { 1.0 }), None => g.glyph(if c.dnd { 0xE7ED } else { 0xEA8F }, r, c.bar_icon, fg) }
                             if *n > 0 && !c.dnd { g.circle(x + p.w / 2.0 + c.bar_icon * 0.32, mid - c.bar_icon * 0.30, 3.2, rgba(0xFF3B30, 1.0)); }
                         }
-                        D::Status => {
+                        D::Status { outside } => {
                             let mut k = x + 3.0;
                             if let Some(state) = st.battery.filter(|_| c.st_battery) {
-                                battery(g, k + BATTERY_SLOT / 2.0, mid, s, state, c.st_percent, fg);
+                                if let Some((label, w)) = outside {
+                                    // 小缩放时电池接近占满槽位，给百分号留出 3 个物理像素。
+                                    g.text(label, R::new(k, y, w - 3.0 / s, bh), f - 1.0, false, Al::R, fg);
+                                    k += w;
+                                }
+                                battery(g, R::new(k, y, BATTERY_SLOT, bh), s, state, c.st_percent && outside.is_none(), fg);
                                 k += BATTERY_SLOT;
                             }
                             if c.st_net {
@@ -1787,20 +1800,26 @@ fn battery_frame(cx: f32, cy: f32, s: f32) -> R {
     R::new((cx * s - w * 0.55).round() / s, (cy * s - h * 0.5).round() / s, w / s, h / s)
 }
 
-fn battery(g: &Gfx, x: f32, y: f32, s: f32, (p, ac): (u8, bool), percent: bool, fg: C) {
+fn battery(g: &Gfx, slot: R, s: f32, (p, ac): (u8, bool), percent: bool, fg: C) {
+    let (x, y) = (slot.x + slot.w * 0.5, slot.y + slot.h * 0.5);
     let frame = battery_frame(x, y, s);
     let u = frame.w / 36.0;
     let (cx, cy) = (frame.x + frame.w * 0.5, frame.y + frame.h * 0.5);
     let p = p.min(100);
     let light = crate::wall::lum(fg.b, fg.g, fg.r) > 0.5;
-    let empty = rgba(if light { 0xADADB1 } else { 0x68686D }, 1.0);
-    let text = rgba(if light { 0x151517 } else { 0xFFFFFF }, 1.0);
-    let charge = if !ac && p <= 20 { rgba(if light { 0xFF6056 } else { 0xBC292B }, 1.0) } else { fg };
+    // 空槽跟随前景色淡化，避免在浅色主题下与电量同色。内置数字需要不透明的衬底。
+    let empty = if percent { rgba(if light { 0xADADB1 } else { 0x68686D }, 1.0) } else { opacity(fg, 0.30) };
+    let charge = if !ac && p <= 20 { rgba(if light { 0xFF6056 } else { 0xBC292B }, 1.0) }
+        else if percent { rgba(if light { 0xFFFFFF } else { 0x151517 }, 1.0) } else { fg };
     g.fill(R::new(cx + 19.5 * u, cy - 3.5 * u, 2.5 * u, 7.0 * u), 1.25 * u, opacity(fg, 0.55));
 
     // 无数字时在闪电边缘镂空，保留透明顶栏下的壁纸。
     let mask_bounds = R::new(-13.75, -7.75, 27.5, 15.5);
-    let charging = if ac && !percent { g.scaled_charge(cx, cy, 1.83 * u, mask_bounds) } else { None };
+    let charging = if ac && !percent {
+        // 闪电轮廓距中心最多 6.5 个单位。扣除取整偏移和半个像素的抗锯齿余量。
+        let room = slot.h * 0.5 - (cy - y).abs() - 0.5 / s;
+        g.scaled_charge(cx, cy, (1.83 * u).min(room / 6.5), mask_bounds)
+    } else { None };
     if let Some((_, mask)) = &charging { g.layer(frame.inset(-3.0 * u), mask, 1.0); }
 
     // 分界对齐物理像素，两个互补裁剪共用同一圆角轮廓。
@@ -1819,20 +1838,18 @@ fn battery(g: &Gfx, x: f32, y: f32, s: f32, (p, ac): (u8, bool), percent: bool, 
     if let Some((bolt, _)) = &charging { g.unlayer(); g.path(bolt, fg); }
     if !percent { return; }
 
-    // 数字与小闪电整体居中。100 略收紧，首位 1 修正视觉重心。
+    // 整串排版保留字体的字距。先给小闪电留位，宽字体超出时再等比缩放。
     let digits = p.to_string();
-    let n = digits.len();
-    let step = if n == 3 { 8.25 } else { 8.8 };
-    let offset = if digits.starts_with('1') { 0.5 } else { 0.0 };
-    let start = (n - 1) as f32 * step / 2.0 + offset + if ac { 4.1 } else { 0.0 };
-    for i in 0..n {
-        let dx = i as f32 * step - start;
-        // DirectWrite 的行框在数字上方多留了一点空间。
-        g.battery_digit(&digits[i..i + 1], R::new(cx + (dx - 7.5) * u, cy - 11.3 * u, 15.0 * u, 21.0 * u), 15.0 * u, text);
-    }
+    let text = rgba(if light { 0x151517 } else { 0xFFFFFF }, 1.0);
+    let reserve = if ac { 8.2 * u } else { 0.0 };
+    let w = g.width(&digits, 15.0 * u, true);
+    let scale = ((32.0 * u - reserve) / w.max(1.0)).min(1.0);
+    let (tx, ty) = (cx - reserve * 0.5, cy - 0.8 * u);
+    let r = R::new(tx - w * 0.5 - u, ty - 10.5 * u, w + 2.0 * u, 21.0 * u);
+    g.zoom((tx, ty), scale, || g.text(&digits, r, 15.0 * u, true, Al::C, text));
     if ac {
-        let dx = [4.8, 8.8, 12.6][n - 1];
-        if let Some((bolt, _)) = g.scaled_charge(cx + dx * u, cy, 0.82 * u, mask_bounds) { g.path(&bolt, text); }
+        let bolt_x = cx + w * scale * 0.5 + 0.8 * u;
+        if let Some((bolt, _)) = g.scaled_charge(bolt_x, cy, 0.82 * u, mask_bounds) { g.path(&bolt, text); }
     }
 }
 
@@ -1860,6 +1877,32 @@ fn network(g: &Gfx, x: f32, y: f32, size: f32, net: sys::Net, fg: C) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn battery_keeps_contrast_and_fits_short_bar() {
+        use super::{battery, Gfx, R, Surface, RENDER_CPU};
+        let mut g = Gfx::new(RENDER_CPU).unwrap();
+        g.dark = false;
+        let mut surf = Surface::bare(windows::core::w!("STATIC"), false, 0.75).unwrap();
+        surf.place(0, 0, 60, 30);
+        // 24 高的栏在 75% 下占第 6..24 行，外面留透明区检查越界。
+        let slot = R::new(20., 8., 40., 24.);
+        for pal in [7, 8] { // 浅色 Everforest 和 Solarized
+            g.pal = pal;
+            assert!(surf.draw_hidden(&g, 255, |g| {
+                g.fill(slot, 0., g.base(1.));
+                battery(g, slot, 0.75, (50, false), false, g.fg());
+            }));
+            let px = surf.pixels().unwrap();
+            let green = |x: usize| px[(15 * 60 + x) * 4 + 1];
+            assert!(green(36) > green(20) + 60, "palette {pal}");
+        }
+        assert!(surf.draw_hidden(&g, 255, |g| battery(g, slot, 0.75, (60, true), false, g.fg())));
+        let px = surf.pixels().unwrap();
+        for (y, row) in px.chunks_exact(60 * 4).enumerate() {
+            if !(6..24).contains(&y) { assert!(row.iter().all(|&v| v == 0), "row {y}"); }
+        }
+    }
+
     #[test]
     fn plugin_font_respects_bar_and_row_height() {
         use super::plugin_font;

@@ -1984,7 +1984,12 @@ impl App {
         r.pick(t!("set.logo"), "logo", &[t!("set.logo.window"), t!("set.logo.ring"), t!("set.logo.lines"), t!("set.logo.star"), t!("set.logo.dots"), t!("set.logo.circle")]);
         r.flip(t!("set.pinyin.icon"), "pinyin_icon");
         r.flip(t!("set.battery"), "st_battery");
-        if self.cfg.st_battery { r.flip(t!("set.battery.percent"), "st_percent"); }
+        if self.cfg.st_battery {
+            r.flip(t!("set.battery.percent"), "st_percent");
+            if self.cfg.st_percent {
+                r.pick(t!("set.battery.percent.position"), "st_percent_pos", &[t!("set.battery.percent.inside"), t!("set.battery.percent.outside")]);
+            }
+        }
         r.flip(t!("set.net"), "st_net");
         r.flip(t!("set.volume"), "st_volume");
         r.flip(t!("tab.control"), "st_control");
